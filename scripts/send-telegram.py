@@ -15,6 +15,13 @@ the typing indicator every 4s until the reply is sent or the expiry
 a file deletes TYPING_PATH first, so typing stops the moment the reply
 goes out. Only arm typing while actively working on the user's message,
 never when idle; after a progress message, re-arm it if still working.
+
+Live status: listener.py/worker send an editable status message inside the
+chat and record it in STATUS_PATH (default ./telegram-status.json, shared).
+`status <chat_id> <text>` edits it to say exactly what is happening now;
+sending text/file deletes it first so no stale status remains. `delete
+<chat_id> <message_id>` deletes a status message by id (sleep path, where
+the id comes from the queue row's status_message_id).
 """
 import json
 import mimetypes
@@ -26,6 +33,7 @@ import uuid
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
+STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
 if not TOKEN:
     sys.exit("BOT_TOKEN env var is required")
 
@@ -63,6 +71,20 @@ def disarm_typing():
         pass
 
 
+def clear_status(chat_id):
+    """Delete the live-status message recorded in STATUS_PATH, if any."""
+    try:
+        info = json.load(open(STATUS_PATH))
+        call("deleteMessage", {"chat_id": chat_id,
+                               "message_id": info["status_message_id"]})
+    except Exception:
+        pass
+    try:
+        os.unlink(STATUS_PATH)
+    except OSError:
+        pass
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -85,10 +107,31 @@ def main():
         disarm_typing()
         print(json.dumps({"ok": True}))
         return
+    if kind == "status":
+        if len(sys.argv) < 4:
+            sys.exit(__doc__)
+        try:
+            info = json.load(open(STATUS_PATH))
+            out = call("editMessageText",
+                       {"chat_id": chat_id,
+                        "message_id": info["status_message_id"],
+                        "text": sys.argv[3]})
+            print(json.dumps({"ok": out.get("ok")}))
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": str(e)[:120]}))
+        return
+    if kind == "delete":
+        if len(sys.argv) < 4:
+            sys.exit(__doc__)
+        out = call("deleteMessage", {"chat_id": chat_id,
+                                     "message_id": sys.argv[3]})
+        print(json.dumps({"ok": out.get("ok")}))
+        return
     if len(sys.argv) < 4:
         sys.exit(__doc__)
-    # A real reply is going out: typing stops now, not after delivery.
+    # A real reply is going out: typing + live status stop now.
     disarm_typing()
+    clear_status(chat_id)
     if kind == "text":
         out = call("sendMessage", {"chat_id": chat_id, "text": sys.argv[3]})
     elif kind == "file":
@@ -102,7 +145,7 @@ def main():
             out = call("sendDocument", {"chat_id": chat_id, "caption": caption},
                        {"document": path})
     else:
-        sys.exit("kind must be text, file, typing or typing-stop")
+        sys.exit("kind must be text, file, typing, typing-stop, status or delete")
     print(json.dumps({"ok": out.get("ok"),
                       "message_id": (out.get("result") or {}).get("message_id")}))
 
