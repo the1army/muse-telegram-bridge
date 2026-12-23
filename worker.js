@@ -184,7 +184,11 @@ export default {
       ).bind(upd.update_id, msg.chat.id, msg.from.id, msg.from.username || null,
              text, attachment, fileId, fileName, fileSize,
              msg.date || Math.floor(Date.now() / 1000)).run();
-      // Instant ack only when file is too big or always: short received note.
+      // Instant typing indicator so the user sees the message landed
+      // while the wake email / agent turn is still on its way.
+      await tg(env, "sendChatAction", { chat_id: msg.chat.id, action: "typing" })
+        .catch(() => {});
+      // File too big: tell the user right away.
       if (fileSize && fileSize > MAX_FILE) {
         await tg(env, "sendMessage", { chat_id: msg.chat.id,
           text: "فایل بالای ۲۰ مگابایته و نمی‌تونم دانلودش کنم؛ پیامت رسید ولی فایل رو کوچک‌تر بفرست." });
