@@ -191,6 +191,9 @@ export default {
       // Instant live-status message (Telegram has no custom status text;
       // an editable message is the closest equivalent). The agent edits
       // it at milestones and deletes it when the reply is sent.
+      // Typing on top plus live-status message inside the chat.
+      await tg(env, "sendChatAction", { chat_id: msg.chat.id, action: "typing" })
+        .catch(() => {});
       try {
         const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
           text: "⏳ پیامت رسید، دارم بیدار می‌شم و جواب می‌دم…" });
