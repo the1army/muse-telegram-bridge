@@ -9,7 +9,8 @@
 // Vars: ALLOWED_USER_ID, WAKE_EMAIL, FROM_EMAIL
 import { connect } from "cloudflare:sockets";
 const MAX_FILE = 20 * 1024 * 1024;
-const AWAKE_WINDOW = 30; // seconds since last /queue poll => still awake
+const AWAKE_WINDOW = 30; // seconds since last poll/heartbeat => still awake
+const SLEEP_AFTER = 75; // no heartbeat this long => asleep: cron restores webhook
 
 async function ensureSchema(env) {
   await env.DB.prepare(
@@ -118,6 +119,36 @@ export default {
         has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
     }
 
+    if (url.pathname === "/heartbeat" && req.method === "POST") {
+      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+        return new Response("forbidden", { status: 403 });
+      const now = Math.floor(Date.now() / 1000);
+      const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
+      if (!poll || now - Number(poll.v) >= 15)
+        await env.DB.prepare(
+          "INSERT INTO meta(k,v) VALUES('last_poll',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+        ).bind(String(now)).run();
+      return Response.json({ ok: true, awake: true });
+    }
+
+    if (url.pathname === "/webhook-off" && req.method === "POST") {
+      // Awake mode: Muse polls Telegram directly (getUpdates), which cannot
+      // coexist with a webhook. Pending updates are kept, not dropped.
+      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+        return new Response("forbidden", { status: 403 });
+      const out = await tg(env, "deleteWebhook", { drop_pending_updates: false });
+      return Response.json({ deleteWebhook: out.ok, description: out.description || null });
+    }
+
+    if (url.pathname === "/webhook-info" && req.method === "GET") {
+      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+        return new Response("forbidden", { status: 403 });
+      const out = await tg(env, "getWebhookInfo", {});
+      const r = out.result || {};
+      return Response.json({ ok: out.ok, url: r.url || "",
+        pending_update_count: r.pending_update_count || 0 });
+    }
+
     if (url.pathname === "/setup" && req.method === "POST") {
       if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
         return new Response("forbidden", { status: 403 });
@@ -197,5 +228,25 @@ export default {
     }
 
     return new Response("not found", { status: 404 });
+  },
+
+  // Sleep watchdog (cron, every minute): while Muse is awake she polls
+  // Telegram directly and sends heartbeats; the webhook is OFF then. If the
+  // heartbeat stops (environment asleep/replaced), restore the webhook so
+  // the next message queues here and the wake email fires. Pending updates
+  // Telegram held meanwhile are delivered to the webhook (not dropped).
+  async scheduled(event, env, ctx) {
+    await ensureSchema(env);
+    const now = Math.floor(Date.now() / 1000);
+    const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
+    if (poll && now - Number(poll.v) < SLEEP_AFTER) return; // awake, direct mode
+    if (!env.WORKER_URL) return;
+    const info = await tg(env, "getWebhookInfo", {});
+    if (info.result && info.result.url) return; // sleep mode already armed
+    await tg(env, "setWebhook", {
+      url: `${env.WORKER_URL.replace(/\/$/, "")}/webhook`,
+      secret_token: env.WEBHOOK_SECRET,
+      allowed_updates: ["message"], drop_pending_updates: false,
+    });
   },
 };
