@@ -1,6 +1,7 @@
 name = "muse-telegram-bridge"
 main = "worker.js"
 compatibility_date = "2025-01-01"
+keep_vars = true  # redeploy must not wipe dashboard vars/secrets
 
 [vars]
 ALLOWED_USER_ID = "123456789"          # numeric Telegram user id (only this user is served)
