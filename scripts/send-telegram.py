@@ -50,7 +50,12 @@ def main():
     if len(sys.argv) < 4:
         sys.exit(__doc__)
     kind, chat_id = sys.argv[1], sys.argv[2]
-    if kind == "text":
+    if kind == "typing":
+        # One typing pulse (~5s in Telegram). To keep it visible until the
+        # reply lands, repeat every 4s while actively working and stop the
+        # moment the reply is sent; never pulse when idle.
+        out = call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    elif kind == "text":
         out = call("sendMessage", {"chat_id": chat_id, "text": sys.argv[3]})
     elif kind == "file":
         path = sys.argv[3]
