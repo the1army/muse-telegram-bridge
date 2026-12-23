@@ -9,6 +9,11 @@ Required environment:
   FROM_EMAIL       Gmail address that sends the wake email
 Optional:
   WORKER_NAME      default: muse-telegram-bridge
+  WORKER_URL       public bridge URL, e.g.
+                   https://muse-telegram-bridge.<subdomain>.workers.dev
+                   (needed by the sleep-watchdog cron to re-arm the
+                   webhook after Muse sleeps; set it on redeploy once
+                   the workers.dev subdomain is known)
   D1_DATABASE_ID   reuse an existing D1 instead of creating one
 
 Redeploy safety (verified on a disposable Worker, 2026-12-24):
@@ -70,7 +75,9 @@ def build_metadata(db_id):
              "text": os.environ["WAKE_EMAIL"]},
             {"type": "plain_text", "name": "FROM_EMAIL",
              "text": os.environ["FROM_EMAIL"]},
-        ],
+        ] + ([{"type": "plain_text", "name": "WORKER_URL",
+               "text": os.environ["WORKER_URL"]}]
+             if os.environ.get("WORKER_URL") else []),
     }
 
 
@@ -125,6 +132,14 @@ def main():
               f"/accounts/{ACCOUNT}/workers/scripts/{WORKER}/subdomain",
               json.dumps({"enabled": True}).encode())
     print("workers.dev subdomain:", sub.get("success"))
+    # Sleep-watchdog cron (every minute): while Muse is awake she polls
+    # Telegram directly with the webhook OFF and sends heartbeats; if the
+    # heartbeat stops, the Worker re-arms the webhook so the next message
+    # queues on Cloudflare and the wake email fires.
+    sch = req("PUT",
+              f"/accounts/{ACCOUNT}/workers/scripts/{WORKER}/schedules",
+              json.dumps([{"cron": "* * * * *"}]).encode())
+    print("cron schedules:", sch.get("success"), sch.get("errors") or "")
     # Post-deploy verification: every secret that existed before must
     # still exist as secret_text, and the plain vars must be present.
     after = {b.get("name"): b.get("type") for b in current_bindings()}
