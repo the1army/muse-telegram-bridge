@@ -11,11 +11,16 @@ Optional:
   WORKER_NAME      default: muse-telegram-bridge
   D1_DATABASE_ID   reuse an existing D1 instead of creating one
 
-WARNING (learned the hard way): uploading a Worker through this API
-replaces its bindings. Dashboard secrets/vars that are not part of the
-upload are WIPED. Set the four secrets in the dashboard AFTER deploying,
-and if you redeploy later, expect to set them again. That is why this
-script refuses to run without --force.
+Redeploy safety (verified on a disposable Worker, 2026-12-24):
+uploading a Worker replaces plain-text variables that are not part of the
+upload, UNLESS metadata carries keep_bindings. This script always sends
+keep_bindings ["secret_text", "plain_text"] and re-sends every plain var,
+then verifies the resulting bindings, so redeploying never wipes the four
+dashboard secrets or the plain vars. The original incident was exactly the
+missing "plain_text" entry: values entered as Text were wiped because only
+"secret_text" was kept. Secrets must still be type Secret in the dashboard
+(Text values are visible there); the preflight below refuses to deploy
+while any of the four secret names exists as plain text.
 """
 import json
 import os
@@ -40,11 +45,36 @@ def req(method, path, data=None, ctype="application/json"):
         return json.loads(e.read() or b"{}")
 
 
+SECRET_NAMES = ("BOT_TOKEN", "GMAIL_APP_PASSWORD",
+                "WEBHOOK_SECRET", "QUEUE_SECRET")
+
+
+def current_bindings():
+    out = req("GET", f"/accounts/{ACCOUNT}/workers/scripts/{WORKER}/settings")
+    return (out.get("result") or {}).get("bindings") or []
+
+
+def build_metadata(db_id):
+    return {
+        "main_module": "worker.js",
+        "compatibility_date": "2025-01-01",
+        # The load-bearing line: without "plain_text" here, a redeploy
+        # wipes dashboard variables; without "secret_text", secrets are
+        # at risk. Keep both, always.
+        "keep_bindings": ["secret_text", "plain_text"],
+        "bindings": [
+            {"type": "d1", "name": "DB", "id": db_id},
+            {"type": "plain_text", "name": "ALLOWED_USER_ID",
+             "text": os.environ["ALLOWED_USER_ID"]},
+            {"type": "plain_text", "name": "WAKE_EMAIL",
+             "text": os.environ["WAKE_EMAIL"]},
+            {"type": "plain_text", "name": "FROM_EMAIL",
+             "text": os.environ["FROM_EMAIL"]},
+        ],
+    }
+
+
 def main():
-    if "--force" not in sys.argv:
-        print(__doc__)
-        print("Refusing without --force (redeploy wipes dashboard secrets).")
-        sys.exit(3)
     for k in ("CF_API_TOKEN", "CF_ACCOUNT_ID", "ALLOWED_USER_ID",
               "WAKE_EMAIL", "FROM_EMAIL"):
         if not os.environ.get(k):
@@ -67,21 +97,17 @@ def main():
             db_id = out["result"]["uuid"]
     print("D1:", db_id)
 
+    # Preflight: never deploy over secret values stored as plain text.
+    before = {b.get("name"): b.get("type") for b in current_bindings()}
+    plain_secrets = [n for n in SECRET_NAMES if before.get(n) == "plain_text"]
+    if plain_secrets:
+        sys.exit("Refusing to deploy: " + ", ".join(plain_secrets) +
+                 " exist(s) as plain Text variables (visible in the "
+                 "dashboard). Convert them to type Secret first, then "
+                 "redeploy; keep_bindings will preserve them.")
     code = open(os.path.join(os.path.dirname(__file__), "..", "worker.js"),
                 "rb").read()
-    metadata = {
-        "main_module": "worker.js",
-        "compatibility_date": "2025-01-01",
-        "bindings": [
-            {"type": "d1", "name": "DB", "id": db_id},
-            {"type": "plain_text", "name": "ALLOWED_USER_ID",
-             "text": os.environ["ALLOWED_USER_ID"]},
-            {"type": "plain_text", "name": "WAKE_EMAIL",
-             "text": os.environ["WAKE_EMAIL"]},
-            {"type": "plain_text", "name": "FROM_EMAIL",
-             "text": os.environ["FROM_EMAIL"]},
-        ],
-    }
+    metadata = build_metadata(db_id)
     boundary = uuid.uuid4().hex
     body = (f"--{boundary}\r\nContent-Disposition: form-data; "
             f'name="metadata"\r\nContent-Type: application/json\r\n\r\n'
@@ -99,6 +125,19 @@ def main():
               f"/accounts/{ACCOUNT}/workers/scripts/{WORKER}/subdomain",
               json.dumps({"enabled": True}).encode())
     print("workers.dev subdomain:", sub.get("success"))
+    # Post-deploy verification: every secret that existed before must
+    # still exist as secret_text, and the plain vars must be present.
+    after = {b.get("name"): b.get("type") for b in current_bindings()}
+    lost = [n for n in SECRET_NAMES
+            if before.get(n) == "secret_text" and after.get(n) != "secret_text"]
+    missing_plain = [n for n in ("ALLOWED_USER_ID", "WAKE_EMAIL", "FROM_EMAIL")
+                     if after.get(n) != "plain_text"]
+    print("bindings after deploy:",
+          sorted((t, n) for n, t in after.items()))
+    if lost or missing_plain:
+        sys.exit(f"DEPLOY VERIFICATION FAILED lost_secrets={lost} "
+                 f"missing_plain={missing_plain}")
+    print("redeploy check: secrets and plain vars preserved")
     print("\nNext: set the 4 secrets in the Cloudflare dashboard "
           "(Workers -> muse-telegram-bridge -> Settings -> "
           "Variables and Secrets, type = Secret):")
