@@ -241,3 +241,13 @@ BOT_TOKEN="..." python3 scripts/send-telegram.py file <chat_id> ./report.pdf
 ## مجوز
 
 MIT
+
+## اسناد کامل پروژه
+
+- [STORY.md](STORY.md): تاریخچه کامل از پرامپت اول کاربر تا تست خواب موفق،
+  با شکست‌ها و عددهای واقعی.
+- [FOR-MUSE.md](FOR-MUSE.md): دستور کار دستیار Muse برای نصب از روی لینک ریپو.
+- [docs/decisions.md](docs/decisions.md): گزینه‌های بررسی‌شده و دلیل رد هرکدام.
+- [legacy-local-listener/](legacy-local-listener/README.md): کد نسخه اول
+  شنونده محلی و دلیل کنار گذاشتنش.
+- [CHANGELOG.md](CHANGELOG.md): تغییرات و درس‌های هر مرحله.
