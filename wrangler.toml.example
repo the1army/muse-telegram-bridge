@@ -12,3 +12,9 @@ FROM_EMAIL = "your-second-account@gmail.com"
 binding = "DB"
 database_name = "muse-telegram-queue"
 database_id = "PASTE-D1-UUID-HERE"
+
+# Secrets are NOT written here. Set them interactively:
+#   wrangler secret put BOT_TOKEN
+#   wrangler secret put GMAIL_APP_PASSWORD
+#   wrangler secret put WEBHOOK_SECRET
+#   wrangler secret put QUEUE_SECRET
