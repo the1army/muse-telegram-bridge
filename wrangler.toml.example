@@ -1,0 +1,13 @@
+name = "muse-telegram-bridge"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+ALLOWED_USER_ID = "123456789"          # numeric Telegram user id (only this user is served)
+WAKE_EMAIL = "you@muse.ai"            # your Muse Mail address
+FROM_EMAIL = "your-second-account@gmail.com"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "muse-telegram-queue"
+database_id = "PASTE-D1-UUID-HERE"
