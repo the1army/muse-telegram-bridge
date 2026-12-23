@@ -1,0 +1,177 @@
+// Muse Telegram bridge on Cloudflare: webhook -> D1 queue -> email wake.
+// Secrets (set by owner in CF dashboard, never in code):
+//   BOT_TOKEN, GMAIL_APP_PASSWORD, WEBHOOK_SECRET, QUEUE_SECRET
+// Vars: ALLOWED_USER_ID, WAKE_EMAIL, FROM_EMAIL
+import { connect } from "cloudflare:sockets";
+const MAX_FILE = 20 * 1024 * 1024;
+
+async function ensureSchema(env) {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS queue(
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       update_id INTEGER UNIQUE,
+       chat_id INTEGER, user_id INTEGER, username TEXT,
+       text TEXT, attachment TEXT, file_id TEXT, file_name TEXT,
+       file_size INTEGER, ts INTEGER, done INTEGER DEFAULT 0)`
+  ).run();
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)`).run();
+}
+
+async function tg(env, method, params) {
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  return r.json().catch(() => ({ ok: false }));
+}
+
+async function smtpSend(env, subject, bodyText) {
+  const socket = connect(
+    { hostname: "smtp.gmail.com", port: 465 },
+    { secureTransport: "on", allowHalfOpen: false });
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  let buf = "";
+  async function readReply() {
+    while (!/\r\n$/.test(buf) || !/^\d{3} /m.test(buf.split("\r\n").filter(Boolean).pop() || "")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\r\n").filter(Boolean);
+      if (lines.length && /^\d{3} /.test(lines[lines.length - 1])) break;
+    }
+    const out = buf; buf = "";
+    return out;
+  }
+  async function cmd(line, expect) {
+    await writer.write(enc.encode(line + "\r\n"));
+    const r = await readReply();
+    if (expect && !r.startsWith(expect)) throw new Error("smtp " + line.slice(0, 12) + ": " + r.slice(0, 120));
+    return r;
+  }
+  try {
+    const greet = await readReply();
+    if (!greet.startsWith("220")) throw new Error("smtp greet: " + greet.slice(0, 120));
+    await cmd("EHLO muse-telegram-bridge", "250");
+    await cmd("AUTH LOGIN", "334");
+    await cmd(btoa(env.FROM_EMAIL), "334");
+    await cmd(btoa(env.GMAIL_APP_PASSWORD), "235");
+    await cmd(`MAIL FROM:<${env.FROM_EMAIL}>`, "250");
+    await cmd(`RCPT TO:<${env.WAKE_EMAIL}>`, "250");
+    await cmd("DATA", "354");
+    const msg =
+      `From: Muse Telegram Bridge <${env.FROM_EMAIL}>\r\n` +
+      `To: <${env.WAKE_EMAIL}>\r\n` +
+      `Subject: =?UTF-8?B?${btoa(String.fromCharCode(...new TextEncoder().encode(subject)))}?=\r\n` +
+      "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" +
+      bodyText.replace(/\n/g, "\r\n") + "\r\n.\r\n";
+    await writer.write(enc.encode(msg));
+    const r = await readReply();
+    if (!r.startsWith("250")) throw new Error("smtp data: " + r.slice(0, 120));
+    await cmd("QUIT", "221").catch(() => {});
+    return "sent";
+  } finally {
+    try { await socket.close(); } catch (e) {}
+  }
+}
+
+async function wakeEmail(env) {
+  if (!env.GMAIL_APP_PASSWORD) return "no-gmail-password";
+  const now = Math.floor(Date.now() / 1000);
+  const last = await env.DB.prepare("SELECT v FROM meta WHERE k='last_wake'").first();
+  if (last && now - Number(last.v) < 30) return "debounced";
+  await env.DB.prepare(
+    "INSERT INTO meta(k,v) VALUES('last_wake',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+  ).bind(String(now)).run();
+  try {
+    return await smtpSend(env, "پیام تازه در تلگرام — بیدار شو",
+      "کاربر در ربات تلگرام پیام داد. صف را از پل کلودفلر بردار و جواب را فقط در تلگرام بده.");
+  } catch (e) {
+    return "smtp-error:" + String(e && e.message || e).slice(0, 140);
+  }
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    await ensureSchema(env);
+
+    if (url.pathname === "/health") {
+      const n = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
+      return Response.json({ ok: true, pending: n.c,
+        has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
+    }
+
+    if (url.pathname === "/setup" && req.method === "POST") {
+      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+        return new Response("forbidden", { status: 403 });
+      const hook = `${url.origin}/webhook`;
+      const out = await tg(env, "setWebhook", {
+        url: hook, secret_token: env.WEBHOOK_SECRET,
+        allowed_updates: ["message"], drop_pending_updates: false,
+      });
+      return Response.json({ setWebhook: out.ok, description: out.description || null });
+    }
+
+    if (url.pathname === "/webhook" && req.method === "POST") {
+      if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET)
+        return new Response("forbidden", { status: 403 });
+      const upd = await req.json().catch(() => null);
+      const msg = upd && upd.message;
+      if (!msg || !msg.from) return Response.json({ ok: true, ignored: "no-message" });
+      if (String(msg.from.id) !== String(env.ALLOWED_USER_ID))
+        return Response.json({ ok: true, ignored: "not-allowlisted" });
+      let attachment = null, fileId = null, fileName = null, fileSize = null;
+      for (const f of ["document", "photo", "video", "audio", "voice"]) {
+        if (msg[f]) {
+          const a = f === "photo" ? msg[f][msg[f].length - 1] : msg[f];
+          attachment = f; fileId = a.file_id; fileName = a.file_name || null;
+          fileSize = a.file_size || null;
+          break;
+        }
+      }
+      const text = msg.text || msg.caption || "";
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO queue(update_id,chat_id,user_id,username,text,attachment,file_id,file_name,file_size,ts)
+         VALUES(?,?,?,?,?,?,?,?,?,?)`
+      ).bind(upd.update_id, msg.chat.id, msg.from.id, msg.from.username || null,
+             text, attachment, fileId, fileName, fileSize,
+             msg.date || Math.floor(Date.now() / 1000)).run();
+      // Instant ack only when file is too big or always: short received note.
+      if (fileSize && fileSize > MAX_FILE) {
+        await tg(env, "sendMessage", { chat_id: msg.chat.id,
+          text: "فایل بالای ۲۰ مگابایته و نمی‌تونم دانلودش کنم؛ پیامت رسید ولی فایل رو کوچک‌تر بفرست." });
+      }
+      const wake = await wakeEmail(env);
+      return Response.json({ ok: true, queued: true, wake });
+    }
+
+    if (url.pathname === "/test-wake" && req.method === "POST") {
+      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+        return new Response("forbidden", { status: 403 });
+      await env.DB.prepare("DELETE FROM meta WHERE k='last_wake'").run();
+      return Response.json({ wake: await wakeEmail(env) });
+    }
+
+    if (url.pathname === "/queue" && req.method === "GET") {
+      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+        return new Response("forbidden", { status: 403 });
+      const { results } = await env.DB.prepare(
+        "SELECT * FROM queue WHERE done=0 ORDER BY id LIMIT 50").all();
+      return Response.json({ ok: true, items: results });
+    }
+
+    if (url.pathname === "/queue/ack" && req.method === "POST") {
+      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+        return new Response("forbidden", { status: 403 });
+      const body = await req.json().catch(() => ({}));
+      for (const id of body.ids || [])
+        await env.DB.prepare("UPDATE queue SET done=1 WHERE id=?").bind(id).run();
+      return Response.json({ ok: true });
+    }
+
+    return new Response("not found", { status: 404 });
+  },
+};
