@@ -145,14 +145,17 @@ export FROM_EMAIL="your-second-account@gmail.com"
 python3 scripts/deploy.py
 ```
 
-اسکریپت دیتابیس D1 را می‌سازد (یا پیدایش می‌کند)، ورکر را آپلود می‌کند و
+اسکریپت دیتابیس D1 را می‌سازد (یا پیدایش می‌کند) و با بایندینگ `DB` به ورکر وصلش می‌کند، ورکر را آپلود می‌کند و
 زیر دامنه `workers.dev` را فعال می‌کند.
 
 ### راه ب: wrangler
 
 `wrangler.toml.example` را به `wrangler.toml` کپی کنید، مقادیر را پر کنید،
 دیتابیس را با `wrangler d1 create muse-telegram-queue` بسازید و
-`wrangler deploy` بزنید.
+`wrangler deploy` بزنید. چهار راز مرحله ۷ را هم با
+`wrangler secret put BOT_TOKEN` و همین‌طور برای `GMAIL_APP_PASSWORD` و
+`WEBHOOK_SECRET` و `QUEUE_SECRET` وارد کنید؛ مقدارشان را wrangler
+تعاملی می‌پرسد و در فایل نوشته نمی‌شود.
 
 ## مرحله ۷: وارد کردن چهار Secret در کلودفلر
 
@@ -230,6 +233,17 @@ BOT_TOKEN="..." python3 scripts/send-telegram.py file <chat_id> ./report.pdf
 4. اگر جواب نیامد، `/health` را ببینید: اگر `pending` بالای صفر است پیام
    رسیده و صف شده و مشکل در بیداری است (مرحله ۴ و ۸)؛ اگر صفر است و
    پیامی هم نیامده، وب‌هوک را با مرحله ۹ دوباره ست کنید.
+
+## endpointهای پل
+
+| مسیر | کاربرد | قفل |
+|---|---|---|
+| `POST /webhook` | دریافت پیام تلگرام | هدر راز وب‌هوک تلگرام |
+| `GET /health` | چک سلامت و تعداد پیام منتظر | بدون راز، فقط وضعیت کلی |
+| `POST /setup` | ست‌کردن وب‌هوک تلگرام | `QUEUE_SECRET` |
+| `POST /test-wake` | فرستادن ایمیل بیدارباش تست | `QUEUE_SECRET` |
+| `GET /queue` | خواندن پیام‌های منتظر | `QUEUE_SECRET` |
+| `POST /queue/ack` | تأیید پردازش پیام‌ها | `QUEUE_SECRET` |
 
 ## امنیت
 
