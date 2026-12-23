@@ -7,15 +7,25 @@ Usage:
 
 Keep BOT_TOKEN in a secret store (e.g. Muse Secure Vault), never in code
 or chat. This script reads it from the environment only.
+
+Typing: `typing <chat_id> [seconds]` arms TYPING_PATH (default
+./telegram-typing.json, shared with listener.py) so the listener refreshes
+the typing indicator every 4s until the reply is sent or the expiry
+(default 180s) passes; `typing-stop <chat_id>` disarms it. Sending text or
+a file deletes TYPING_PATH first, so typing stops the moment the reply
+goes out. Only arm typing while actively working on the user's message,
+never when idle; after a progress message, re-arm it if still working.
 """
 import json
 import mimetypes
 import os
 import sys
+import time
 import urllib.request
 import uuid
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
+TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
 if not TOKEN:
     sys.exit("BOT_TOKEN env var is required")
 
@@ -46,16 +56,40 @@ def call(method, payload=None, files=None):
         return json.loads(r.read())
 
 
+def disarm_typing():
+    try:
+        os.unlink(TYPING_PATH)
+    except OSError:
+        pass
+
+
 def main():
-    if len(sys.argv) < 4:
+    if len(sys.argv) < 3:
         sys.exit(__doc__)
     kind, chat_id = sys.argv[1], sys.argv[2]
     if kind == "typing":
-        # One typing pulse (~5s in Telegram). To keep it visible until the
-        # reply lands, repeat every 4s while actively working and stop the
-        # moment the reply is sent; never pulse when idle.
+        seconds = int(sys.argv[3]) if len(sys.argv) > 3 else 180
+        parent = os.path.dirname(os.path.abspath(TYPING_PATH))
+        os.makedirs(parent, exist_ok=True)
+        tmp = TYPING_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"chat_id": int(chat_id), "message_id": None,
+                       "expires": int(time.time()) + seconds}, f)
+        os.replace(tmp, TYPING_PATH)
+        # One immediate pulse; the listener watcher refreshes it every 4s
+        # while TYPING_PATH exists and has not expired.
         out = call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
-    elif kind == "text":
+        print(json.dumps({"ok": out.get("ok"), "typing_seconds": seconds}))
+        return
+    if kind == "typing-stop":
+        disarm_typing()
+        print(json.dumps({"ok": True}))
+        return
+    if len(sys.argv) < 4:
+        sys.exit(__doc__)
+    # A real reply is going out: typing stops now, not after delivery.
+    disarm_typing()
+    if kind == "text":
         out = call("sendMessage", {"chat_id": chat_id, "text": sys.argv[3]})
     elif kind == "file":
         path = sys.argv[3]
@@ -68,7 +102,7 @@ def main():
             out = call("sendDocument", {"chat_id": chat_id, "caption": caption},
                        {"document": path})
     else:
-        sys.exit("kind must be text or file")
+        sys.exit("kind must be text, file, typing or typing-stop")
     print(json.dumps({"ok": out.get("ok"),
                       "message_id": (out.get("result") or {}).get("message_id")}))
 
