@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Awake-mode Telegram listener: direct getUpdates long polling.
+
+While Muse is awake this replaces the Cloudflare queue: the webhook is OFF
+(POST /webhook-off on the bridge) and this script reads Telegram directly,
+appending allowlisted messages to a local JSONL queue that Muse's periodic
+check (every few seconds) picks up. When Muse sleeps, heartbeats stop and
+the bridge Worker's cron watchdog re-arms the webhook, so the next message
+queues on Cloudflare and the wake email fires. Never run this while the
+webhook is armed: Telegram allows only one of webhook / getUpdates, and
+this script exits on that conflict so the CF queue fallback can take over.
+
+Environment:
+  BOT_TOKEN       bot token (from a secret store, never hardcode)
+  ALLOWED_USER_ID numeric Telegram user id (only this user is queued)
+  QUEUE_PATH      default ./telegram-queue.jsonl
+  STATE_PATH      default ./telegram-listener-state.json (getUpdates offset)
+  INBOX_DIR       default ./telegram-inbox (downloaded attachments <20MB)
+"""
+import fcntl
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+TOKEN = os.environ.get("BOT_TOKEN", "")
+ALLOWED = int(os.environ.get("ALLOWED_USER_ID", "0") or 0)
+QUEUE_PATH = os.environ.get("QUEUE_PATH", "./telegram-queue.jsonl")
+STATE_PATH = os.environ.get("STATE_PATH", "./telegram-listener-state.json")
+INBOX = os.environ.get("INBOX_DIR", "./telegram-inbox")
+MAX_FILE = 20 * 1024 * 1024
+if not TOKEN or not ALLOWED:
+    sys.exit("BOT_TOKEN and ALLOWED_USER_ID env vars are required")
+
+
+def api(method, params=None, timeout=70):
+    data = urllib.parse.urlencode(params or {}).encode()
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TOKEN}/{method}", data=data)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def load_offset():
+    try:
+        return int(json.load(open(STATE_PATH)).get("offset", 0))
+    except Exception:
+        return 0
+
+
+def save_offset(offset):
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"offset": offset}, f)
+    os.replace(tmp, STATE_PATH)
+
+
+def enqueue(item):
+    with open(QUEUE_PATH, "a") as f:
+        f.write(json.dumps(item, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def download_file(file_id, name_hint):
+    info = api("getFile", {"file_id": file_id}, timeout=30)
+    if not info.get("ok"):
+        return None, "getFile failed"
+    fp = info["result"]["file_path"]
+    if (info["result"].get("file_size") or 0) > MAX_FILE:
+        return None, "file over 20MB"
+    os.makedirs(INBOX, exist_ok=True)
+    safe = os.path.basename(name_hint or os.path.basename(fp)) or "file"
+    dest = os.path.join(INBOX, f"{int(time.time())}-{safe}")
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{fp}"
+    total = 0
+    with urllib.request.urlopen(url, timeout=120) as resp, open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE:
+                out.close(); os.unlink(dest)
+                return None, "file over 20MB"
+            out.write(chunk)
+    return dest, None
+
+
+def handle_message(msg):
+    sender = msg.get("from") or {}
+    if sender.get("id") != ALLOWED:
+        return  # allowlist: ignore everyone else completely
+    item = {"kind": "message", "message_id": msg.get("message_id"),
+            "chat_id": msg["chat"]["id"], "user_id": sender["id"],
+            "username": sender.get("username"),
+            "text": msg.get("text") or msg.get("caption") or "",
+            "ts": msg.get("date") or int(time.time())}
+    for field in ("document", "photo", "video", "audio", "voice"):
+        if field in msg:
+            att = msg[field][-1] if field == "photo" else msg[field]
+            item["attachment"] = field
+            item["file_id"] = att.get("file_id")
+            item["file_size"] = att.get("file_size")
+            if (att.get("file_size") or 0) > MAX_FILE:
+                item["file_error"] = "over 20MB, not downloaded"
+            else:
+                path, err = download_file(att["file_id"], att.get("file_name"))
+                item["file_path"] = path
+                if err:
+                    item["file_error"] = err
+            break
+    enqueue(item)
+
+
+def main():
+    lock = open(STATE_PATH + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another listener instance is running; exiting", flush=True)
+        return 0
+    offset = load_offset()
+    print(f"listener up, offset={offset}", flush=True)
+    backoff = 2
+    while True:
+        try:
+            resp = api("getUpdates",
+                       {"offset": offset, "timeout": 50,
+                        "allowed_updates": json.dumps(["message"])})
+            if not resp.get("ok"):
+                desc = str(resp.get("description") or "")
+                if "Conflict" in desc or "webhook" in desc:
+                    print(f"webhook conflict, exiting: {desc}", flush=True)
+                    return 0
+                raise RuntimeError(f"getUpdates not ok: {desc}")
+            backoff = 2
+            for upd in resp.get("result") or []:
+                offset = max(offset, upd["update_id"] + 1)
+                if "message" in upd:
+                    handle_message(upd["message"])
+            save_offset(offset)
+        except Exception as e:  # network hiccup: back off, never die silently
+            print(f"poll error: {e}; retry in {backoff}s", flush=True)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
