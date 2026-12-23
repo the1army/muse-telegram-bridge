@@ -1,9 +1,15 @@
 // Muse Telegram bridge on Cloudflare: webhook -> D1 queue -> email wake.
+// The email is ONLY for the initial wake: the local hook polls /queue every
+// few seconds while Muse is awake, so a recent authenticated poll
+// (meta.last_poll) means Muse is already awake and will pick the message
+// up from the queue — no wake email is sent then. Email goes out only when
+// no poll has been seen for AWAKE_WINDOW seconds (asleep / replaced).
 // Secrets (set by owner in CF dashboard, never in code):
 //   BOT_TOKEN, GMAIL_APP_PASSWORD, WEBHOOK_SECRET, QUEUE_SECRET
 // Vars: ALLOWED_USER_ID, WAKE_EMAIL, FROM_EMAIL
 import { connect } from "cloudflare:sockets";
 const MAX_FILE = 20 * 1024 * 1024;
+const AWAKE_WINDOW = 30; // seconds since last /queue poll => still awake
 
 async function ensureSchema(env) {
   await env.DB.prepare(
@@ -77,9 +83,13 @@ async function smtpSend(env, subject, bodyText) {
   }
 }
 
-async function wakeEmail(env) {
+async function wakeEmail(env, force = false) {
   if (!env.GMAIL_APP_PASSWORD) return "no-gmail-password";
   const now = Math.floor(Date.now() / 1000);
+  if (!force) {
+    const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
+    if (poll && now - Number(poll.v) < AWAKE_WINDOW) return "awake-no-email";
+  }
   const last = await env.DB.prepare("SELECT v FROM meta WHERE k='last_wake'").first();
   if (last && now - Number(last.v) < 30) return "debounced";
   await env.DB.prepare(
@@ -100,7 +110,11 @@ export default {
 
     if (url.pathname === "/health") {
       const n = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
+      const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
+      const now = Math.floor(Date.now() / 1000);
       return Response.json({ ok: true, pending: n.c,
+        last_poll_age_secs: poll ? now - Number(poll.v) : null,
+        awake: !!(poll && now - Number(poll.v) < AWAKE_WINDOW),
         has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
     }
 
@@ -152,12 +166,22 @@ export default {
       if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
         return new Response("forbidden", { status: 403 });
       await env.DB.prepare("DELETE FROM meta WHERE k='last_wake'").run();
-      return Response.json({ wake: await wakeEmail(env) });
+      // Default respects the awake check (returns "awake-no-email" and sends
+      // nothing while Muse is polling); ?force=1 sends a real test email.
+      return Response.json({ wake: await wakeEmail(env, url.searchParams.get("force") === "1") });
     }
 
     if (url.pathname === "/queue" && req.method === "GET") {
       if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
         return new Response("forbidden", { status: 403 });
+      // Heartbeat: an authenticated poll means Muse is awake. Refresh at
+      // most every 15s to keep D1 writes low (the hook polls every few secs).
+      const now = Math.floor(Date.now() / 1000);
+      const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
+      if (!poll || now - Number(poll.v) >= 15)
+        await env.DB.prepare(
+          "INSERT INTO meta(k,v) VALUES('last_poll',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+        ).bind(String(now)).run();
       const { results } = await env.DB.prepare(
         "SELECT * FROM queue WHERE done=0 ORDER BY id LIMIT 50").all();
       return Response.json({ ok: true, items: results });
