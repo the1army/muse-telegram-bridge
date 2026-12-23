@@ -1,0 +1,5 @@
+secrets.local.json
+config.local.json
+.env
+__pycache__/
+.wrangler/
