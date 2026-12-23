@@ -1,0 +1,20 @@
+[Unit]
+Description=Muse Telegram listener (long polling, allowlist only)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/USER/workspace/telegram-bridge
+ExecStart=/usr/bin/python3 /home/USER/workspace/telegram-bridge/listener.py
+Environment=https_proxy=http://hatch-egress-proxy:3128
+Environment=http_proxy=http://hatch-egress-proxy:3128
+Environment=HTTPS_PROXY=http://hatch-egress-proxy:3128
+Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
+Environment=JARVIS_AUTHD_SOCK=/run/hatch/auth/authd.sock
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
