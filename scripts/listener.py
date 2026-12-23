@@ -20,6 +20,9 @@ Environment:
                   send-telegram.py: while this file exists and has not
                   expired, typing is refreshed every 4s; sending the
                   reply deletes it, so typing stops when the reply lands)
+  STATUS_PATH     default ./telegram-status.json (shared with
+                  send-telegram.py: live-status message id inside the
+                  chat, edited at milestones, deleted when reply lands)
 """
 import fcntl
 import json
@@ -37,6 +40,7 @@ STATE_PATH = os.environ.get("STATE_PATH", "./telegram-listener-state.json")
 INBOX = os.environ.get("INBOX_DIR", "./telegram-inbox")
 MAX_FILE = 20 * 1024 * 1024
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
+STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
 if not TOKEN or not ALLOWED:
     sys.exit("BOT_TOKEN and ALLOWED_USER_ID env vars are required")
 
@@ -139,6 +143,22 @@ def handle_message(msg):
     # or the 180s expiry passes; taking the item off the queue is NOT the
     # end, because composing the reply is still in progress.
     arm_typing(msg["chat"]["id"], msg.get("message_id"))
+    # Live-status message inside the chat (Telegram has no custom top
+    # status text): edited at milestones, deleted when the reply lands.
+    try:
+        out = api("sendMessage",
+                  {"chat_id": msg["chat"]["id"],
+                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…"}, timeout=15)
+        sid = (out.get("result") or {}).get("message_id")
+        if sid:
+            parent = os.path.dirname(os.path.abspath(STATUS_PATH))
+            os.makedirs(parent, exist_ok=True)
+            with open(STATUS_PATH, "w") as f:
+                json.dump({"chat_id": msg["chat"]["id"],
+                           "status_message_id": sid,
+                           "for_message_id": msg.get("message_id")}, f)
+    except Exception:
+        pass
     item = {"kind": "message", "message_id": msg.get("message_id"),
             "chat_id": msg["chat"]["id"], "user_id": sender["id"],
             "username": sender.get("username"),
