@@ -23,6 +23,10 @@ async function ensureSchema(env) {
   ).run();
   await env.DB.prepare(
     `CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)`).run();
+  try {
+    await env.DB.prepare(
+      `ALTER TABLE queue ADD COLUMN status_message_id INTEGER`).run();
+  } catch (e) { /* column already exists */ }
 }
 
 async function tg(env, method, params) {
@@ -184,10 +188,17 @@ export default {
       ).bind(upd.update_id, msg.chat.id, msg.from.id, msg.from.username || null,
              text, attachment, fileId, fileName, fileSize,
              msg.date || Math.floor(Date.now() / 1000)).run();
-      // Instant typing indicator so the user sees the message landed
-      // while the wake email / agent turn is still on its way.
-      await tg(env, "sendChatAction", { chat_id: msg.chat.id, action: "typing" })
-        .catch(() => {});
+      // Instant live-status message (Telegram has no custom status text;
+      // an editable message is the closest equivalent). The agent edits
+      // it at milestones and deletes it when the reply is sent.
+      try {
+        const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
+          text: "⏳ پیامت رسید، دارم بیدار می‌شم و جواب می‌دم…" });
+        const sid = st && st.result && st.result.message_id;
+        if (sid) await env.DB.prepare(
+          "UPDATE queue SET status_message_id=? WHERE update_id=?"
+        ).bind(sid, upd.update_id).run();
+      } catch (e) {}
       // File too big: tell the user right away.
       if (fileSize && fileSize > MAX_FILE) {
         await tg(env, "sendMessage", { chat_id: msg.chat.id,
