@@ -16,11 +16,16 @@ Environment:
   QUEUE_PATH      default ./telegram-queue.jsonl
   STATE_PATH      default ./telegram-listener-state.json (getUpdates offset)
   INBOX_DIR       default ./telegram-inbox (downloaded attachments <20MB)
+  TYPING_PATH     default ./telegram-typing.json (shared with
+                  send-telegram.py: while this file exists and has not
+                  expired, typing is refreshed every 4s; sending the
+                  reply deletes it, so typing stops when the reply lands)
 """
 import fcntl
 import json
 import os
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -31,6 +36,7 @@ QUEUE_PATH = os.environ.get("QUEUE_PATH", "./telegram-queue.jsonl")
 STATE_PATH = os.environ.get("STATE_PATH", "./telegram-listener-state.json")
 INBOX = os.environ.get("INBOX_DIR", "./telegram-inbox")
 MAX_FILE = 20 * 1024 * 1024
+TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
 if not TOKEN or not ALLOWED:
     sys.exit("BOT_TOKEN and ALLOWED_USER_ID env vars are required")
 
@@ -89,10 +95,50 @@ def download_file(file_id, name_hint):
     return dest, None
 
 
+
+def arm_typing(chat_id, message_id, seconds=180):
+    """Typing stays on until the reply is sent (send-telegram.py deletes
+    TYPING_PATH) or the expiry passes. Only ever armed for an allowlisted
+    message, never when idle."""
+    try:
+        parent = os.path.dirname(os.path.abspath(TYPING_PATH))
+        os.makedirs(parent, exist_ok=True)
+        tmp = TYPING_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"chat_id": chat_id, "message_id": message_id,
+                       "expires": int(time.time()) + seconds}, f)
+        os.replace(tmp, TYPING_PATH)
+    except Exception:
+        pass
+
+
+def typing_watcher():
+    """Refresh the Telegram typing indicator every 4s while TYPING_PATH
+    exists and has not expired. No file = no typing, ever."""
+    while True:
+        try:
+            if os.path.exists(TYPING_PATH):
+                info = json.load(open(TYPING_PATH))
+                if time.time() < float(info.get("expires") or 0):
+                    api("sendChatAction",
+                        {"chat_id": info["chat_id"], "action": "typing"},
+                        timeout=15)
+                else:
+                    os.unlink(TYPING_PATH)
+        except Exception:
+            pass
+        time.sleep(4)
+
+
 def handle_message(msg):
     sender = msg.get("from") or {}
     if sender.get("id") != ALLOWED:
         return  # allowlist: ignore everyone else completely
+    # Instant typing indicator, before any file download or queueing delay.
+    # Stays on until send-telegram.py delivers the reply (deletes the file)
+    # or the 180s expiry passes; taking the item off the queue is NOT the
+    # end, because composing the reply is still in progress.
+    arm_typing(msg["chat"]["id"], msg.get("message_id"))
     item = {"kind": "message", "message_id": msg.get("message_id"),
             "chat_id": msg["chat"]["id"], "user_id": sender["id"],
             "username": sender.get("username"),
@@ -122,6 +168,7 @@ def main():
     except OSError:
         print("another listener instance is running; exiting", flush=True)
         return 0
+    threading.Thread(target=typing_watcher, daemon=True).start()
     offset = load_offset()
     print(f"listener up, offset={offset}", flush=True)
     backoff = 2
