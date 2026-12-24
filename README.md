@@ -194,9 +194,20 @@ Vault نگه می‌دارد و قانون کانال را رعایت می‌ک�
 برای فرستادن دستی پیام هم اسکریپت آماده هست:
 
 ```bash
-BOT_TOKEN="..." python3 scripts/send-telegram.py text <chat_id> "سلام"
-BOT_TOKEN="..." python3 scripts/send-telegram.py file <chat_id> ./report.pdf
+BOT_TOKEN="..." python3 scripts/send-telegram.py text <chat_id> --for manual-$(date +%s) "سلام"
+BOT_TOKEN="..." python3 scripts/send-telegram.py file <chat_id> --for manual-$(date +%s) ./report.pdf
 ```
+
+`--for` گارد ضدتکرار است و برای متن/فایل اجباری است: جواب هر پیام
+با `message_id` همان پیام فرستاده می‌شود (در دسته چندپیامی، بزرگ‌ترین
+شماره؛ فایل همراه جواب با `<id>-file`) و ارسال دوم برای همان شماره —
+مثلاً اجرای موازیِ تکراریِ دستیار — خودکار رد می‌شود. برای پیام دستی
+یا پیش‌فعالانه که جواب هیچ پیامی نیست، یک نشانه یکتا بدهید
+(`manual-<زمان>`). پیشرفت میانی فقط با ویرایش پیام وضعیت
+(`status <chat_id> --for <message_id> "..."`) است، نه حباب دوم؛
+شنونده هم با `HOOK_STATE_DIR` بعد از بیدارباش صف محلی را برمی‌دارد
+(`claimed-*.jsonl`) تا بیدارباش تکراری برای همان دسته نیاید.
+جزئیات در [muse-instructions.md](muse-instructions.md).
 
 ### ۱۰. تست خواب واقعی
 
