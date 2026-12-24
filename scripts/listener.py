@@ -45,10 +45,9 @@ INBOX = os.environ.get("INBOX_DIR", "./telegram-inbox")
 MAX_FILE = 20 * 1024 * 1024
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
 STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
-# Exactly-once queue claiming (optional): HOOK_STATE_DIR is the wake-hook's
-# state dir holding last_local_sig + last_local_wake_ts; REPLIED_PATH is
-# send-telegram.py's replied log. Unset HOOK_STATE_DIR disables claiming.
-HOOK_STATE_DIR = os.environ.get("HOOK_STATE_DIR", "")
+# REPLIED_PATH is send-telegram.py's replied log, used to archive claimed
+# batches. The wake hook claims the queue itself (mv to claimed-*.jsonl
+# beside QUEUE_PATH) when it wakes an agent: one wake per batch.
 REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
 if not TOKEN or not ALLOWED:
     sys.exit("BOT_TOKEN and ALLOWED_USER_ID env vars are required")
@@ -149,38 +148,15 @@ def heartbeat_watcher():
 
 
 def queue_claimer():
-    """Take the local queue away once the wake hook has woken an agent.
-
-    A hook that re-wakes while the queue file still sits there (or when a
-    new message changes its signature, old+new items together) spawns
-    parallel workers that each reply to the same message. Once hook state
-    shows a wake for exactly this queue signature and the file has been
-    quiet a few seconds, move it to claimed-*.jsonl beside QUEUE_PATH; new
-    messages then start a fresh queue with only themselves. A claimed
-    batch with no recorded reply returns to the queue after 15 minutes so
-    the hook re-wakes; a replied batch is archived as processing-*.jsonl.
+    """Archive/recover claimed batches (the hook claims the queue itself
+    when it wakes an agent). A claimed batch whose newest message has a
+    recorded reply is archived as processing-*.jsonl; an unanswered one
+    returns to the queue after 15 minutes so the hook wakes again.
     """
-    if not HOOK_STATE_DIR:
-        return
     queue_dir = os.path.dirname(os.path.abspath(QUEUE_PATH))
     while True:
         try:
             now = time.time()
-            if os.path.exists(QUEUE_PATH) and os.path.getsize(QUEUE_PATH) > 0:
-                mtime = os.path.getmtime(QUEUE_PATH)
-                if now - mtime >= 6:
-                    sig = hashlib.sha256(
-                        open(QUEUE_PATH, "rb").read()).hexdigest()[:16]
-                    try:
-                        last_sig = open(os.path.join(
-                            HOOK_STATE_DIR, "last_local_sig")).read().strip()
-                        wake_ts = int(open(os.path.join(
-                            HOOK_STATE_DIR, "last_local_wake_ts")).read().strip())
-                    except Exception:
-                        last_sig, wake_ts = "", 0
-                    if sig == last_sig and wake_ts >= mtime - 2:
-                        os.replace(QUEUE_PATH, os.path.join(
-                            queue_dir, f"claimed-{int(now)}-{sig}.jsonl"))
             try:
                 replied = {str(json.loads(line).get("for"))
                            for line in open(REPLIED_PATH) if line.strip()}
