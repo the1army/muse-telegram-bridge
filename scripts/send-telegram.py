@@ -7,12 +7,17 @@ Usage:
 
 Exactly-once: the final reply to an incoming message MUST carry
 --for <that message_id> (one final bubble; interim progress only via
-`status` edits). A second send with the same --for — e.g. a duplicate
-worker wake answering the same message — is refused under a file lock
-held across check+send+record (REPLIED_PATH, default
-./telegram-replied.jsonl). Without --for the id is inferred from
-STATUS_PATH's for_message_id, then from the tombstone the first reply
-left, so duplicate workers still resolve to the same id.
+`status` edits; max id for a batch, <id>-file for an attachment sent
+alongside, a unique token for proactive messages). A second send with
+the same --for — e.g. a duplicate worker wake answering the same
+message — is refused under a file lock held across check+send+record
+(REPLIED_PATH, default ./telegram-replied.jsonl). Text/file WITHOUT
+--for is refused outright: inferring the id from STATUS_PATH would
+misattribute a stale duplicate worker's late send to whatever newer
+message is live by then, deliver the old answer again, and block the
+new message's real reply. `status` accepts --for too; a stale worker
+whose message is no longer live then no-ops instead of overwriting the
+newer message's status.
 
 Keep BOT_TOKEN in a secret store (e.g. Muse Secure Vault), never in code
 or chat. This script reads it from the environment only.
@@ -131,12 +136,21 @@ def main():
     if kind == "status":
         if len(sys.argv) < 4:
             sys.exit(__doc__)
+        sargs = sys.argv[3:]
+        s_for = None
+        if len(sargs) >= 2 and sargs[0] == "--for":
+            s_for, sargs = sargs[1], sargs[2:]
         try:
             info = json.load(open(STATUS_PATH))
+            if s_for is not None and str(
+                    info.get("for_message_id")) != str(s_for):
+                print(json.dumps({"ok": True, "stale": True,
+                                  "for": s_for}))
+                return
             out = call("editMessageText",
                        {"chat_id": chat_id,
                         "message_id": info["status_message_id"],
-                        "text": sys.argv[3]})
+                        "text": " ".join(sargs)})
             print(json.dumps({"ok": out.get("ok")}))
         except Exception as e:
             print(json.dumps({"ok": False, "error": str(e)[:120]}))
@@ -159,19 +173,17 @@ def main():
     lock_f = open(REPLIED_PATH + ".lock", "a+")
     fcntl.flock(lock_f, fcntl.LOCK_EX)
     if for_id is None:
-        try:
-            for_id = json.load(open(STATUS_PATH)).get("for_message_id")
-        except Exception:
-            pass
-        if for_id is None:
-            try:
-                tomb = json.load(open(TOMBSTONE_PATH))
-                if int(time.time()) - int(tomb.get("ts") or 0) < 1800:
-                    for_id = tomb.get("for")
-            except Exception:
-                pass
-        if for_id is None:
-            for_id = f"auto-{int(time.time())}"
+        # Refuse rather than infer: inference from STATUS_PATH
+        # misattributes a stale duplicate worker's late send to whatever
+        # newer message is live by then. The caller has the incoming
+        # message_id in its payload; make it say so explicitly.
+        print(json.dumps({
+            "ok": False,
+            "error": "missing --for: retry with --for <incoming "
+                     "message_id> (max id for a batch, <id>-file for an "
+                     "attachment, unique token for proactive messages). "
+                     "Nothing was sent."}))
+        sys.exit(2)
     try:
         done = {str(json.loads(line).get("for"))
                 for line in open(REPLIED_PATH) if line.strip()}
