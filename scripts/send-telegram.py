@@ -24,13 +24,15 @@ or chat. This script reads it from the environment only.
 
 Typing: `typing <chat_id> [seconds]` arms TYPING_PATH (default
 ./telegram-typing.json, shared with listener.py) and starts the
-standalone typing_refresher.py process, which refreshes the typing
-indicator every 4s — separate from the listener, so a listener restart
-cannot freeze it mid-reply — until the reply is sent or the expiry
-(default 180s) passes; `typing-stop <chat_id>` disarms it. Sending text or
-a file deletes TYPING_PATH first, so typing stops the moment the reply
-goes out. Only arm typing while actively working on the user's message,
-never when idle; after a progress message, re-arm it if still working.
+standalone typing_refresher.py process; together with the listener's
+typing_watcher thread it refreshes the typing indicator every 3s and
+resumes it after a listener restart, until the reply is sent or the
+expiry (default 180s) passes. Every successful `status` edit also
+renews the expiry and revives the refresher, so typing cannot die
+mid-work on a long task. `typing-stop <chat_id>` disarms it. Sending
+text or a file deletes TYPING_PATH first, so typing stops the moment
+the reply goes out. Only arm typing while actively working on the
+user's message, never when idle.
 
 Live status: listener.py/worker send an editable status message inside the
 chat and record it in STATUS_PATH (default ./telegram-status.json, shared).
@@ -84,6 +86,60 @@ def call(method, payload=None, files=None):
         return json.loads(r.read())
 
 
+def ensure_refresher():
+    """Start typing_refresher.py if not already running (TYPING_PATH +
+    ".lock" held = running; a duplicate spawn would just exit)."""
+    try:
+        parent = os.path.dirname(os.path.abspath(TYPING_PATH))
+        os.makedirs(parent, exist_ok=True)
+        spawn = False
+        with open(TYPING_PATH + ".lock", "a+") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                spawn = True
+                fcntl.flock(probe, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if spawn:
+            here = os.path.dirname(os.path.abspath(__file__))
+            with open(TYPING_PATH + ".log", "a") as logf:
+                subprocess.Popen(
+                    [sys.executable,
+                     os.path.join(here, "typing_refresher.py")],
+                    stdout=logf, stderr=logf,
+                    stdin=subprocess.DEVNULL, start_new_session=True,
+                    env=os.environ.copy())
+    except Exception:
+        pass
+
+
+def renew_typing(chat_id, for_id, seconds=180):
+    """Extend typing while work is provably ongoing.
+
+    Called on every successful live-status edit: updating status means
+    the agent is still working, so push TYPING_PATH's expiry out and
+    revive the refresher if it died. Without this, typing expired 180s
+    after the incoming message (or died with a reaped refresher) and
+    never came back during long work. Only renews the flag belonging to
+    this chat/message; never arms typing from nothing, so an idle bot
+    still never shows "typing..."."""
+    try:
+        info = json.load(open(TYPING_PATH))
+        if str(info.get("chat_id")) != str(chat_id):
+            return
+        if (for_id is not None and info.get("message_id") is not None
+                and str(info.get("message_id")) != str(for_id)):
+            return
+        info["expires"] = int(time.time()) + seconds
+        tmp = TYPING_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(info, f)
+        os.replace(tmp, TYPING_PATH)
+    except Exception:
+        return
+    ensure_refresher()
+
+
 def disarm_typing():
     try:
         os.unlink(TYPING_PATH)
@@ -127,30 +183,9 @@ def main():
             json.dump({"chat_id": int(chat_id), "message_id": None,
                        "expires": int(time.time()) + seconds}, f)
         os.replace(tmp, TYPING_PATH)
-        # Start the standalone refresher if it is not already running
-        # (TYPING_PATH + ".lock" held = running; a duplicate spawn would
-        # exit). Typing renewal is separate from the listener on purpose.
-        try:
-            spawn = False
-            with open(TYPING_PATH + ".lock", "a+") as probe:
-                try:
-                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    spawn = True
-                    fcntl.flock(probe, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            if spawn:
-                here = os.path.dirname(os.path.abspath(__file__))
-                with open(TYPING_PATH + ".log", "a") as logf:
-                    subprocess.Popen(
-                        [sys.executable,
-                         os.path.join(here, "typing_refresher.py")],
-                        stdout=logf, stderr=logf,
-                        stdin=subprocess.DEVNULL, start_new_session=True,
-                        env=os.environ.copy())
-        except Exception:
-            pass
-        # One immediate pulse; typing_refresher.py refreshes it every 4s
+        ensure_refresher()
+        # One immediate pulse; refresher + listener watcher refresh
+        # it every 3s
         # while TYPING_PATH exists and has not expired.
         out = call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
         print(json.dumps({"ok": out.get("ok"), "typing_seconds": seconds}))
@@ -177,6 +212,9 @@ def main():
                        {"chat_id": chat_id,
                         "message_id": info["status_message_id"],
                         "text": " ".join(sargs)})
+            if out.get("ok"):
+                # Still working => keep "typing..." alive too.
+                renew_typing(chat_id, s_for)
             print(json.dumps({"ok": out.get("ok")}))
         except Exception as e:
             print(json.dumps({"ok": False, "error": str(e)[:120]}))
