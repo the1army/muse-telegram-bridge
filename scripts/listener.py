@@ -16,9 +16,16 @@ Stability: run normally, this script is its own supervisor — it spawns
 itself as a child (TG_LISTENER_CHILD=1) and restarts that child within
 seconds of any exit, so a crashed/killed listener does not wait for a
 throttled external watchdog or flip the bridge into sleep mode
-mid-conversation. Typing renewal is NOT here: typing_refresher.py is a
-separate process, so a listener restart cannot kill the "typing..."
-indicator mid-reply.
+mid-conversation. Typing renewal is belt-and-braces: typing_refresher.py
+is a separate process AND this listener runs a typing_watcher thread
+that refreshes sendChatAction from TYPING_PATH and resurrects the
+refresher if it died. Either alone was not enough — detached processes
+can be reaped together with the listener, and a restarted listener that
+never resumes typing for the message already being answered leaves the
+indicator dead a few seconds in. Every listener (re)start now resumes
+typing immediately from TYPING_PATH until the reply lands or it expires.
+If your environment offers systemd, run this listener as a service
+(Restart=always) so it is not reaped with detached processes at all.
 
 Environment:
   BOT_TOKEN       bot token (from a secret store, never hardcode)
@@ -29,7 +36,8 @@ Environment:
   TYPING_PATH     default ./telegram-typing.json (shared with
                   send-telegram.py and typing_refresher.py: while this
                   file exists and has not expired, the standalone
-                  typing_refresher.py process refreshes typing every 4s;
+                  typing_refresher.py process and the listener's typing_watcher
+                  thread refresh typing every 3s;
                   sending the reply deletes it, so typing stops when the
                   reply lands)
   STATUS_PATH     default ./telegram-status.json (shared with
@@ -163,8 +171,8 @@ def ensure_typing_process():
 def arm_typing(chat_id, message_id, seconds=180):
     """Typing stays on until the reply is sent (send-telegram.py deletes
     TYPING_PATH) or the expiry passes. Only ever armed for an allowlisted
-    message, never when idle. The refresh itself is done by the separate
-    typing_refresher.py process."""
+    message, never when idle. Refresh is done by typing_watcher below
+    plus the separate typing_refresher.py process."""
     try:
         parent = os.path.dirname(os.path.abspath(TYPING_PATH))
         os.makedirs(parent, exist_ok=True)
@@ -176,6 +184,39 @@ def arm_typing(chat_id, message_id, seconds=180):
     except Exception:
         pass
     ensure_typing_process()
+
+
+def typing_watcher():
+    """Keep "typing..." alive from inside the listener, resuming on restart.
+
+    TYPING_PATH is the single source of truth (armed by handle_message /
+    send-telegram.py, deleted when the reply goes out, expiry as the
+    backstop). While it is valid this thread sends sendChatAction every
+    3s (Telegram shows typing for ~5s) and makes sure the standalone
+    typing_refresher.py backup is running. Because the thread starts
+    with every listener child, a restart mid-reply resumes the indicator
+    at once. Only ever types in the allowlisted owner's chat; never
+    when idle (no file or expired = silent)."""
+    last_sent = 0.0
+    last_key = None
+    while True:
+        try:
+            info = json.load(open(TYPING_PATH))
+            if time.time() < float(info.get("expires") or 0):
+                chat_id = info.get("chat_id")
+                if not ALLOWED or str(chat_id) == str(ALLOWED):
+                    key = (str(chat_id), str(info.get("message_id")))
+                    now = time.time()
+                    if key != last_key or now - last_sent >= 3:
+                        api("sendChatAction",
+                            {"chat_id": chat_id, "action": "typing"},
+                            timeout=10)
+                        last_sent = now
+                        last_key = key
+                        ensure_typing_process()
+        except Exception:
+            pass
+        time.sleep(1)
 
 
 def heartbeat_watcher():
@@ -399,8 +440,10 @@ def main():
     except OSError:
         log("another listener instance is running; exiting")
         return 0
-    # No typing thread here: typing_refresher.py refreshes the indicator
-    # as its own process, immune to listener restarts.
+    # Typing watcher thread: refreshes the indicator itself and revives
+    # the standalone typing_refresher.py backup; resumes from
+    # TYPING_PATH immediately after any restart.
+    threading.Thread(target=typing_watcher, daemon=True).start()
     threading.Thread(target=heartbeat_watcher, daemon=True).start()
     threading.Thread(target=queue_claimer, daemon=True).start()
     offset = load_offset()
