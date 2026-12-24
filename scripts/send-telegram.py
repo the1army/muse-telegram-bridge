@@ -23,8 +23,10 @@ Keep BOT_TOKEN in a secret store (e.g. Muse Secure Vault), never in code
 or chat. This script reads it from the environment only.
 
 Typing: `typing <chat_id> [seconds]` arms TYPING_PATH (default
-./telegram-typing.json, shared with listener.py) so the listener refreshes
-the typing indicator every 4s until the reply is sent or the expiry
+./telegram-typing.json, shared with listener.py) and starts the
+standalone typing_refresher.py process, which refreshes the typing
+indicator every 4s — separate from the listener, so a listener restart
+cannot freeze it mid-reply — until the reply is sent or the expiry
 (default 180s) passes; `typing-stop <chat_id>` disarms it. Sending text or
 a file deletes TYPING_PATH first, so typing stops the moment the reply
 goes out. Only arm typing while actively working on the user's message,
@@ -41,6 +43,7 @@ import fcntl
 import json
 import mimetypes
 import os
+import subprocess
 import sys
 import time
 import urllib.request
@@ -124,7 +127,30 @@ def main():
             json.dump({"chat_id": int(chat_id), "message_id": None,
                        "expires": int(time.time()) + seconds}, f)
         os.replace(tmp, TYPING_PATH)
-        # One immediate pulse; the listener watcher refreshes it every 4s
+        # Start the standalone refresher if it is not already running
+        # (TYPING_PATH + ".lock" held = running; a duplicate spawn would
+        # exit). Typing renewal is separate from the listener on purpose.
+        try:
+            spawn = False
+            with open(TYPING_PATH + ".lock", "a+") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    spawn = True
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            if spawn:
+                here = os.path.dirname(os.path.abspath(__file__))
+                with open(TYPING_PATH + ".log", "a") as logf:
+                    subprocess.Popen(
+                        [sys.executable,
+                         os.path.join(here, "typing_refresher.py")],
+                        stdout=logf, stderr=logf,
+                        stdin=subprocess.DEVNULL, start_new_session=True,
+                        env=os.environ.copy())
+        except Exception:
+            pass
+        # One immediate pulse; typing_refresher.py refreshes it every 4s
         # while TYPING_PATH exists and has not expired.
         out = call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
         print(json.dumps({"ok": out.get("ok"), "typing_seconds": seconds}))
