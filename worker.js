@@ -114,8 +114,35 @@ async function wakeEmail(env, force = false) {
   }
 }
 
+// Typing keeper: a single sendChatAction expires after ~5s, and in sleep
+// mode nobody refreshed it until Muse woke and the local refresher
+// started — so the owner saw no typing for the whole wake gap. The webhook
+// handler keeps pulsing via waitUntil, and the per-minute cron continues
+// the pulses while the queue item is unacked (capped at 6 min from the
+// message, so a lost ack cannot type forever). Stops as soon as the item
+// is acked, which happens right after the reply is sent.
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+async function typingLoop(env, chatId, updateId, seconds) {
+  const deadline = Date.now() + seconds * 1000;
+  let pulse = 0;
+  while (Date.now() < deadline) {
+    try {
+      await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" });
+    } catch (e) {}
+    await sleepMs(4000);
+    pulse += 1;
+    if (pulse % 2 === 0) { // ack check every ~8s, keeps D1/CPU low
+      try {
+        const row = await env.DB.prepare(
+          "SELECT done FROM queue WHERE update_id=?").bind(updateId).first();
+        if (!row || row.done) return;
+      } catch (e) {}
+    }
+  }
+}
+
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     await ensureSchema(env);
 
@@ -226,6 +253,10 @@ export default {
         await tg(env, "sendMessage", { chat_id: msg.chat.id,
           text: "فایل بالای ۲۰ مگابایته و نمی‌تونم دانلودش کنم؛ پیامت رسید ولی فایل رو کوچک‌تر بفرست." });
       }
+      // Keep "typing…" alive through the wake gap (see typingLoop). Start
+      // before the wake email so pulses continue during SMTP too.
+      if (ctx && ctx.waitUntil)
+        ctx.waitUntil(typingLoop(env, msg.chat.id, upd.update_id, 55));
       const wake = await wakeEmail(env);
       return Response.json({ ok: true, queued: true, wake });
     }
@@ -274,6 +305,20 @@ export default {
   // Telegram held meanwhile are delivered to the webhook (not dropped).
   async scheduled(event, env, ctx) {
     await ensureSchema(env);
+    // Typing keeper first: while a sleep-mode message is unacked and
+    // recent, pulse typing for most of this minute (the webhook's
+    // waitUntil loop covers the first ~55s; this covers every minute
+    // after, until ack or the 6-minute cap). Runs even if heartbeats
+    // resumed — duplicate pulses with the local refresher are harmless,
+    // and ack (right after the reply) stops both.
+    try {
+      const pending = await env.DB.prepare(
+        "SELECT update_id, chat_id, ts FROM queue WHERE done=0 ORDER BY id DESC LIMIT 1"
+      ).first();
+      const now0 = Math.floor(Date.now() / 1000);
+      if (pending && now0 - Number(pending.ts) < 360)
+        await typingLoop(env, pending.chat_id, pending.update_id, 55);
+    } catch (e) {}
     const now = Math.floor(Date.now() / 1000);
     const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
     if (poll && now - Number(poll.v) < SLEEP_AFTER) return; // awake, direct mode
