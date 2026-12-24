@@ -23,6 +23,8 @@ Environment:
   STATUS_PATH     default ./telegram-status.json (shared with
                   send-telegram.py: live-status message id inside the
                   chat, edited at milestones, deleted when reply lands)
+  BRIDGE_URL      bridge Worker base URL (for the awake heartbeat)
+  QUEUE_SECRET    bridge queue secret (heartbeat auth; secret store only)
 """
 import fcntl
 import json
@@ -116,6 +118,29 @@ def arm_typing(chat_id, message_id, seconds=180):
         pass
 
 
+def heartbeat_watcher():
+    """Prove to the bridge Worker that Muse is awake, from the listener
+    itself every 20s. Do NOT rely only on a periodic hook/cron heartbeat:
+    if that polling pauses >75s during a long agent turn, the Worker's
+    watchdog wrongly re-arms the webhook mid-conversation and status
+    messages claim Muse was asleep while she was talking. Listener
+    alive = awake. No BRIDGE_URL/QUEUE_SECRET = heartbeat disabled."""
+    bridge = os.environ.get("BRIDGE_URL", "").rstrip("/")
+    secret = os.environ.get("QUEUE_SECRET", "")
+    if not bridge or not secret:
+        return
+    while True:
+        try:
+            req = urllib.request.Request(
+                bridge + "/heartbeat", data=b"", method="POST",
+                headers={"Authorization": f"Bearer {secret}",
+                         "User-Agent": "Mozilla/5.0"})
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception:
+            pass
+        time.sleep(20)
+
+
 def typing_watcher():
     """Refresh the Telegram typing indicator every 4s while TYPING_PATH
     exists and has not expired. No file = no typing, ever."""
@@ -146,6 +171,17 @@ def handle_message(msg):
     # Live-status message inside the chat (Telegram has no custom top
     # status text): edited at milestones, deleted when the reply lands.
     try:
+        # Delete the previous live-status first: rapid consecutive messages
+        # must not stack stale status bubbles that the sender can no longer
+        # delete (STATUS_PATH only tracks the newest one).
+        try:
+            old = json.load(open(STATUS_PATH))
+            if old.get("status_message_id"):
+                api("deleteMessage",
+                    {"chat_id": msg["chat"]["id"],
+                     "message_id": old["status_message_id"]}, timeout=10)
+        except Exception:
+            pass
         out = api("sendMessage",
                   {"chat_id": msg["chat"]["id"],
                    "text": "⏳ پیامت رسید، دارم جواب می‌دم…"}, timeout=15)
@@ -189,6 +225,7 @@ def main():
         print("another listener instance is running; exiting", flush=True)
         return 0
     threading.Thread(target=typing_watcher, daemon=True).start()
+    threading.Thread(target=heartbeat_watcher, daemon=True).start()
     offset = load_offset()
     print(f"listener up, offset={offset}", flush=True)
     backoff = 2
