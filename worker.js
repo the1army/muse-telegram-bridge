@@ -1,12 +1,15 @@
-// Muse Telegram bridge on Cloudflare: webhook -> D1 queue -> email wake.
-// The email is ONLY for the initial wake: the local hook polls /queue every
-// few seconds while Muse is awake, so a recent authenticated poll
-// (meta.last_poll) means Muse is already awake and will pick the message
-// up from the queue — no wake email is sent then. Email goes out only when
-// no poll has been seen for AWAKE_WINDOW seconds (asleep / replaced).
+// Muse Telegram bridge on Cloudflare — the sleep path only:
+// Telegram webhook -> D1 queue -> wake email to Muse Mail.
+//
+// While Muse is awake the webhook is OFF and Muse reads Telegram
+// directly (scripts/listener.py), sending POST /heartbeat every ~20s.
+// The cron watchdog below re-arms the webhook once the heartbeat has
+// been stale for SLEEP_AFTER seconds; the next message then queues
+// here and the wake email fires. A recent heartbeat (meta.last_poll)
+// also suppresses the wake email: Muse is already up.
 // Secrets (set by owner in CF dashboard, never in code):
 //   BOT_TOKEN, GMAIL_APP_PASSWORD, WEBHOOK_SECRET, QUEUE_SECRET
-// Vars: ALLOWED_USER_ID, WAKE_EMAIL, FROM_EMAIL
+// Vars: ALLOWED_USER_ID, WAKE_EMAIL, FROM_EMAIL, WORKER_URL
 import { connect } from "cloudflare:sockets";
 const MAX_FILE = 20 * 1024 * 1024;
 const AWAKE_WINDOW = 30; // seconds since last poll/heartbeat => still awake
