@@ -27,7 +27,7 @@ Typing: `typing <chat_id> [seconds]` arms TYPING_PATH (default
 standalone typing_refresher.py process; together with the listener's
 typing_watcher thread it refreshes the typing indicator every 3s and
 resumes it after a listener restart, until the reply is sent or the
-expiry (default 180s) passes. Every successful `status` edit also
+expiry (15-minute backstop) passes. Every successful `status` edit also
 renews the expiry and revives the refresher, so typing cannot die
 mid-work on a long task. `typing-stop <chat_id>` disarms it. Sending
 text or a file deletes TYPING_PATH first, so typing stops the moment
@@ -113,18 +113,27 @@ def ensure_refresher():
         pass
 
 
-def renew_typing(chat_id, for_id, seconds=180):
+def renew_typing(chat_id, for_id, seconds=900):
     """Extend typing while work is provably ongoing.
 
     Called on every successful live-status edit: updating status means
     the agent is still working, so push TYPING_PATH's expiry out and
-    revive the refresher if it died. Without this, typing expired 180s
-    after the incoming message (or died with a reaped refresher) and
-    never came back during long work. Only renews the flag belonging to
-    this chat/message; never arms typing from nothing, so an idle bot
-    still never shows "typing..."."""
+    revive the refresher if it died. Without this, typing expired
+    minutes after the incoming message (or died with a reaped refresher)
+    and never came back during long work. If the flag already expired
+    and was deleted, a successful status edit is proof of ongoing work,
+    so re-arm it fresh for this message. Only ever for this
+    chat/message, and only on a status edit — an idle bot still never
+    shows "typing...". Expiry is a 15-minute backstop (matching the
+    claimed-batch recovery window), not the normal stop: the reply
+    deletes the flag the moment it lands."""
     try:
-        info = json.load(open(TYPING_PATH))
+        try:
+            info = json.load(open(TYPING_PATH))
+        except Exception:
+            info = {"chat_id": int(chat_id),
+                    "message_id": int(for_id) if str(for_id).isdigit()
+                    else None}
         if str(info.get("chat_id")) != str(chat_id):
             return
         if (for_id is not None and info.get("message_id") is not None
@@ -175,7 +184,7 @@ def main():
         sys.exit(__doc__)
     kind, chat_id = sys.argv[1], sys.argv[2]
     if kind == "typing":
-        seconds = int(sys.argv[3]) if len(sys.argv) > 3 else 180
+        seconds = int(sys.argv[3]) if len(sys.argv) > 3 else 900
         parent = os.path.dirname(os.path.abspath(TYPING_PATH))
         os.makedirs(parent, exist_ok=True)
         tmp = TYPING_PATH + ".tmp"
