@@ -354,6 +354,16 @@ def handle_message(msg):
                 json.dump({"chat_id": msg["chat"]["id"],
                            "status_message_id": sid,
                            "for_message_id": msg.get("message_id")}, f)
+        # Sending the status message clears the chat action in the
+        # client (same as editing it — observed 2026-12-24), so pulse
+        # typing again right after it instead of waiting for the
+        # watcher's next 3s refresh.
+        try:
+            api("sendChatAction",
+                {"chat_id": msg["chat"]["id"], "action": "typing"},
+                timeout=10)
+        except Exception:
+            pass
     except Exception:
         pass
     item = {"kind": "message", "message_id": msg.get("message_id"),
