@@ -222,8 +222,18 @@ def main():
                         "message_id": info["status_message_id"],
                         "text": " ".join(sargs)})
             if out.get("ok"):
-                # Still working => keep "typing..." alive too.
+                # Still working => keep "typing..." alive too. The edit
+                # itself clears the chat action in the Telegram client
+                # (observed 2026-12-24: editing the status made
+                # "typing..." vanish until the next 3s refresh), so
+                # re-pulse it immediately after the edit, not just
+                # extend the flag.
                 renew_typing(chat_id, s_for)
+                try:
+                    call("sendChatAction",
+                         {"chat_id": chat_id, "action": "typing"})
+                except Exception:
+                    pass
             print(json.dumps({"ok": out.get("ok")}))
         except Exception as e:
             print(json.dumps({"ok": False, "error": str(e)[:120]}))
