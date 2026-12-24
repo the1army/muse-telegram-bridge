@@ -12,8 +12,11 @@
 // Vars: ALLOWED_USER_ID, WAKE_EMAIL, FROM_EMAIL, WORKER_URL
 import { connect } from "cloudflare:sockets";
 const MAX_FILE = 20 * 1024 * 1024;
-const AWAKE_WINDOW = 30; // seconds since last poll/heartbeat => still awake
-const SLEEP_AFTER = 75; // no heartbeat this long => asleep: cron restores webhook
+// Grace periods (owner, 2026-12-24): a momentary listener/heartbeat gap
+// must NOT flip to Cloudflare + wake email mid-conversation. The listener
+// itself heartbeats every 20s; only a long silence means real sleep.
+const AWAKE_WINDOW = 120; // heartbeat this recent => awake/transitioning: no wake email
+const SLEEP_AFTER = 180; // no heartbeat this long => asleep: cron restores webhook
 
 async function ensureSchema(env) {
   await env.DB.prepare(
@@ -197,9 +200,22 @@ export default {
       // Typing on top plus live-status message inside the chat.
       await tg(env, "sendChatAction", { chat_id: msg.chat.id, action: "typing" })
         .catch(() => {});
+      // Delete earlier pending status bubbles first so rapid messages do
+      // not stack stale statuses in the chat.
       try {
+        const olds = await env.DB.prepare(
+          "SELECT status_message_id FROM queue WHERE done=0 AND chat_id=? AND status_message_id IS NOT NULL AND update_id<>?"
+        ).bind(msg.chat.id, upd.update_id).all();
+        for (const o of olds.results || [])
+          await tg(env, "deleteMessage",
+            { chat_id: msg.chat.id, message_id: o.status_message_id }).catch(() => {});
+      } catch (e) {}
+      try {
+        // Neutral wording, same as awake mode: this webhook can also fire
+        // during a transition while Muse is already awake, so never claim
+        // she was asleep.
         const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-          text: "⏳ پیامت رسید، دارم بیدار می‌شم و جواب می‌دم…" });
+          text: "⏳ پیامت رسید، دارم جواب می‌دم…" });
         const sid = st && st.result && st.result.message_id;
         if (sid) await env.DB.prepare(
           "UPDATE queue SET status_message_id=? WHERE update_id=?"
