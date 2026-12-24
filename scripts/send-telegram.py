@@ -2,8 +2,17 @@
 """Send a Telegram message/file as the bridge bot.
 
 Usage:
-  BOT_TOKEN=... python3 scripts/send-telegram.py text <chat_id> <text>
-  BOT_TOKEN=... python3 scripts/send-telegram.py file <chat_id> <path> [caption]
+  BOT_TOKEN=... python3 scripts/send-telegram.py text <chat_id> [--for <message_id>] <text>
+  BOT_TOKEN=... python3 scripts/send-telegram.py file <chat_id> [--for <message_id>] <path> [caption]
+
+Exactly-once: the final reply to an incoming message MUST carry
+--for <that message_id> (one final bubble; interim progress only via
+`status` edits). A second send with the same --for — e.g. a duplicate
+worker wake answering the same message — is refused under a file lock
+held across check+send+record (REPLIED_PATH, default
+./telegram-replied.jsonl). Without --for the id is inferred from
+STATUS_PATH's for_message_id, then from the tombstone the first reply
+left, so duplicate workers still resolve to the same id.
 
 Keep BOT_TOKEN in a secret store (e.g. Muse Secure Vault), never in code
 or chat. This script reads it from the environment only.
@@ -23,6 +32,7 @@ sending text/file deletes it first so no stale status remains. `delete
 <chat_id> <message_id>` deletes a status message by id (sleep path, where
 the id comes from the queue row's status_message_id).
 """
+import fcntl
 import json
 import mimetypes
 import os
@@ -34,6 +44,8 @@ import uuid
 TOKEN = os.environ.get("BOT_TOKEN", "")
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
 STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
+REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
+TOMBSTONE_PATH = os.environ.get("TOMBSTONE_PATH", "./telegram-status-tombstone.json")
 if not TOKEN:
     sys.exit("BOT_TOKEN env var is required")
 
@@ -71,10 +83,19 @@ def disarm_typing():
         pass
 
 
-def clear_status(chat_id):
-    """Delete the live-status message recorded in STATUS_PATH, if any."""
+def clear_status(chat_id, for_id=None):
+    """Delete the live-status message recorded in STATUS_PATH, if any.
+
+    Only when it belongs to this reply: a newer incoming message's status
+    must survive an older reply landing after it."""
     try:
         info = json.load(open(STATUS_PATH))
+    except Exception:
+        return
+    if for_id is not None and str(info.get("for_message_id")) not in (
+            str(for_id), "None"):
+        return
+    try:
         call("deleteMessage", {"chat_id": chat_id,
                                "message_id": info["status_message_id"]})
     except Exception:
@@ -127,16 +148,46 @@ def main():
                                      "message_id": sys.argv[3]})
         print(json.dumps({"ok": out.get("ok")}))
         return
-    if len(sys.argv) < 4:
+    args = sys.argv[3:]
+    for_id = None
+    if len(args) >= 2 and args[0] == "--for":
+        for_id, args = args[1], args[2:]
+    if not args:
         sys.exit(__doc__)
-    # A real reply is going out: typing + live status stop now.
+    # Exactly-once guard: serialize sends, refuse a second final reply for
+    # the same incoming message_id (duplicate wakes / parallel workers).
+    lock_f = open(REPLIED_PATH + ".lock", "a+")
+    fcntl.flock(lock_f, fcntl.LOCK_EX)
+    if for_id is None:
+        try:
+            for_id = json.load(open(STATUS_PATH)).get("for_message_id")
+        except Exception:
+            pass
+        if for_id is None:
+            try:
+                tomb = json.load(open(TOMBSTONE_PATH))
+                if int(time.time()) - int(tomb.get("ts") or 0) < 1800:
+                    for_id = tomb.get("for")
+            except Exception:
+                pass
+        if for_id is None:
+            for_id = f"auto-{int(time.time())}"
+    try:
+        done = {str(json.loads(line).get("for"))
+                for line in open(REPLIED_PATH) if line.strip()}
+    except Exception:
+        done = set()
+    if str(for_id) in done:
+        print(json.dumps({"ok": True, "duplicate": True, "for": for_id}))
+        return
+    # A real reply is going out: typing stops now; live status is deleted
+    # after a successful send (below), only if it belongs to this reply.
     disarm_typing()
-    clear_status(chat_id)
     if kind == "text":
-        out = call("sendMessage", {"chat_id": chat_id, "text": sys.argv[3]})
+        out = call("sendMessage", {"chat_id": chat_id, "text": args[0]})
     elif kind == "file":
-        path = sys.argv[3]
-        caption = sys.argv[4] if len(sys.argv) > 4 else ""
+        path = args[0]
+        caption = args[1] if len(args) > 1 else ""
         ext = os.path.splitext(path)[1].lower()
         if ext in (".jpg", ".jpeg", ".png", ".webp"):
             out = call("sendPhoto", {"chat_id": chat_id, "caption": caption},
@@ -146,6 +197,20 @@ def main():
                        {"document": path})
     else:
         sys.exit("kind must be text, file, typing, typing-stop, status or delete")
+    if out.get("ok"):
+        with open(REPLIED_PATH, "a") as f:
+            f.write(json.dumps(
+                {"for": for_id, "ts": int(time.time()),
+                 "sent_message_id": (out.get("result") or {}).get("message_id")}
+            ) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            with open(TOMBSTONE_PATH, "w") as f:
+                json.dump({"for": for_id, "ts": int(time.time())}, f)
+        except Exception:
+            pass
+        clear_status(chat_id, for_id)
     print(json.dumps({"ok": out.get("ok"),
                       "message_id": (out.get("result") or {}).get("message_id")}))
 
