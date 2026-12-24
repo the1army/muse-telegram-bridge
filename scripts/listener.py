@@ -6,9 +6,19 @@ While Muse is awake this replaces the Cloudflare queue: the webhook is OFF
 appending allowlisted messages to a local JSONL queue that Muse's periodic
 check (every few seconds) picks up. When Muse sleeps, heartbeats stop and
 the bridge Worker's cron watchdog re-arms the webhook, so the next message
-queues on Cloudflare and the wake email fires. Never run this while the
-webhook is armed: Telegram allows only one of webhook / getUpdates, and
-this script exits on that conflict so the CF queue fallback can take over.
+queues on Cloudflare and the wake email fires. Telegram allows only one
+of webhook / getUpdates: if the webhook is armed while this listener is
+running (409 conflict), the listener reclaims Telegram itself — POST
+/webhook-off to the bridge, pending updates kept — and resumes polling,
+because a running listener means Muse is awake.
+
+Stability: run normally, this script is its own supervisor — it spawns
+itself as a child (TG_LISTENER_CHILD=1) and restarts that child within
+seconds of any exit, so a crashed/killed listener does not wait for a
+throttled external watchdog or flip the bridge into sleep mode
+mid-conversation. Typing renewal is NOT here: typing_refresher.py is a
+separate process, so a listener restart cannot kill the "typing..."
+indicator mid-reply.
 
 Environment:
   BOT_TOKEN       bot token (from a secret store, never hardcode)
@@ -17,9 +27,11 @@ Environment:
   STATE_PATH      default ./telegram-listener-state.json (getUpdates offset)
   INBOX_DIR       default ./telegram-inbox (downloaded attachments <20MB)
   TYPING_PATH     default ./telegram-typing.json (shared with
-                  send-telegram.py: while this file exists and has not
-                  expired, typing is refreshed every 4s; sending the
-                  reply deletes it, so typing stops when the reply lands)
+                  send-telegram.py and typing_refresher.py: while this
+                  file exists and has not expired, the standalone
+                  typing_refresher.py process refreshes typing every 4s;
+                  sending the reply deletes it, so typing stops when the
+                  reply lands)
   STATUS_PATH     default ./telegram-status.json (shared with
                   send-telegram.py: live-status message id inside the
                   chat, edited at milestones, deleted when reply lands)
@@ -31,9 +43,12 @@ import glob
 import hashlib
 import json
 import os
+import signal
+import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -51,6 +66,14 @@ STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
 REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
 if not TOKEN or not ALLOWED:
     sys.exit("BOT_TOKEN and ALLOWED_USER_ID env vars are required")
+# Last successful getUpdates return; the heartbeat only proves "awake"
+# while polling is actually healthy (a listener stuck on 409 must not
+# keep telling the bridge everything is fine).
+LAST_POLL_OK = [time.time()]
+
+
+def log(msg):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
 
 def api(method, params=None, timeout=70):
@@ -108,10 +131,40 @@ def download_file(file_id, name_hint):
 
 
 
+def ensure_typing_process():
+    """Start the standalone typing refresher if it is not already running.
+
+    Typing renewal lives outside the listener on purpose: a listener
+    death/restart must not freeze the indicator mid-reply.
+    typing_refresher.py holds TYPING_PATH + ".lock" for its whole life;
+    if the lock is taken, a refresher is already running. Races are
+    harmless: the loser of the lock exits immediately. No conflict with
+    polling — the refresher only calls sendChatAction, never getUpdates.
+    """
+    try:
+        parent = os.path.dirname(os.path.abspath(TYPING_PATH))
+        os.makedirs(parent, exist_ok=True)
+        with open(TYPING_PATH + ".lock", "a+") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return  # refresher already running
+            fcntl.flock(probe, fcntl.LOCK_UN)
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(TYPING_PATH + ".log", "a") as logf:
+            subprocess.Popen(
+                [sys.executable, os.path.join(here, "typing_refresher.py")],
+                stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                start_new_session=True, env=os.environ.copy())
+    except Exception:
+        pass
+
+
 def arm_typing(chat_id, message_id, seconds=180):
     """Typing stays on until the reply is sent (send-telegram.py deletes
     TYPING_PATH) or the expiry passes. Only ever armed for an allowlisted
-    message, never when idle."""
+    message, never when idle. The refresh itself is done by the separate
+    typing_refresher.py process."""
     try:
         parent = os.path.dirname(os.path.abspath(TYPING_PATH))
         os.makedirs(parent, exist_ok=True)
@@ -122,6 +175,7 @@ def arm_typing(chat_id, message_id, seconds=180):
         os.replace(tmp, TYPING_PATH)
     except Exception:
         pass
+    ensure_typing_process()
 
 
 def heartbeat_watcher():
@@ -137,14 +191,44 @@ def heartbeat_watcher():
         return
     while True:
         try:
-            req = urllib.request.Request(
-                bridge + "/heartbeat", data=b"", method="POST",
-                headers={"Authorization": f"Bearer {secret}",
-                         "User-Agent": "Mozilla/5.0"})
-            urllib.request.urlopen(req, timeout=10).read()
+            # Only a healthy poller proves "awake". If getUpdates has not
+            # succeeded for 120s (stuck conflict, dead network), stop
+            # heartbeating so the bridge watchdog can arm the webhook and
+            # the sleep path takes over instead of messages vanishing
+            # into a queue nobody wakes for.
+            if time.time() - LAST_POLL_OK[0] < 120:
+                req = urllib.request.Request(
+                    bridge + "/heartbeat", data=b"", method="POST",
+                    headers={"Authorization": f"Bearer {secret}",
+                             "User-Agent": "Mozilla/5.0"})
+                urllib.request.urlopen(req, timeout=10).read()
         except Exception:
             pass
         time.sleep(20)
+
+
+def reclaim_from_webhook():
+    """409 conflict: the bridge webhook is armed but this listener is
+    running, which means Muse is awake. Take Telegram back: POST
+    /webhook-off (pending updates are kept, not dropped) and let polling
+    resume. Returns True when the bridge confirmed the webhook is off.
+    Without BRIDGE_URL/QUEUE_SECRET there is nothing to reclaim from:
+    return False and the caller backs off and retries."""
+    bridge = os.environ.get("BRIDGE_URL", "").rstrip("/")
+    secret = os.environ.get("QUEUE_SECRET", "")
+    if not bridge or not secret:
+        return False
+    try:
+        req = urllib.request.Request(
+            bridge + "/webhook-off", data=b"", method="POST",
+            headers={"Authorization": f"Bearer {secret}",
+                     "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            out = json.loads(resp.read().decode() or "{}")
+        return bool(out.get("deleteWebhook"))
+    except Exception as e:
+        log(f"webhook-off reclaim failed: {e}")
+        return False
 
 
 def queue_claimer():
@@ -193,24 +277,6 @@ def queue_claimer():
         except Exception:
             pass
         time.sleep(2)
-
-
-def typing_watcher():
-    """Refresh the Telegram typing indicator every 4s while TYPING_PATH
-    exists and has not expired. No file = no typing, ever."""
-    while True:
-        try:
-            if os.path.exists(TYPING_PATH):
-                info = json.load(open(TYPING_PATH))
-                if time.time() < float(info.get("expires") or 0):
-                    api("sendChatAction",
-                        {"chat_id": info["chat_id"], "action": "typing"},
-                        timeout=15)
-                else:
-                    os.unlink(TYPING_PATH)
-        except Exception:
-            pass
-        time.sleep(4)
 
 
 def handle_message(msg):
@@ -271,18 +337,75 @@ def handle_message(msg):
     enqueue(item)
 
 
+def supervise():
+    """Keep the listener child alive: restart it seconds after any exit.
+
+    An external watchdog (hook/cron) typically restarts a dead listener
+    only on a throttled schedule, and a gap that long flips the bridge
+    to the Cloudflare sleep path mid-conversation. This supervisor is
+    the first line: child exit -> restart in 2s (backoff to 30s if it
+    keeps dying instantly, reset after 2 stable minutes). If supervisor
+    and child are both killed (environment replaced), the external
+    watchdog still restarts this script, which re-supervises.
+    One supervisor only (STATE_PATH + ".supervisor.lock"); a duplicate
+    spawn exits at once, so watchdog + supervisor cannot conflict."""
+    parent = os.path.dirname(os.path.abspath(STATE_PATH))
+    os.makedirs(parent, exist_ok=True)
+    lock = open(STATE_PATH + ".supervisor.lock", "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another listener supervisor is running; exiting")
+        return 0
+    env = os.environ.copy()
+    env["TG_LISTENER_CHILD"] = "1"
+    child = [None]
+    stopping = [False]
+
+    def forward(signum, _frame):
+        stopping[0] = True
+        if child[0] and child[0].poll() is None:
+            child[0].send_signal(signum)
+
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    backoff = 2
+    while not stopping[0]:
+        started = time.time()
+        child[0] = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__)] + sys.argv[1:],
+            env=env)
+        rc = child[0].wait()
+        if stopping[0]:
+            return 0
+        lived = time.time() - started
+        if lived >= 120:
+            backoff = 2
+        log(f"listener child exited rc={rc} after {int(lived)}s; "
+            f"restarting in {backoff}s")
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 30)
+    return 0
+
+
 def main():
+    if os.environ.get("TG_LISTENER_CHILD") != "1":
+        return supervise()
+    parent = os.path.dirname(os.path.abspath(STATE_PATH))
+    os.makedirs(parent, exist_ok=True)
     lock = open(STATE_PATH + ".lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        print("another listener instance is running; exiting", flush=True)
+        log("another listener instance is running; exiting")
         return 0
-    threading.Thread(target=typing_watcher, daemon=True).start()
+    # No typing thread here: typing_refresher.py refreshes the indicator
+    # as its own process, immune to listener restarts.
     threading.Thread(target=heartbeat_watcher, daemon=True).start()
     threading.Thread(target=queue_claimer, daemon=True).start()
     offset = load_offset()
-    print(f"listener up, offset={offset}", flush=True)
+    LAST_POLL_OK[0] = time.time()
+    log(f"listener up, offset={offset}")
     backoff = 2
     while True:
         try:
@@ -292,17 +415,39 @@ def main():
             if not resp.get("ok"):
                 desc = str(resp.get("description") or "")
                 if "Conflict" in desc or "webhook" in desc:
-                    print(f"webhook conflict, exiting: {desc}", flush=True)
-                    return 0
+                    raise urllib.error.HTTPError(
+                        "getUpdates", 409, desc, None, None)
                 raise RuntimeError(f"getUpdates not ok: {desc}")
+            LAST_POLL_OK[0] = time.time()
             backoff = 2
             for upd in resp.get("result") or []:
                 offset = max(offset, upd["update_id"] + 1)
                 if "message" in upd:
-                    handle_message(upd["message"])
+                    try:
+                        handle_message(upd["message"])
+                    except Exception as e:
+                        # One bad message must not kill the poll loop or
+                        # poison-retry the same update forever.
+                        log(f"handle_message error (update "
+                            f"{upd.get('update_id')}): {e}")
             save_offset(offset)
-        except Exception as e:  # network hiccup: back off, never die silently
-            print(f"poll error: {e}; retry in {backoff}s", flush=True)
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                # Webhook armed while we are awake: reclaim Telegram
+                # instead of dying/backing off into the sleep path.
+                log("409 conflict (webhook armed); reclaiming via "
+                    "/webhook-off")
+                if reclaim_from_webhook():
+                    LAST_POLL_OK[0] = time.time()
+                    time.sleep(2)
+                    continue
+                log(f"reclaim failed; retry in {backoff}s")
+            else:
+                log(f"poll HTTP {e.code}: {e}; retry in {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+        except Exception as e:  # network hiccup: back off, never die
+            log(f"poll error: {e}; retry in {backoff}s")
             time.sleep(backoff)
             backoff = min(backoff * 2, 60)
 
