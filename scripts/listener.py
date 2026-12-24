@@ -27,6 +27,8 @@ Environment:
   QUEUE_SECRET    bridge queue secret (heartbeat auth; secret store only)
 """
 import fcntl
+import glob
+import hashlib
 import json
 import os
 import sys
@@ -43,6 +45,11 @@ INBOX = os.environ.get("INBOX_DIR", "./telegram-inbox")
 MAX_FILE = 20 * 1024 * 1024
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
 STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
+# Exactly-once queue claiming (optional): HOOK_STATE_DIR is the wake-hook's
+# state dir holding last_local_sig + last_local_wake_ts; REPLIED_PATH is
+# send-telegram.py's replied log. Unset HOOK_STATE_DIR disables claiming.
+HOOK_STATE_DIR = os.environ.get("HOOK_STATE_DIR", "")
+REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
 if not TOKEN or not ALLOWED:
     sys.exit("BOT_TOKEN and ALLOWED_USER_ID env vars are required")
 
@@ -141,6 +148,68 @@ def heartbeat_watcher():
         time.sleep(20)
 
 
+def queue_claimer():
+    """Take the local queue away once the wake hook has woken an agent.
+
+    A hook that re-wakes while the queue file still sits there (or when a
+    new message changes its signature, old+new items together) spawns
+    parallel workers that each reply to the same message. Once hook state
+    shows a wake for exactly this queue signature and the file has been
+    quiet a few seconds, move it to claimed-*.jsonl beside QUEUE_PATH; new
+    messages then start a fresh queue with only themselves. A claimed
+    batch with no recorded reply returns to the queue after 15 minutes so
+    the hook re-wakes; a replied batch is archived as processing-*.jsonl.
+    """
+    if not HOOK_STATE_DIR:
+        return
+    queue_dir = os.path.dirname(os.path.abspath(QUEUE_PATH))
+    while True:
+        try:
+            now = time.time()
+            if os.path.exists(QUEUE_PATH) and os.path.getsize(QUEUE_PATH) > 0:
+                mtime = os.path.getmtime(QUEUE_PATH)
+                if now - mtime >= 6:
+                    sig = hashlib.sha256(
+                        open(QUEUE_PATH, "rb").read()).hexdigest()[:16]
+                    try:
+                        last_sig = open(os.path.join(
+                            HOOK_STATE_DIR, "last_local_sig")).read().strip()
+                        wake_ts = int(open(os.path.join(
+                            HOOK_STATE_DIR, "last_local_wake_ts")).read().strip())
+                    except Exception:
+                        last_sig, wake_ts = "", 0
+                    if sig == last_sig and wake_ts >= mtime - 2:
+                        os.replace(QUEUE_PATH, os.path.join(
+                            queue_dir, f"claimed-{int(now)}-{sig}.jsonl"))
+            try:
+                replied = {str(json.loads(line).get("for"))
+                           for line in open(REPLIED_PATH) if line.strip()}
+            except Exception:
+                replied = set()
+            for path in glob.glob(os.path.join(queue_dir, "claimed-*.jsonl")):
+                ids = []
+                try:
+                    for line in open(path):
+                        if line.strip():
+                            mid = json.loads(line).get("message_id")
+                            if mid is not None:
+                                ids.append(str(mid))
+                except Exception:
+                    pass
+                if ids and any(i in replied for i in ids):
+                    os.replace(path, os.path.join(
+                        queue_dir,
+                        f"processing-{int(now)}-{os.path.basename(path)[8:]}"))
+                elif now - os.path.getmtime(path) >= 900 and (
+                        not os.path.exists(QUEUE_PATH)
+                        or os.path.getsize(QUEUE_PATH) == 0):
+                    os.replace(path, QUEUE_PATH)
+                    os.utime(QUEUE_PATH, None)
+        except Exception:
+            pass
+        time.sleep(2)
+
+
 def typing_watcher():
     """Refresh the Telegram typing indicator every 4s while TYPING_PATH
     exists and has not expired. No file = no typing, ever."""
@@ -226,6 +295,7 @@ def main():
         return 0
     threading.Thread(target=typing_watcher, daemon=True).start()
     threading.Thread(target=heartbeat_watcher, daemon=True).start()
+    threading.Thread(target=queue_claimer, daemon=True).start()
     offset = load_offset()
     print(f"listener up, offset={offset}", flush=True)
     backoff = 2
