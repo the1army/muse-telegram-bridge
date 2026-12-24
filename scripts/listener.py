@@ -168,7 +168,7 @@ def ensure_typing_process():
         pass
 
 
-def arm_typing(chat_id, message_id, seconds=180):
+def arm_typing(chat_id, message_id, seconds=900):
     """Typing stays on until the reply is sent (send-telegram.py deletes
     TYPING_PATH) or the expiry passes. Only ever armed for an allowlisted
     message, never when idle. Refresh is done by typing_watcher below
@@ -326,7 +326,7 @@ def handle_message(msg):
         return  # allowlist: ignore everyone else completely
     # Instant typing indicator, before any file download or queueing delay.
     # Stays on until send-telegram.py delivers the reply (deletes the file)
-    # or the 180s expiry passes; taking the item off the queue is NOT the
+    # or the 15-minute expiry backstop passes; taking the item off the queue is NOT the
     # end, because composing the reply is still in progress.
     arm_typing(msg["chat"]["id"], msg.get("message_id"))
     # Live-status message inside the chat (Telegram has no custom top
@@ -440,6 +440,10 @@ def main():
     except OSError:
         log("another listener instance is running; exiting")
         return 0
+    # Auto-reap the typing refresher child when it exits; without this
+    # each exited refresher stays a zombie under the listener. The
+    # supervisor is a separate process and still wait()s normally.
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     # Typing watcher thread: refreshes the indicator itself and revives
     # the standalone typing_refresher.py backup; resumes from
     # TYPING_PATH immediately after any restart.
