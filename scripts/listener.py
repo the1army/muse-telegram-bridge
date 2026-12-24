@@ -196,7 +196,16 @@ def queue_claimer():
                                 ids.append(str(mid))
                 except Exception:
                     pass
-                if ids and any(i in replied for i in ids):
+                # Archive only once the batch's newest message has its
+                # reply (one reply answers the batch under the max id);
+                # "any replied" could archive unanswered later messages.
+                newest = None
+                if ids:
+                    try:
+                        newest = str(max(int(i) for i in ids))
+                    except ValueError:
+                        newest = ids[-1]
+                if newest is not None and newest in replied:
                     os.replace(path, os.path.join(
                         queue_dir,
                         f"processing-{int(now)}-{os.path.basename(path)[8:]}"))
