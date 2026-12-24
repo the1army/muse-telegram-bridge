@@ -16,16 +16,14 @@ Optional:
                    the workers.dev subdomain is known)
   D1_DATABASE_ID   reuse an existing D1 instead of creating one
 
-Redeploy safety (verified on a disposable Worker, 2026-12-24):
-uploading a Worker replaces plain-text variables that are not part of the
-upload, UNLESS metadata carries keep_bindings. This script always sends
-keep_bindings ["secret_text", "plain_text"] and re-sends every plain var,
-then verifies the resulting bindings, so redeploying never wipes the four
-dashboard secrets or the plain vars. The original incident was exactly the
-missing "plain_text" entry: values entered as Text were wiped because only
-"secret_text" was kept. Secrets must still be type Secret in the dashboard
-(Text values are visible there); the preflight below refuses to deploy
-while any of the four secret names exists as plain text.
+Redeploy safety: uploading a Worker drops dashboard variables that are
+not part of the upload, unless the metadata carries keep_bindings. This
+script always sends keep_bindings ["secret_text", "plain_text"],
+re-sends every plain var, and verifies the resulting bindings, so
+redeploying keeps the four dashboard secrets and the plain vars.
+Secrets must be type Secret in the dashboard (Text values are visible
+there); the preflight below refuses to deploy while any of the four
+secret names exists as plain text.
 """
 import json
 import os
