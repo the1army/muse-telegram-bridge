@@ -222,7 +222,7 @@ def typing_watcher():
 def heartbeat_watcher():
     """Prove to the bridge Worker that Muse is awake, from the listener
     itself every 20s. Do NOT rely only on a periodic hook/cron heartbeat:
-    if that polling pauses >75s during a long agent turn, the Worker's
+    if that polling pauses >180s during a long agent turn, the Worker's
     watchdog wrongly re-arms the webhook mid-conversation and status
     messages claim Muse was asleep while she was talking. Listener
     alive = awake. No BRIDGE_URL/QUEUE_SECRET = heartbeat disabled."""
