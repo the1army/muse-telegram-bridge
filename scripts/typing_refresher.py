@@ -27,7 +27,7 @@ scripts shadows the stdlib `typing` module (the script directory is
 sys.path[0]) and breaks imports — verified live 2026-12-24.
 
 Environment:
-  BOT_TOKEN       bot token (from a secret store, never hardcode)
+  TELEGRAM_CRED   Secure Vault connection id (default custom.telegram-bridge)
   ALLOWED_USER_ID numeric Telegram user id (only this chat is typed in)
   TYPING_PATH     default ./telegram-typing.json (shared with
                   listener.py / send-telegram.py)
@@ -40,20 +40,44 @@ import time
 import urllib.parse
 import urllib.request
 
-TOKEN = os.environ.get("BOT_TOKEN", "")
+
+# Token never appears here: it lives in Muse Secure Vault as a custom API
+# connection (host api.telegram.org, path template /bot{}) and the egress
+# proxy swaps the surrogate segment for the real token. TELEGRAM_CRED is
+# the connection id the owner created, e.g. custom.telegram-bridge.
+# Never put the raw bot token in env, files, chat or logs.
+import sys as _sys
+_sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+from dynamic_credentials import dynamic_credential_entry, ensure_allowed_url, read_json_response
+
+TELEGRAM_CRED = os.environ.get("TELEGRAM_CRED", "custom.telegram-bridge")
+TELEGRAM_HOST = "api.telegram.org"
+
+
+def api_url(method):
+    surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
+    url = f"https://{TELEGRAM_HOST}/bot{surrogate}/{method}"
+    ensure_allowed_url(url, [TELEGRAM_HOST])
+    return url
+
+
+def file_url(file_path):
+    surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
+    url = f"https://{TELEGRAM_HOST}/file/bot{surrogate}/{file_path}"
+    ensure_allowed_url(url, [TELEGRAM_HOST])
+    return url
+
 ALLOWED = int(os.environ.get("ALLOWED_USER_ID", "0") or 0)
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
-if not TOKEN:
-    sys.exit("BOT_TOKEN env var is required")
 
 
 def send_typing(chat_id):
     data = urllib.parse.urlencode(
         {"chat_id": chat_id, "action": "typing"}).encode()
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{TOKEN}/sendChatAction", data=data)
+        api_url("sendChatAction"), data=data)
     with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read())
+        return read_json_response(resp)
 
 
 def log(msg):
