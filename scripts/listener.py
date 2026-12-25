@@ -28,7 +28,7 @@ If your environment offers systemd, run this listener as a service
 (Restart=always) so it is not reaped with detached processes at all.
 
 Environment:
-  BOT_TOKEN       bot token (from a secret store, never hardcode)
+  TELEGRAM_CRED   Secure Vault connection id (default custom.telegram-bridge); raw token never in env
   ALLOWED_USER_ID numeric Telegram user id (only this user is queued)
   QUEUE_PATH      default ./telegram-queue.jsonl
   STATE_PATH      default ./telegram-listener-state.json (getUpdates offset)
@@ -60,7 +60,33 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-TOKEN = os.environ.get("BOT_TOKEN", "")
+
+# Token never appears here: it lives in Muse Secure Vault as a custom API
+# connection (host api.telegram.org, path template /bot{}) and the egress
+# proxy swaps the surrogate segment for the real token. TELEGRAM_CRED is
+# the connection id the owner created, e.g. custom.telegram-bridge.
+# Never put the raw bot token in env, files, chat or logs.
+import sys as _sys
+_sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+from dynamic_credentials import dynamic_credential_entry, ensure_allowed_url, read_json_response
+
+TELEGRAM_CRED = os.environ.get("TELEGRAM_CRED", "custom.telegram-bridge")
+TELEGRAM_HOST = "api.telegram.org"
+
+
+def api_url(method):
+    surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
+    url = f"https://{TELEGRAM_HOST}/bot{surrogate}/{method}"
+    ensure_allowed_url(url, [TELEGRAM_HOST])
+    return url
+
+
+def file_url(file_path):
+    surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
+    url = f"https://{TELEGRAM_HOST}/file/bot{surrogate}/{file_path}"
+    ensure_allowed_url(url, [TELEGRAM_HOST])
+    return url
+
 ALLOWED = int(os.environ.get("ALLOWED_USER_ID", "0") or 0)
 QUEUE_PATH = os.environ.get("QUEUE_PATH", "./telegram-queue.jsonl")
 STATE_PATH = os.environ.get("STATE_PATH", "./telegram-listener-state.json")
@@ -72,8 +98,8 @@ STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
 # batches. The wake hook claims the queue itself (mv to claimed-*.jsonl
 # beside QUEUE_PATH) when it wakes an agent: one wake per batch.
 REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
-if not TOKEN or not ALLOWED:
-    sys.exit("BOT_TOKEN and ALLOWED_USER_ID env vars are required")
+if not ALLOWED:
+    sys.exit("ALLOWED_USER_ID env var is required")
 # Last successful getUpdates return; the heartbeat only proves "awake"
 # while polling is actually healthy (a listener stuck on 409 must not
 # keep telling the bridge everything is fine).
@@ -86,10 +112,9 @@ def log(msg):
 
 def api(method, params=None, timeout=70):
     data = urllib.parse.urlencode(params or {}).encode()
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{TOKEN}/{method}", data=data)
+    req = urllib.request.Request(api_url(method), data=data)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read())
+        return read_json_response(resp)
 
 
 def load_offset():
@@ -123,7 +148,7 @@ def download_file(file_id, name_hint):
     os.makedirs(INBOX, exist_ok=True)
     safe = os.path.basename(name_hint or os.path.basename(fp)) or "file"
     dest = os.path.join(INBOX, f"{int(time.time())}-{safe}")
-    url = f"https://api.telegram.org/file/bot{TOKEN}/{fp}"
+    url = file_url(fp)
     total = 0
     with urllib.request.urlopen(url, timeout=120) as resp, open(dest, "wb") as out:
         while True:
