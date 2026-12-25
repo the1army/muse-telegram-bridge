@@ -298,8 +298,8 @@ Vault نگه می‌دارد و قانون کانال را رعایت می‌ک�
 برای فرستادن دستی پیام هم اسکریپت آماده هست:
 
 ```bash
-BOT_TOKEN="..." python3 scripts/send-telegram.py text <chat_id> --for manual-$(date +%s) "سلام"
-BOT_TOKEN="..." python3 scripts/send-telegram.py file <chat_id> --for manual-$(date +%s) ./report.pdf
+source ~/workspace/telegram-bridge/config.env
+python3 ~/workspace/telegram-bridge/scripts/send-telegram.py text <chat_id> --for manual-$(date +%s) "سلام"
 ```
 
 `--for` گارد ضدتکرار است و برای متن/فایل اجباری است: جواب هر پیام
@@ -408,6 +408,8 @@ BOT_TOKEN="..." python3 scripts/send-telegram.py file <chat_id> --for manual-$(d
 | `scripts/listener.py` | ایجنت | شنونده حالت بیدار، ضربان و تایپینگ |
 | `scripts/send-telegram.py` | ایجنت | ارسال دقیقاً یک‌بار جواب با `--for` |
 | `scripts/typing_refresher.py` | ایجنت | لایه دوم تمدید تایپینگ |
+| `scripts/hook-check.sh` | ایجنت | چک پنج‌ثانیه‌ای آماده: نگهبان شنونده، ضربان شرطی، بیداری یک‌بار برای هر دسته |
+| `scripts/bridge.env.example` | ایجنت | نمونه تنظیمات غیرمحرمانه؛ کپی در `config.env` |
 | `wrangler.toml.example` | کاربر فنی | نمونه تنظیمات راه wrangler |
 
 ## پرسش‌های پرتکرار
