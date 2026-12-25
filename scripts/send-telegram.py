@@ -2,8 +2,8 @@
 """Send a Telegram message/file as the bridge bot.
 
 Usage:
-  BOT_TOKEN=... python3 scripts/send-telegram.py text <chat_id> [--for <message_id>] <text>
-  BOT_TOKEN=... python3 scripts/send-telegram.py file <chat_id> [--for <message_id>] <path> [caption]
+  TELEGRAM_CRED=custom.telegram-bridge python3 scripts/send-telegram.py text <chat_id> [--for <message_id>] <text>
+  TELEGRAM_CRED=custom.telegram-bridge python3 scripts/send-telegram.py file <chat_id> [--for <message_id>] <path> [caption]
 
 Exactly-once: the final reply to an incoming message MUST carry
 --for <that message_id> (one final bubble; interim progress only via
@@ -19,8 +19,8 @@ new message's real reply. `status` accepts --for too; a stale worker
 whose message is no longer live then no-ops instead of overwriting the
 newer message's status.
 
-Keep BOT_TOKEN in a secret store (e.g. Muse Secure Vault), never in code
-or chat. This script reads it from the environment only.
+Token stays in Muse Secure Vault; this script only uses its surrogate
+URL segment via TELEGRAM_CRED. Raw token never in env, code or chat.
 
 Typing: `typing <chat_id> [seconds]` arms TYPING_PATH (default
 ./telegram-typing.json, shared with listener.py) and starts the
@@ -51,17 +51,41 @@ import time
 import urllib.request
 import uuid
 
-TOKEN = os.environ.get("BOT_TOKEN", "")
+
+# Token never appears here: it lives in Muse Secure Vault as a custom API
+# connection (host api.telegram.org, path template /bot{}) and the egress
+# proxy swaps the surrogate segment for the real token. TELEGRAM_CRED is
+# the connection id the owner created, e.g. custom.telegram-bridge.
+# Never put the raw bot token in env, files, chat or logs.
+import sys as _sys
+_sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+from dynamic_credentials import dynamic_credential_entry, ensure_allowed_url, read_json_response
+
+TELEGRAM_CRED = os.environ.get("TELEGRAM_CRED", "custom.telegram-bridge")
+TELEGRAM_HOST = "api.telegram.org"
+
+
+def api_url(method):
+    surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
+    url = f"https://{TELEGRAM_HOST}/bot{surrogate}/{method}"
+    ensure_allowed_url(url, [TELEGRAM_HOST])
+    return url
+
+
+def file_url(file_path):
+    surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
+    url = f"https://{TELEGRAM_HOST}/file/bot{surrogate}/{file_path}"
+    ensure_allowed_url(url, [TELEGRAM_HOST])
+    return url
+
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
 STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
 REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
 TOMBSTONE_PATH = os.environ.get("TOMBSTONE_PATH", "./telegram-status-tombstone.json")
-if not TOKEN:
-    sys.exit("BOT_TOKEN env var is required")
 
 
 def call(method, payload=None, files=None):
-    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+    url = api_url(method)
     if files:
         boundary = uuid.uuid4().hex
         body = b""
@@ -83,7 +107,7 @@ def call(method, payload=None, files=None):
                                      method="POST",
                                      headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read())
+        return read_json_response(r)
 
 
 def ensure_refresher():
