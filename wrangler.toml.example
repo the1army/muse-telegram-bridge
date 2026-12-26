@@ -10,7 +10,8 @@ FROM_EMAIL = "your-second-account@gmail.com"
 WORKER_URL = "https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev"  # sleep watchdog re-arms the webhook with this
 
 # Sleep watchdog: every minute, if Muse's heartbeat stopped (asleep),
-# restore the Telegram webhook so the next message queues + wake email.
+# restore the Telegram webhook so the next message queues + wake email;
+# also hourly cleanup of acked rows older than 30 days.
 [triggers]
 crons = ["* * * * *"]
 
