@@ -265,7 +265,7 @@ def bridge_secret():
     """QUEUE_SECRET from env, else the mode-600 secrets.local.json beside
     the bridge layout (config.env never carries secrets, so a fresh
     install would otherwise have a dead heartbeat/reclaim path)."""
-    secret = bridge_secret()
+    secret = os.environ.get("QUEUE_SECRET", "")
     if secret:
         return secret
     here = os.path.dirname(os.path.abspath(__file__))
