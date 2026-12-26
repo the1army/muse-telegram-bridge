@@ -4,7 +4,7 @@
 Audio never leaves this machine: faster-whisper runs locally with a model
 kept under ~/workspace/models/. Usage:
 
-    .venv-stt/bin/python transcribe_voice.py <audio-file> [--language fa]
+    .venv-stt/bin/python transcribe-voice.py <audio-file> [--language fa]
 
 Prints the transcript to stdout. Model dir can be overridden with
 WHISPER_MODEL_DIR; default ~/workspace/models/whisper-small.
@@ -51,7 +51,7 @@ def main() -> int:
     try:
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", args.audio,
-             "-ar", "16000", "-ac", "1", wav],
+             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav],
             check=True, timeout=10)
         import wave
 
