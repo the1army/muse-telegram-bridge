@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Cloudflare Workers AI speech-to-text for Telegram bridge voice messages.
 
-Primary path (approved by the owner 2026-12-26); local faster-whisper
-(transcribe_voice.py) stays as fallback. Audio goes only to the owner's own
+Primary path; local faster-whisper
+(transcribe-voice.py) stays as fallback. Audio goes only to the owner's own
 Cloudflare account via the stored Secure Vault credential surrogate; no raw
 token is read, printed, or stored here.
 
-Usage: python3 transcribe_cf.py <audio-file> [--language fa]
+Usage: python3 transcribe-cf.py <audio-file> [--language fa]
 Audio format contract: ffmpeg-normalize to 16kHz mono WAV, then send that
 WAV as a base64 string in JSON field "audio". Raw bytes, numeric arrays,
 data URIs, or the original OGG must not be sent (live failure: HTTP 500 on
@@ -62,7 +62,7 @@ def main() -> int:
                                  data=payload, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("x-stt-secret", secret)
-    req.add_header("User-Agent", "raha-telegram-bridge/1.0")
+    req.add_header("User-Agent", "muse-telegram-bridge/1.0")
     try:
         resp = urllib.request.urlopen(req, timeout=30)
         out = json.loads(resp.read().decode())
