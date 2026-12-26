@@ -1,5 +1,9 @@
 // Speech-to-text worker for the Telegram bridge (owner's own account).
 // POST /transcribe  header x-stt-secret, JSON {audio: base64, language}
+// Audio format contract: audio is a base64 string of 16kHz mono WAV and is
+// passed unchanged to AI.run. Raw bytes/arrays/data URIs/original OGG caused
+// HTTP 500 on both attempts in a live install; fixed format returned HTTP
+// 200 in 3.57s on the same real file.
 // Uses Workers AI whisper-large-v3-turbo via the AI binding, so no
 // Workers-AI-scoped API token is needed on the client side.
 export default {
