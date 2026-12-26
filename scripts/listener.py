@@ -244,6 +244,25 @@ def typing_watcher():
         time.sleep(1)
 
 
+def bridge_secret():
+    """QUEUE_SECRET from env, else the mode-600 secrets.local.json beside
+    the bridge layout (config.env never carries secrets, so a fresh
+    install would otherwise have a dead heartbeat/reclaim path)."""
+    secret = bridge_secret()
+    if secret:
+        return secret
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.environ.get("BRIDGE_SECRETS_PATH", ""),
+                 os.path.join(here, "..", "secrets.local.json"),
+                 os.path.join(here, "secrets.local.json")):
+        try:
+            if path and os.path.exists(path):
+                return json.load(open(path)).get("QUEUE_SECRET", "") or ""
+        except Exception:
+            pass
+    return ""
+
+
 def heartbeat_watcher():
     """Prove to the bridge Worker that Muse is awake, from the listener
     itself every 20s. Do NOT rely only on a periodic hook/cron heartbeat:
@@ -252,7 +271,7 @@ def heartbeat_watcher():
     messages claim Muse was asleep while she was talking. Listener
     alive = awake. No BRIDGE_URL/QUEUE_SECRET = heartbeat disabled."""
     bridge = os.environ.get("BRIDGE_URL", "").rstrip("/")
-    secret = os.environ.get("QUEUE_SECRET", "")
+    secret = bridge_secret()
     if not bridge or not secret:
         return
     while True:
@@ -281,7 +300,7 @@ def reclaim_from_webhook():
     Without BRIDGE_URL/QUEUE_SECRET there is nothing to reclaim from:
     return False and the caller backs off and retries."""
     bridge = os.environ.get("BRIDGE_URL", "").rstrip("/")
-    secret = os.environ.get("QUEUE_SECRET", "")
+    secret = bridge_secret()
     if not bridge or not secret:
         return False
     try:
@@ -437,31 +456,46 @@ def handle_message(msg):
         # back inside the agent turn, where it costs a model round-trip.
         # Log stderr so the failure cause is never discarded.
         t0 = time.time()
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              "transcribe-cf.py")
-        for attempt in (1, 2):
+        budget = 60  # total transcription budget, all attempts + fallback
+        here = os.path.dirname(os.path.abspath(__file__))
+        cf_script = os.path.join(here, "transcribe-cf.py")
+        local_script = os.path.join(here, "transcribe-voice.py")
+        venv_py = os.path.join(here, ".venv-stt", "bin", "python")
+        attempts = [
+            ("cf-1", sys.executable, cf_script, 15),
+            ("cf-2", sys.executable, cf_script, 15),
+            # Local fallback: hard 20s cap (also enforced inside the
+            # script); it must never block enqueueing the message.
+            ("local-fallback",
+             venv_py if os.path.exists(venv_py) else sys.executable,
+             local_script, 20),
+        ]
+        for label, python, script, cap in attempts:
+            remaining = budget - (time.time() - t0)
+            if remaining <= 5:
+                log(f"voice transcribe budget {budget}s exhausted")
+                break
+            timeout = max(5, min(cap, remaining))
             try:
-                out = subprocess.run([sys.executable, script,
-                                      item["file_path"]],
+                out = subprocess.run([python, script, item["file_path"]],
                                      capture_output=True, text=True,
-                                     timeout=max(5, min(45, remaining)))
+                                     timeout=timeout)
                 transcript = (out.stdout or "").strip()
                 if out.returncode == 0 and transcript:
                     item["transcript"] = transcript
                     log(f"voice transcribed in {time.time()-t0:.1f}s "
-                        f"({len(transcript)} chars, attempt {attempt})")
+                        f"({len(transcript)} chars, {label})")
                     break
-                log(f"voice transcribe attempt {attempt} failed "
+                log(f"voice transcribe {label} failed "
                     f"rc={out.returncode} stdout_len={len(out.stdout or '')} "
                     f"stderr={(out.stderr or '').strip()[-200:]!r}")
             except subprocess.TimeoutExpired:
-                log(f"voice transcribe attempt {attempt} timed out "
-                    f"after {max(5, min(45, remaining)):.0f}s "
-                    f"(budget {TRANSCRIBE_BUDGET}s)")
+                log(f"voice transcribe {label} timed out "
+                    f"after {timeout:.0f}s (budget {budget}s)")
             except Exception as e:
-                log(f"voice transcribe attempt {attempt} error: {e}")
+                log(f"voice transcribe {label} error: {e}")
         else:
-            log("voice transcribe failed twice; agent will retry")
+            log("voice transcribe failed all attempts; queued without transcript")
     enqueue(item)
     try:
         os.unlink(pending_path)
