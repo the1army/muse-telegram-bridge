@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deploy raha-stt worker (Workers AI binding + STT_SECRET) on the owner's
+"""Deploy muse-stt worker (Workers AI binding + STT_SECRET) on the owner's
 owner account. Secret value lives only in secret.local.json
 (mode 600) and the Worker secret_text binding."""
 import json, os, sys, urllib.request, urllib.error
@@ -29,7 +29,7 @@ def req(method, path, data=None, headers=None):
 def main():
     secret = json.load(open(os.path.join(HERE, "secret.local.json")))["STT_SECRET"]
     code = open(os.path.join(HERE, "worker.js"), "rb").read()
-    boundary = "----rahastt1234"
+    boundary = "----musestt1234"
     meta = {"main_module": "worker.js",
             "compatibility_date": "2026-01-01",
             "bindings": [
