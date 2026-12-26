@@ -10,7 +10,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/health") {
-      return Response.json({ ok: true, service: "raha-stt" });
+      return Response.json({ ok: true, service: "muse-stt" });
     }
     if (url.pathname !== "/transcribe" || request.method !== "POST") {
       return Response.json({ ok: false }, { status: 404 });
