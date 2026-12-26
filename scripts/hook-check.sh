@@ -62,7 +62,10 @@ os.execvpe("python3", ["python3", bridge + "/scripts/listener.py"], dict(os.envi
     if ! flock -n "$LOCK" true 2>/dev/null; then LISTENER_ALIVE=1; fi
   fi
 fi
-if [[ -n "$QS" && "$LISTENER_ALIVE" == "1" && -n "${BRIDGE_URL:-}" ]]; then
+POLL_OK_AGE=9999
+POLL_OK_FILE="${STATE_PATH:-$BRIDGE_DIR/state/listener-state.json}.poll-ok"
+if [[ -f "$POLL_OK_FILE" ]]; then POLL_OK_AGE=$(( NOW - $(cat "$POLL_OK_FILE" 2>/dev/null || echo 0) )); fi
+if [[ -n "$QS" && "$LISTENER_ALIVE" == "1" && "$POLL_OK_AGE" -lt 120 && -n "${BRIDGE_URL:-}" ]]; then
   LAST_HB="$(cat "$STATE_DIR/last_hb" 2>/dev/null || echo 0)"
   if (( NOW - LAST_HB >= 20 )); then
     printf '%s' "$NOW" > "$STATE_DIR/last_hb"
@@ -79,7 +82,7 @@ LOCAL_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}"
 # download/transcription (pending-*.json markers beside the queue),
 # and this hook waits out the remaining quiet itself instead of losing
 # up to a whole 5s poll tick. Batching unchanged: burst = one reply.
-for _try in $(seq 1 95); do
+for _try in $(seq 1 155); do
   [[ -s "$LOCAL_Q" ]] || break
   WAIT="$(LOCAL_Q="$LOCAL_Q" python3 -c "
 import glob, json, os, time
@@ -101,7 +104,7 @@ for path in glob.glob(os.path.join(os.path.dirname(q), 'pending-*.json')):
     try:
         d = json.load(open(path))
         at = float(d.get('arrived_at') or 0)
-        if now - at < 90 and d.get('message_id') not in ids:
+        if now - at < 150 and d.get('message_id') not in ids:
             pending = True
             last = max(last, at)
     except Exception:
@@ -126,7 +129,7 @@ q = os.environ.get('QUEUE_PATH') or os.path.join(os.environ['BRIDGE_DIR'], 'stat
 now = time.time()
 for path in glob.glob(os.path.join(os.path.dirname(q), 'pending-*.json')):
     try:
-        if now - float(json.load(open(path)).get('arrived_at') or 0) < 90:
+        if now - float(json.load(open(path)).get('arrived_at') or 0) < 150:
             sys.exit(0)
     except Exception:
         pass
@@ -140,14 +143,16 @@ if [[ -s "$LOCAL_Q" ]]; then
 import json, os
 try:
     items=[json.loads(l) for l in open(os.environ['LOCAL_Q']) if l.strip()]
-    print(int(max(float(i.get('arrived_at') or i.get('ts') or 0) for i in items)))
+    print(max(float(i.get('arrived_at') or i.get('ts') or 0) for i in items))
 except Exception:
     print(0)
 " 2>/dev/null || echo 0)"
-  if (( NOW - MTIME >= 4 )); then
+  if python3 -c "import sys; sys.exit(0 if $NOW - float('$MTIME') >= 4 else 1)"; then
+    exec 9>"$LOCAL_Q.lock"; flock 9
     SIG="$(sha256sum "$LOCAL_Q" 2>/dev/null | cut -c1-16 || true)"
     LAST="$(cat "$STATE_DIR/last_local_sig" 2>/dev/null || true)"
-    if [[ -n "$SIG" && "$SIG" != "$LAST" ]]; then
+    LAST_TS="$(cat "$STATE_DIR/last_local_wake_ts" 2>/dev/null || echo 0)"
+    if [[ -n "$SIG" && ( "$SIG" != "$LAST" || $((NOW - LAST_TS)) -ge 900 ) ]]; then
       PAYLOAD="$(LOCAL_Q="$LOCAL_Q" SIG="$SIG" python3 -c "
 import json, os
 items = []
@@ -164,6 +169,7 @@ print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items,
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
         printf '%s' "$SIG" > "$STATE_DIR/last_local_sig"
+        printf '%s' "$NOW" > "$STATE_DIR/last_local_wake_ts"
         mv "$LOCAL_Q" "$(dirname "$LOCAL_Q")/claimed-$NOW-$SIG.jsonl" 2>/dev/null || true
       fi
       wake "telegram local queue" "$PAYLOAD"
