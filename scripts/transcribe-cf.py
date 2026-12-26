@@ -3,8 +3,8 @@
 
 Primary path; local faster-whisper
 (transcribe-voice.py) stays as fallback. Audio goes only to the owner's own
-Cloudflare account via the stored Secure Vault credential surrogate; no raw
-token is read, printed, or stored here.
+Cloudflare account; the shared STT secret is read from the mode-600
+secret.local.json beside the STT worker and sent as a header.
 
 Usage: python3 transcribe-cf.py <audio-file> [--language fa]
 Audio format contract: ffmpeg-normalize to 16kHz mono WAV, then send that
@@ -44,7 +44,8 @@ def main() -> int:
     try:
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", args.audio,
-             "-ar", "16000", "-ac", "1", wav], check=True)
+             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav],
+            check=True, timeout=10)
         with open(wav, "rb") as f:
             audio_b64 = base64.b64encode(f.read()).decode()
     finally:
@@ -64,7 +65,7 @@ def main() -> int:
     req.add_header("x-stt-secret", secret)
     req.add_header("User-Agent", "muse-telegram-bridge/1.0")
     try:
-        resp = urllib.request.urlopen(req, timeout=30)
+        resp = urllib.request.urlopen(req, timeout=15)
         out = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")[:800]
