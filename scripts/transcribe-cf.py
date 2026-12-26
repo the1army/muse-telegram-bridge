@@ -7,6 +7,10 @@ Cloudflare account via the stored Secure Vault credential surrogate; no raw
 token is read, printed, or stored here.
 
 Usage: python3 transcribe_cf.py <audio-file> [--language fa]
+Audio format contract: ffmpeg-normalize to 16kHz mono WAV, then send that
+WAV as a base64 string in JSON field "audio". Raw bytes, numeric arrays,
+data URIs, or the original OGG must not be sent (live failure: HTTP 500 on
+both attempts; same real file returned HTTP 200 in 3.57s after this fix).
 Prints transcript to stdout, timing/model to stderr.
 """
 import argparse
