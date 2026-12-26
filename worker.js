@@ -41,6 +41,10 @@ function ensureSchema(env) {
         await env.DB.prepare(
           `ALTER TABLE queue ADD COLUMN status_message_id INTEGER`).run();
       } catch (e) { /* column already exists */ }
+      try {
+        await env.DB.prepare(
+          `ALTER TABLE queue ADD COLUMN acked_at INTEGER`).run();
+      } catch (e) { /* column already exists */ }
     })().catch((e) => {
       schemaPromise = null;
       throw e;
@@ -212,14 +216,14 @@ async function cleanupOldQueue(env) {
   const row = await env.DB.prepare(
     "SELECT v FROM meta WHERE k='last_cleanup'").first();
   if (row && now - Number(row.v) < CLEANUP_EVERY) return;
-  await env.DB.prepare(
-    "INSERT INTO meta(k,v) VALUES('last_cleanup',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
-  ).bind(String(now)).run();
   try {
     await env.DB.prepare(
-      "DELETE FROM queue WHERE done=1 AND ts < ?"
+      "DELETE FROM queue WHERE done=1 AND acked_at IS NOT NULL AND acked_at < ?"
     ).bind(now - CLEANUP_AFTER).run();
-  } catch (e) { /* best-effort: retried on the next hour */ }
+    await env.DB.prepare(
+      "INSERT INTO meta(k,v) VALUES('last_cleanup',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+    ).bind(String(now)).run();
+  } catch (e) { /* stamp only after success: retried next tick */ }
 }
 
 export default {
@@ -302,12 +306,14 @@ export default {
         }
       }
       const text = msg.text || msg.caption || "";
-      await env.DB.prepare(
+      const inserted = await env.DB.prepare(
         `INSERT OR IGNORE INTO queue(update_id,chat_id,user_id,username,text,attachment,file_id,file_name,file_size,ts)
          VALUES(?,?,?,?,?,?,?,?,?,?)`
       ).bind(upd.update_id, msg.chat.id, msg.from.id, msg.from.username || null,
              text, attachment, fileId, fileName, fileSize,
              msg.date || Math.floor(Date.now() / 1000)).run();
+      if (!inserted.meta || !inserted.meta.changes)
+        return Response.json({ ok: true, ignored: "duplicate" });
       // Instant live-status message (Telegram has no custom status text;
       // an editable message is the closest equivalent). The agent edits
       // it at milestones and deletes it when the reply is sent.
@@ -374,7 +380,7 @@ export default {
         : [];
       if (ids.length)
         await env.DB.batch(ids.map((id) =>
-          env.DB.prepare("UPDATE queue SET done=1 WHERE id=?").bind(id)));
+          env.DB.prepare("UPDATE queue SET done=1, acked_at=? WHERE id=?").bind(Math.floor(Date.now()/1000), id)));
       return Response.json({ ok: true, acked: ids.length });
     }
 
@@ -400,11 +406,12 @@ export default {
     if (asleep && env.WORKER_URL) {
       try {
         const info = await tg(env, "getWebhookInfo", {});
-        if (info.result && info.result.url) {
+        const want = `${env.WORKER_URL.replace(/\/$/, "")}/webhook`;
+        if (info.result && info.result.url === want) {
           arm = "already-armed";
         } else {
           const out = await tg(env, "setWebhook", {
-            url: `${env.WORKER_URL.replace(/\/$/, "")}/webhook`,
+            url: want,
             secret_token: env.WEBHOOK_SECRET,
             allowed_updates: ["message"], drop_pending_updates: false,
           });
@@ -439,8 +446,10 @@ export default {
           "SELECT update_id, chat_id, ts FROM queue WHERE done=0 ORDER BY id DESC LIMIT 1"
         ).first();
         const now0 = Math.floor(Date.now() / 1000);
-        if (pending && now0 - Number(pending.ts) < 900)
-          await typingLoop(env, pending.chat_id, pending.update_id, 55);
+        const age = pending ? now0 - Number(pending.ts) : 900;
+        if (pending && age < 900)
+          await typingLoop(env, pending.chat_id, pending.update_id,
+                           Math.min(55, 900 - age));
       } catch (e) {}
     })();
     // Lightweight queue cleanup (at most once an hour, see cleanupOldQueue).
