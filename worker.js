@@ -12,11 +12,17 @@
 // Vars: ALLOWED_USER_ID, WAKE_EMAIL, FROM_EMAIL, WORKER_URL
 import { connect } from "cloudflare:sockets";
 const MAX_FILE = 20 * 1024 * 1024;
-// Grace periods: a momentary listener/heartbeat gap
-// must NOT flip to Cloudflare + wake email mid-conversation. The listener
-// itself heartbeats every 20s; only a long silence means real sleep.
-const AWAKE_WINDOW = 120; // heartbeat this recent => awake/transitioning: no wake email
-const SLEEP_AFTER = 180; // no heartbeat this long => asleep: cron restores webhook
+// Grace periods: a momentary listener/heartbeat gap must NOT flip to
+// Cloudflare + wake email mid-conversation, but a long grace makes the
+// owner wait minutes for even the status message when the environment
+// has just slept. The listener heartbeats every ~20s and the hook
+// restarts a dead listener within seconds, so 60s of silence (3 missed
+// heartbeats) already means real sleep; the per-minute cron then arms
+// the webhook and Telegram delivers the held update + status.
+// AWAKE_WINDOW must stay below SLEEP_AFTER, otherwise a webhook message
+// arriving right after arming would suppress its own wake email.
+const AWAKE_WINDOW = 45; // heartbeat this recent => awake/transitioning: no wake email
+const SLEEP_AFTER = 60; // no heartbeat this long => asleep: cron restores webhook
 
 // Schema bootstrap is memoized per isolate: it used to run the CREATE TABLE
 // IF NOT EXISTS statements and the ALTER migration on every request and
