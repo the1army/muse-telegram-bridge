@@ -11,8 +11,20 @@ WHISPER_MODEL_DIR; default ~/workspace/models/whisper-small.
 """
 import argparse
 import os
+import signal
 import sys
 import time
+
+# Hard cap (2026-12-26): a local fallback once blocked enqueueing a voice
+# for 885s. The fallback must never hold the queue: after HARD_CAP seconds
+# it exits with the cause on stderr and the message is queued anyway.
+HARD_CAP = 60
+
+
+def _cap(signum, frame):
+    print(f"[stt] local fallback hard cap {HARD_CAP}s exceeded; giving up",
+          file=sys.stderr)
+    raise SystemExit(4)
 
 
 def main() -> int:
@@ -23,6 +35,8 @@ def main() -> int:
         "WHISPER_MODEL_DIR",
         os.path.expanduser("~/workspace/models/whisper-small")))
     args = ap.parse_args()
+    signal.signal(signal.SIGALRM, _cap)
+    signal.alarm(HARD_CAP)
 
     import subprocess
     import tempfile
@@ -38,7 +52,7 @@ def main() -> int:
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", args.audio,
              "-ar", "16000", "-ac", "1", wav],
-            check=True)
+            check=True, timeout=30)
         import wave
 
         import numpy as np
