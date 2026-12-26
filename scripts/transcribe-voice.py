@@ -15,8 +15,8 @@ import signal
 import sys
 import time
 
-# Hard cap (2026-12-26): a local fallback once blocked enqueueing a voice
-# for 885s. The fallback must never hold the queue: after HARD_CAP seconds
+# Hard cap: a local fallback once blocked enqueueing a voice
+# for many minutes. The fallback must never hold the queue: after HARD_CAP seconds
 # it exits with the cause on stderr and the message is queued anyway.
 HARD_CAP = 20
 
@@ -52,7 +52,7 @@ def main() -> int:
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", args.audio,
              "-ar", "16000", "-ac", "1", wav],
-            check=True, timeout=30)
+            check=True, timeout=10)
         import wave
 
         import numpy as np
