@@ -28,7 +28,10 @@ QS="$(python3 -c "import json;print(json.load(open('$BRIDGE_DIR/secrets.local.js
 # Watchdog: heartbeat only proves "awake" while the listener is alive.
 # The listener supervises its own child; this hook only restarts it when
 # supervisor and child are both gone (lock free). If restart fails, skip
-# the heartbeat so the CF cron arms the webhook after 180s (sleep path).
+# the heartbeat so the CF cron arms the webhook after 60s (sleep path).
+# Backup heartbeat is also gated on poll health: last successful
+# getUpdates (.poll-ok) must be <45s old, matching the listener's own
+# heartbeat gate; a stuck listener must not keep the bridge "awake".
 LOCK="${STATE_PATH:-$BRIDGE_DIR/state/listener-state.json}.supervisor.lock"
 touch "$LOCK"
 LISTENER_ALIVE=1
@@ -65,7 +68,7 @@ fi
 POLL_OK_AGE=9999
 POLL_OK_FILE="${STATE_PATH:-$BRIDGE_DIR/state/listener-state.json}.poll-ok"
 if [[ -f "$POLL_OK_FILE" ]]; then POLL_OK_AGE=$(( NOW - $(cat "$POLL_OK_FILE" 2>/dev/null || echo 0) )); fi
-if [[ -n "$QS" && "$LISTENER_ALIVE" == "1" && "$POLL_OK_AGE" -lt 120 && -n "${BRIDGE_URL:-}" ]]; then
+if [[ -n "$QS" && "$LISTENER_ALIVE" == "1" && "$POLL_OK_AGE" -lt 45 && -n "${BRIDGE_URL:-}" ]]; then
   LAST_HB="$(cat "$STATE_DIR/last_hb" 2>/dev/null || echo 0)"
   if (( NOW - LAST_HB >= 20 )); then
     printf '%s' "$NOW" > "$STATE_DIR/last_hb"
