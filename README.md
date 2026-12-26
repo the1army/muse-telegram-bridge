@@ -400,6 +400,11 @@ python3 ~/workspace/telegram-bridge/scripts/send-telegram.py text <chat_id> --fo
   دقیقه و تضمین زمان واقعی نیست.
 - اگر رمز اپلیکیشن Gmail باطل شود یا حساب قفل شود، بیدارباش
   می‌ایستد ولی پیام‌ها در صف می‌مانند و گم نمی‌شوند.
+- پیام صوتی (ویس) هم گرفته می‌شود؛ تبدیل صدا به متن محلی روی
+  همان ماشین Muse انجام می‌شود
+  ([scripts/transcribe-voice.py](scripts/transcribe-voice.py) با
+  faster-whisper و مدل محلی) و صدا به هیچ سرویس بیرونی فرستاده
+  نمی‌شود. جواب ویس متنی است.
 
 ## نقشه فایل‌های ریپو
 
@@ -416,6 +421,7 @@ python3 ~/workspace/telegram-bridge/scripts/send-telegram.py text <chat_id> --fo
 | `scripts/send-telegram.py` | ایجنت | ارسال دقیقاً یک‌بار جواب با `--for` |
 | `scripts/typing_refresher.py` | ایجنت | لایه دوم تمدید تایپینگ |
 | `scripts/hook-check.sh` | ایجنت | چک پنج‌ثانیه‌ای آماده: نگهبان شنونده، ضربان شرطی، بیداری یک‌بار برای هر دسته |
+| `scripts/transcribe-voice.py` | ایجنت | تبدیل محلی ویس به متن با faster-whisper؛ صدا از ماشین بیرون نمی‌رود |
 | `scripts/bridge.env.example` | ایجنت | نمونه تنظیمات غیرمحرمانه؛ کپی در `config.env` |
 | `wrangler.toml.example` | کاربر فنی | نمونه تنظیمات راه wrangler |
 
