@@ -3,7 +3,7 @@
 
 Usage:
   TELEGRAM_CRED=custom.telegram-bridge python3 scripts/send-telegram.py text <chat_id> [--for <message_id>] <text>
-  TELEGRAM_CRED=custom.telegram-bridge python3 scripts/send-telegram.py file <chat_id> [--for <message_id>] <path> [caption]
+  TELEGRAM_CRED=custom.telegram-bridge python3 scripts/send-telegram.py file <chat_id> [--for <message_id>] <path> <caption...>
 
 Exactly-once: the final reply to an incoming message MUST carry
 --for <that message_id> (one final bubble; interim progress only via
@@ -17,7 +17,13 @@ misattribute a stale duplicate worker's late send to whatever newer
 message is live by then, deliver the old answer again, and block the
 new message's real reply. `status` accepts --for too; a stale worker
 whose message is no longer live then no-ops instead of overwriting the
-newer message's status.
+newer message's status. If no live status exists (e.g. a file was sent
+first and work continues), `status --for <id>` recreates a fresh status
+for that id — unless the final reply for that id already went out or a
+newer message was already answered (a stale worker then no-ops instead
+of leaving a stray bubble). A file send REQUIRES a caption: the
+file+caption is the one final answer bubble, and a captionless file is
+refused outright, because it would force a second text bubble after it.
 
 Token stays in Muse Secure Vault; this script only uses its surrogate
 URL segment via TELEGRAM_CRED. Raw token never in env, code or chat.
@@ -36,8 +42,10 @@ user's message, never when idle.
 
 Live status: listener.py/worker send an editable status message inside the
 chat and record it in STATUS_PATH (default ./telegram-status.json, shared).
-`status <chat_id> <text>` edits it to say exactly what is happening now;
-sending text/file deletes it first so no stale status remains. `delete
+`status <chat_id> --for <id> <text>` edits it to say exactly what is
+happening now (recreating it first if none is live and the reply has
+not gone out yet); sending text/file deletes it so no stale status
+remains. `delete
 <chat_id> <message_id>` deletes a status message by id (sleep path, where
 the id comes from the queue row's status_message_id).
 """
@@ -228,7 +236,49 @@ def main():
         if len(sargs) >= 2 and sargs[0] == "--for":
             s_for, sargs = sargs[1], sargs[2:]
         try:
-            info = json.load(open(STATUS_PATH))
+            try:
+                info = json.load(open(STATUS_PATH))
+            except Exception:
+                info = None
+            if info is None:
+                # No live status (a file sent first deleted it and work
+                # continues): recreate a fresh status for --for, unless
+                # the final reply for that id already went out or a
+                # newer message was already answered (stale worker).
+                if s_for is not None:
+                    try:
+                        done = {str(json.loads(line).get("for"))
+                                for line in open(REPLIED_PATH)
+                                if line.strip()}
+                    except Exception:
+                        done = set()
+                    if str(s_for) in done or (
+                            str(s_for).isdigit() and any(
+                                d.isdigit() and int(d) > int(s_for)
+                                for d in done)):
+                        print(json.dumps({"ok": True, "stale": True,
+                                          "for": s_for}))
+                        return
+                out = call("sendMessage",
+                           {"chat_id": chat_id,
+                            "text": " ".join(sargs)})
+                if out.get("ok"):
+                    parent = os.path.dirname(os.path.abspath(STATUS_PATH))
+                    os.makedirs(parent, exist_ok=True)
+                    tmp = STATUS_PATH + ".tmp"
+                    with open(tmp, "w") as f:
+                        json.dump(
+                            {"chat_id": int(chat_id),
+                             "status_message_id":
+                                 (out.get("result") or {}).get("message_id"),
+                             "for_message_id":
+                                 int(s_for) if str(s_for).isdigit()
+                                 else s_for}, f)
+                    os.replace(tmp, STATUS_PATH)
+                    renew_typing(chat_id, s_for)
+                print(json.dumps({"ok": out.get("ok"),
+                                  "recreated": True}))
+                return
             if s_for is not None and str(
                     info.get("for_message_id")) != str(s_for):
                 print(json.dumps({"ok": True, "stale": True,
@@ -292,6 +342,17 @@ def main():
     if str(for_id) in done:
         print(json.dumps({"ok": True, "duplicate": True, "for": for_id}))
         return
+    if kind == "file" and not " ".join(args[1:]).strip():
+        # Caption rule enforced in code: file+caption is the one answer
+        # bubble; a captionless file forces a second text bubble.
+        # Refuse before touching typing/status; nothing is sent.
+        print(json.dumps({
+            "ok": False,
+            "error": "file requires a caption: file <chat_id> "
+                     "--for <id>-file <path> <caption...> — the "
+                     "file+caption is the one answer bubble. "
+                     "Nothing was sent."}))
+        sys.exit(2)
     # A real reply is going out: typing stops now; live status is deleted
     # after a successful send (below), only if it belongs to this reply.
     disarm_typing()
@@ -299,7 +360,7 @@ def main():
         out = call("sendMessage", {"chat_id": chat_id, "text": args[0]})
     elif kind == "file":
         path = args[0]
-        caption = args[1] if len(args) > 1 else ""
+        caption = " ".join(args[1:])
         ext = os.path.splitext(path)[1].lower()
         if ext in (".jpg", ".jpeg", ".png", ".webp"):
             out = call("sendPhoto", {"chat_id": chat_id, "caption": caption},
