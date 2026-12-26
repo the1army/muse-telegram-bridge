@@ -102,7 +102,11 @@ if not ALLOWED:
 # Last successful getUpdates return; the heartbeat only proves "awake"
 # while polling is actually healthy (a listener stuck on 409 must not
 # keep telling the bridge everything is fine).
-LAST_POLL_OK = [time.time()]
+# 0 = no successful poll yet this run: startup must not fake health
+# (a reset-at-start heartbeat suppresses the wake email for a
+# transition message nobody has drained yet).
+LAST_POLL_OK = [0.0]
+HANDLE_LOCK = threading.Lock()  # poll loop vs CF drain: one intake
 
 
 def log(msg):
@@ -545,6 +549,118 @@ def handle_message(msg):
         pass
 
 
+
+def _bridge_req(path, method="GET", body=None, timeout=10):
+    bridge = os.environ.get("BRIDGE_URL", "").rstrip("/")
+    secret = bridge_secret()
+    if not bridge or not secret:
+        raise RuntimeError("no bridge configured")
+    req = urllib.request.Request(
+        bridge + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={"Authorization": f"Bearer {secret}",
+                 "Content-Type": "application/json",
+                 "User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode() or "{}")
+
+
+def _known_message_ids():
+    ids = set()
+    qdir = os.path.dirname(os.path.abspath(QUEUE_PATH))
+    for path in glob.glob(os.path.join(qdir, "claimed-*.jsonl")) + [QUEUE_PATH]:
+        try:
+            for line in open(path):
+                if line.strip():
+                    mid = json.loads(line).get("message_id")
+                    if mid is not None:
+                        ids.add(int(mid))
+        except Exception:
+            pass
+    try:
+        for line in open(REPLIED_PATH):
+            if line.strip():
+                key = str(json.loads(line).get("for"))
+                if key.isdigit():
+                    ids.add(int(key))
+    except Exception:
+        pass
+    return ids
+
+
+def drain_cf_queue():
+    """Converge the two queues (root fix).
+
+    Mode is inferred from heartbeat freshness, so any poll gap >60s
+    flips Telegram intake to the CF webhook; a message landing there
+    during the transition used to wait for an email wake that the
+    resumed heartbeat had already suppressed, while the hook only
+    watched the local queue — nobody owned it. The awake listener is
+    the single owner of intake: it drains the CF queue into the local
+    queue (same handle_message path), acks, and turns the webhook
+    off. The CF queue is only a sleep buffer, never a second inbox.
+    """
+    try:
+        health = _bridge_req("/health")
+    except Exception:
+        return
+    if not health.get("pending"):
+        return
+    try:
+        items = _bridge_req("/queue").get("items") or []
+    except Exception as e:
+        log(f"cf drain: queue fetch failed: {e}")
+        return
+    known = _known_message_ids()
+    ack_ids = []
+    for it in items:
+        mid = it.get("message_id")
+        if mid is None and it.get("status_message_id"):
+            mid = int(it["status_message_id"]) - 1  # pre-rootfix rows
+        if mid is not None and int(mid) in known:
+            ack_ids.append(it["id"])
+            continue
+        if it.get("status_message_id"):
+            try:
+                api("deleteMessage",
+                    {"chat_id": it["chat_id"],
+                     "message_id": it["status_message_id"]}, timeout=10)
+            except Exception:
+                pass
+        msg = {"message_id": mid, "date": it.get("ts"),
+               "chat": {"id": it["chat_id"]},
+               "from": {"id": it["user_id"], "username": it.get("username")},
+               "text": it.get("text") or ""}
+        att = it.get("attachment")
+        if att and it.get("file_id"):
+            entry = {"file_id": it["file_id"],
+                     "file_name": it.get("file_name"),
+                     "file_size": it.get("file_size")}
+            msg[att] = [entry] if att == "photo" else entry
+        try:
+            with HANDLE_LOCK:
+                handle_message(msg)
+            ack_ids.append(it["id"])
+            log(f"cf drain: message {mid} moved to local queue")
+        except Exception as e:
+            log(f"cf drain: handle {mid} failed: {e}")
+    if ack_ids:
+        try:
+            _bridge_req("/queue/ack", "POST", {"ids": ack_ids})
+        except Exception as e:
+            log(f"cf drain: ack failed: {e}")
+    reclaim_from_webhook()
+
+
+def cf_drain_watcher():
+    while True:
+        try:
+            drain_cf_queue()
+        except Exception:
+            pass
+        time.sleep(15)
+
 def supervise():
     """Keep the listener child alive: restart it seconds after any exit.
 
@@ -617,9 +733,11 @@ def main():
     threading.Thread(target=typing_watcher, daemon=True).start()
     threading.Thread(target=heartbeat_watcher, daemon=True).start()
     threading.Thread(target=queue_claimer, daemon=True).start()
+    # Startup = awake declaration: converge sleep-buffer items first.
+    drain_cf_queue()
+    threading.Thread(target=cf_drain_watcher, daemon=True).start()
     offset = load_offset()
     fails = {}
-    LAST_POLL_OK[0] = time.time()
     log(f"listener up, offset={offset}")
     backoff = 2
     while True:
@@ -647,7 +765,8 @@ def main():
             for upd in resp.get("result") or []:
                 if "message" in upd:
                     try:
-                        handle_message(upd["message"])
+                        with HANDLE_LOCK:
+                            handle_message(upd["message"])
                     except Exception as e:
                         fails[upd["update_id"]] = fails.get(upd["update_id"], 0) + 1
                         log(f"handle_message error (update "
@@ -672,11 +791,11 @@ def main():
             else:
                 log(f"poll HTTP {e.code}: {e}; retry in {backoff}s")
             time.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+            backoff = min(backoff * 2, 10)
         except Exception as e:  # network hiccup: back off, never die
             log(f"poll error: {e}; retry in {backoff}s")
             time.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+            backoff = min(backoff * 2, 10)
 
 
 if __name__ == "__main__":
