@@ -3,3 +3,5 @@ config.local.json
 .env
 __pycache__/
 .wrangler/
+secret.local.json
+scripts/stt-worker/secret.local.json
