@@ -75,8 +75,58 @@ fi
 # The wake payload carries the message text (fast path): a simple chat
 # reply needs no queue re-read, memory search or progress edit.
 LOCAL_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}"
+# Quiet clock: 4s from last message ARRIVAL, overlapping voice
+# download/transcription (pending-*.json markers beside the queue),
+# and this hook waits out the remaining quiet itself instead of losing
+# up to a whole 5s poll tick. Batching unchanged: burst = one reply.
+for _try in 1 2 3 4 5 6 7 8 9 10; do
+  [[ -s "$LOCAL_Q" ]] || break
+  WAIT="$(LOCAL_Q="$LOCAL_Q" python3 -c "
+import glob, json, os, time
+now = time.time()
+q = os.environ['LOCAL_Q']
+items = []
+try:
+    for line in open(q):
+        if line.strip():
+            items.append(json.loads(line))
+except Exception:
+    pass
+if not items:
+    print(0); raise SystemExit
+ids = {i.get('message_id') for i in items}
+last = max(float(i.get('arrived_at') or i.get('ts') or 0) for i in items)
+pending = False
+for path in glob.glob(os.path.join(os.path.dirname(q), 'pending-*.json')):
+    try:
+        d = json.load(open(path))
+        at = float(d.get('arrived_at') or 0)
+        if now - at < 75 and d.get('message_id') not in ids:
+            pending = True
+            last = max(last, at)
+    except Exception:
+        pass
+deadline = last + 4
+if pending:
+    print(max(0.2, min(1.0, deadline - now)))
+elif now >= deadline:
+    print(0)
+else:
+    print(min(4.0, deadline - now))
+" 2>/dev/null || echo 0)"
+  if [[ "$WAIT" == "0" || "$WAIT" == "0.0" ]]; then break; fi
+  sleep "$WAIT"
+done
+NOW="$(date +%s)"
 if [[ -s "$LOCAL_Q" ]]; then
-  MTIME="$(stat -c %Y "$LOCAL_Q" 2>/dev/null || echo 0)"
+  MTIME="$(LOCAL_Q="$LOCAL_Q" python3 -c "
+import json, os
+try:
+    items=[json.loads(l) for l in open(os.environ['LOCAL_Q']) if l.strip()]
+    print(int(max(float(i.get('arrived_at') or i.get('ts') or 0) for i in items)))
+except Exception:
+    print(0)
+" 2>/dev/null || echo 0)"
   if (( NOW - MTIME >= 4 )); then
     SIG="$(sha256sum "$LOCAL_Q" 2>/dev/null | cut -c1-16 || true)"
     LAST="$(cat "$STATE_DIR/last_local_sig" 2>/dev/null || true)"
