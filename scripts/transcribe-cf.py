@@ -60,11 +60,14 @@ def main() -> int:
     req.add_header("x-stt-secret", secret)
     req.add_header("User-Agent", "raha-telegram-bridge/1.0")
     try:
-        resp = urllib.request.urlopen(req, timeout=120)
+        resp = urllib.request.urlopen(req, timeout=30)
         out = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")[:800]
         print(f"[cf-stt] HTTP {e.code}: {body}", file=sys.stderr)
+        return 2
+    except Exception as e:
+        print(f"[cf-stt] request failed: {e}", file=sys.stderr)
         return 2
 
     text = (out.get("text") or "").strip()
