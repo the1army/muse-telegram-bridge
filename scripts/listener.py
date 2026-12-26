@@ -410,6 +410,28 @@ def handle_message(msg):
                 if err:
                     item["file_error"] = err
             break
+    # Voice fast path: transcribe here, before enqueue, so the wake
+    # payload already carries the transcript and the agent turn is a
+    # single send call. Transcribing inside the agent turn cost a whole
+    # extra model round-trip (~62s of a 65s voice reply in live use,
+    # while transcription itself took ~1.6s).
+    if item.get("attachment") in ("voice", "audio") and item.get("file_path"):
+        try:
+            t0 = time.time()
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "transcribe-cf.py")
+            out = subprocess.run([sys.executable, script, item["file_path"]],
+                                 capture_output=True, text=True, timeout=45)
+            transcript = (out.stdout or "").strip()
+            if out.returncode == 0 and transcript:
+                item["transcript"] = transcript
+                log(f"voice transcribed in {time.time()-t0:.1f}s "
+                    f"({len(transcript)} chars)")
+            else:
+                log(f"voice transcribe failed rc={out.returncode}; "
+                    "agent will retry")
+        except Exception as e:
+            log(f"voice transcribe error: {e}; agent will retry")
     enqueue(item)
 
 
