@@ -35,9 +35,29 @@ LISTENER_ALIVE=1
 if flock -n "$LOCK" true 2>/dev/null; then
   LISTENER_ALIVE=0
   LAST_RS="$(cat "$STATE_DIR/last_listener_restart" 2>/dev/null || echo 0)"
-  if (( NOW - LAST_RS >= 60 )); then
+  if (( NOW - LAST_RS >= 15 )); then
     printf '%s' "$NOW" > "$STATE_DIR/last_listener_restart"
-    (cd "$BRIDGE_DIR" && setsid python3 "$BRIDGE_DIR/scripts/listener.py" >> "$BRIDGE_DIR/state/listener.log" 2>&1 < /dev/null &) || true
+    # Double-fork daemonize: a plain setsid background spawn can keep
+    # this hook invocation blocked until its timeout (executor waiting
+    # on the descendant), stalling queue claim/wake for ~27s and
+    # getting the listener killed with the hook every minute.
+    BRIDGE_DIR="$BRIDGE_DIR" python3 -c '
+import os, sys
+bridge = os.environ["BRIDGE_DIR"]
+if os.fork():
+    sys.exit(0)
+os.setsid()
+if os.fork():
+    sys.exit(0)
+os.chdir(bridge)
+fd = os.open(bridge + "/state/listener.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+os.dup2(fd, 1); os.dup2(fd, 2)
+nul = os.open(os.devnull, os.O_RDONLY); os.dup2(nul, 0)
+for i in range(3, 1024):
+    try: os.close(i)
+    except OSError: pass
+os.execvpe("python3", ["python3", bridge + "/scripts/listener.py"], dict(os.environ))
+' || true
     sleep 3
     if ! flock -n "$LOCK" true 2>/dev/null; then LISTENER_ALIVE=1; fi
   fi
