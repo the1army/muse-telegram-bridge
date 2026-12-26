@@ -72,16 +72,9 @@ def api_url(method):
     return url
 
 
-def file_url(file_path):
-    surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
-    url = f"https://{TELEGRAM_HOST}/file/bot{surrogate}/{file_path}"
-    ensure_allowed_url(url, [TELEGRAM_HOST])
-    return url
-
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
 STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
 REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
-TOMBSTONE_PATH = os.environ.get("TOMBSTONE_PATH", "./telegram-status-tombstone.json")
 
 
 def call(method, payload=None, files=None):
@@ -208,7 +201,7 @@ def main():
         sys.exit(__doc__)
     kind, chat_id = sys.argv[1], sys.argv[2]
     if kind == "typing":
-        seconds = int(sys.argv[3]) if len(sys.argv) > 3 else 900
+        seconds = min(900, int(sys.argv[3])) if len(sys.argv) > 3 else 900
         parent = os.path.dirname(os.path.abspath(TYPING_PATH))
         os.makedirs(parent, exist_ok=True)
         tmp = TYPING_PATH + ".tmp"
@@ -324,11 +317,6 @@ def main():
             ) + "\n")
             f.flush()
             os.fsync(f.fileno())
-        try:
-            with open(TOMBSTONE_PATH, "w") as f:
-                json.dump({"for": for_id, "ts": int(time.time())}, f)
-        except Exception:
-            pass
         clear_status(chat_id, for_id)
     print(json.dumps({"ok": out.get("ok"),
                       "message_id": (out.get("result") or {}).get("message_id")}))
