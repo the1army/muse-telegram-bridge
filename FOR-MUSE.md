@@ -182,7 +182,7 @@ Secret کلودفلر؛ `QUEUE_SECRET` و `WEBHOOK_SECRET` Secret کلودفلر
   secrets.local.json    فقط QUEUE_SECRET و WEBHOOK_SECRET، دسترسی ۶۰۰، بیرون از گیت
   scripts/              listener.py, send-telegram.py, typing_refresher.py, hook-check.sh,
                         transcribe-cf.py, transcribe-voice.py, stt-worker/
-  state/                queue.jsonl, claimed-*.jsonl, listener-state.json, typing.json, status.json, status-tombstone.json, replied.jsonl
+  state/                queue.jsonl, claimed-*.jsonl, listener-state.json, typing.json, status.json, replied.jsonl
   inbox/                فایل‌های دانلودشده زیر ۲۰ مگابایت
 ```
 
