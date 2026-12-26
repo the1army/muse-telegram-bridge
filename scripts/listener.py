@@ -283,7 +283,7 @@ def bridge_secret():
 def heartbeat_watcher():
     """Prove to the bridge Worker that Muse is awake, from the listener
     itself every 20s. Do NOT rely only on a periodic hook/cron heartbeat:
-    if that polling pauses >180s during a long agent turn, the Worker's
+    if that polling pauses >60s during a long agent turn, the Worker's
     watchdog wrongly re-arms the webhook mid-conversation and status
     messages claim Muse was asleep while she was talking. Listener
     alive = awake. No BRIDGE_URL/QUEUE_SECRET = heartbeat disabled."""
@@ -294,11 +294,13 @@ def heartbeat_watcher():
     while True:
         try:
             # Only a healthy poller proves "awake". If getUpdates has not
-            # succeeded for 120s (stuck conflict, dead network), stop
-            # heartbeating so the bridge watchdog can arm the webhook and
-            # the sleep path takes over instead of messages vanishing
-            # into a queue nobody wakes for.
-            if time.time() - LAST_POLL_OK[0] < 120:
+            # succeeded for 45s (stuck conflict, dead network), stop
+            # heartbeating so the bridge watchdog (SLEEP_AFTER=60s) can
+            # arm the webhook and the sleep path takes over instead of
+            # messages vanishing into a queue nobody wakes for. The 45s
+            # gate stays above one 25s long poll, so a healthy idle poll
+            # never looks dead.
+            if time.time() - LAST_POLL_OK[0] < 45:
                 req = urllib.request.Request(
                     bridge + "/heartbeat", data=b"", method="POST",
                     headers={"Authorization": f"Bearer {secret}",
@@ -600,9 +602,13 @@ def main():
     backoff = 2
     while True:
         try:
+            # 25s long poll, not 50s: the poll-health gates (heartbeat
+            # watcher + hook backup heartbeat, both 45s) must stay above
+            # one poll cycle or a healthy idle listener looks dead.
             resp = api("getUpdates",
-                       {"offset": offset, "timeout": 50,
-                        "allowed_updates": json.dumps(["message"])})
+                       {"offset": offset, "timeout": 25,
+                        "allowed_updates": json.dumps(["message"])},
+                       timeout=40)
             if not resp.get("ok"):
                 desc = str(resp.get("description") or "")
                 if "Conflict" in desc or "webhook" in desc:
