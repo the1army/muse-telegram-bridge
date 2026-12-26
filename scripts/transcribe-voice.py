@@ -18,7 +18,7 @@ import time
 # Hard cap (2026-12-26): a local fallback once blocked enqueueing a voice
 # for 885s. The fallback must never hold the queue: after HARD_CAP seconds
 # it exits with the cause on stderr and the message is queued anyway.
-HARD_CAP = 60
+HARD_CAP = 20
 
 
 def _cap(signum, frame):
