@@ -444,7 +444,7 @@ def handle_message(msg):
                 out = subprocess.run([sys.executable, script,
                                       item["file_path"]],
                                      capture_output=True, text=True,
-                                     timeout=45)
+                                     timeout=max(5, min(45, remaining)))
                 transcript = (out.stdout or "").strip()
                 if out.returncode == 0 and transcript:
                     item["transcript"] = transcript
@@ -454,6 +454,10 @@ def handle_message(msg):
                 log(f"voice transcribe attempt {attempt} failed "
                     f"rc={out.returncode} stdout_len={len(out.stdout or '')} "
                     f"stderr={(out.stderr or '').strip()[-200:]!r}")
+            except subprocess.TimeoutExpired:
+                log(f"voice transcribe attempt {attempt} timed out "
+                    f"after {max(5, min(45, remaining)):.0f}s "
+                    f"(budget {TRANSCRIBE_BUDGET}s)")
             except Exception as e:
                 log(f"voice transcribe attempt {attempt} error: {e}")
         else:
