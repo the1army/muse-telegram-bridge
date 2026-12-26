@@ -432,22 +432,32 @@ def handle_message(msg):
     # extra model round-trip (~62s of a 65s voice reply in live use,
     # while transcription itself took ~1.6s).
     if item.get("attachment") in ("voice", "audio") and item.get("file_path"):
-        try:
-            t0 = time.time()
-            script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                  "transcribe-cf.py")
-            out = subprocess.run([sys.executable, script, item["file_path"]],
-                                 capture_output=True, text=True, timeout=45)
-            transcript = (out.stdout or "").strip()
-            if out.returncode == 0 and transcript:
-                item["transcript"] = transcript
-                log(f"voice transcribed in {time.time()-t0:.1f}s "
-                    f"({len(transcript)} chars)")
-            else:
-                log(f"voice transcribe failed rc={out.returncode}; "
-                    "agent will retry")
-        except Exception as e:
-            log(f"voice transcribe error: {e}; agent will retry")
+        # Retry once in-listener: a transient empty/failed STT response
+        # (seen live: rc=0 with empty stdout) must not push transcription
+        # back inside the agent turn, where it costs a model round-trip.
+        # Log stderr so the failure cause is never discarded.
+        t0 = time.time()
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "transcribe-cf.py")
+        for attempt in (1, 2):
+            try:
+                out = subprocess.run([sys.executable, script,
+                                      item["file_path"]],
+                                     capture_output=True, text=True,
+                                     timeout=45)
+                transcript = (out.stdout or "").strip()
+                if out.returncode == 0 and transcript:
+                    item["transcript"] = transcript
+                    log(f"voice transcribed in {time.time()-t0:.1f}s "
+                        f"({len(transcript)} chars, attempt {attempt})")
+                    break
+                log(f"voice transcribe attempt {attempt} failed "
+                    f"rc={out.returncode} stdout_len={len(out.stdout or '')} "
+                    f"stderr={(out.stderr or '').strip()[-200:]!r}")
+            except Exception as e:
+                log(f"voice transcribe attempt {attempt} error: {e}")
+        else:
+            log("voice transcribe failed twice; agent will retry")
     enqueue(item)
     try:
         os.unlink(pending_path)
