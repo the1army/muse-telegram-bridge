@@ -61,12 +61,6 @@ def api_url(method):
     return url
 
 
-def file_url(file_path):
-    surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
-    url = f"https://{TELEGRAM_HOST}/file/bot{surrogate}/{file_path}"
-    ensure_allowed_url(url, [TELEGRAM_HOST])
-    return url
-
 ALLOWED = int(os.environ.get("ALLOWED_USER_ID", "0") or 0)
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
 
