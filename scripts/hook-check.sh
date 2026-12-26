@@ -79,7 +79,7 @@ LOCAL_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}"
 # download/transcription (pending-*.json markers beside the queue),
 # and this hook waits out the remaining quiet itself instead of losing
 # up to a whole 5s poll tick. Batching unchanged: burst = one reply.
-for _try in 1 2 3 4 5 6 7 8 9 10; do
+for _try in $(seq 1 95); do
   [[ -s "$LOCAL_Q" ]] || break
   WAIT="$(LOCAL_Q="$LOCAL_Q" python3 -c "
 import glob, json, os, time
@@ -101,7 +101,7 @@ for path in glob.glob(os.path.join(os.path.dirname(q), 'pending-*.json')):
     try:
         d = json.load(open(path))
         at = float(d.get('arrived_at') or 0)
-        if now - at < 75 and d.get('message_id') not in ids:
+        if now - at < 90 and d.get('message_id') not in ids:
             pending = True
             last = max(last, at)
     except Exception:
@@ -118,6 +118,23 @@ else:
   sleep "$WAIT"
 done
 NOW="$(date +%s)"
+# Never claim an incomplete batch while a fresh pending marker
+# (download/transcription in flight, up to the 60s budget) exists.
+if python3 -c "
+import glob, json, os, sys, time
+q = os.environ.get('QUEUE_PATH') or os.path.join(os.environ['BRIDGE_DIR'], 'state', 'queue.jsonl')
+now = time.time()
+for path in glob.glob(os.path.join(os.path.dirname(q), 'pending-*.json')):
+    try:
+        if now - float(json.load(open(path)).get('arrived_at') or 0) < 90:
+            sys.exit(0)
+    except Exception:
+        pass
+sys.exit(1)
+" 2>/dev/null; then
+  silent "telegram voice pending" '{}'
+  exit 0
+fi
 if [[ -s "$LOCAL_Q" ]]; then
   MTIME="$(LOCAL_Q="$LOCAL_Q" python3 -c "
 import json, os
@@ -130,8 +147,7 @@ except Exception:
   if (( NOW - MTIME >= 4 )); then
     SIG="$(sha256sum "$LOCAL_Q" 2>/dev/null | cut -c1-16 || true)"
     LAST="$(cat "$STATE_DIR/last_local_sig" 2>/dev/null || true)"
-    LAST_TS="$(cat "$STATE_DIR/last_local_wake_ts" 2>/dev/null || echo 0)"
-    if [[ -n "$SIG" && ( "$SIG" != "$LAST" || $((MTIME - LAST_TS)) -ge 120 ) ]]; then
+    if [[ -n "$SIG" && "$SIG" != "$LAST" ]]; then
       PAYLOAD="$(LOCAL_Q="$LOCAL_Q" SIG="$SIG" python3 -c "
 import json, os
 items = []
@@ -148,7 +164,6 @@ print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items,
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
         printf '%s' "$SIG" > "$STATE_DIR/last_local_sig"
-        printf '%s' "$NOW" > "$STATE_DIR/last_local_wake_ts"
         mv "$LOCAL_Q" "$(dirname "$LOCAL_Q")/claimed-$NOW-$SIG.jsonl" 2>/dev/null || true
       fi
       wake "telegram local queue" "$PAYLOAD"
