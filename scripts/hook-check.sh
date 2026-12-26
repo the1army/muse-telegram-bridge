@@ -5,8 +5,8 @@
 #   this hook    = listener watchdog (only if supervisor+child both gone)
 #                  + conditional heartbeat + wake once per local batch
 #   CF worker    = sleep path (webhook queue + wake email); the mail
-#                  agent drains it, and this hook rescues a stuck CF
-#                  item (health check every 20s, pending >25s wakes once)
+#   CF worker = sleep buffer only; the awake listener drains it
+#               into the local queue itself (no hook rescue path)
 #   send-telegram.py = exactly-once final reply (--for + flock)
 #
 # Layout (see FOR-MUSE.md "agent runbook"):
@@ -177,43 +177,6 @@ print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items,
         mv "$LOCAL_Q" "$(dirname "$LOCAL_Q")/claimed-$NOW-$SIG.jsonl" 2>/dev/null || true
       fi
       wake "telegram local queue" "$PAYLOAD"
-      exit 0
-    fi
-  fi
-fi
-# CF queue rescue: a transition message can land in the CF queue while
-# awake (heartbeat gap -> webhook armed) and the wake email may not
-# start a turn; the local queue stays empty and nobody wakes.
-# Throttled check: health every 20s, pending older than 25s wakes
-# once per id-set (re-wake of the same set only after 180s).
-LAST_CF_CHECK="$(cat "$STATE_DIR/last_cf_check" 2>/dev/null || echo 0)"
-if [[ -n "$QS" && -n "${BRIDGE_URL:-}" ]] && (( NOW - LAST_CF_CHECK >= 20 )); then
-  printf '%s' "$NOW" > "$STATE_DIR/last_cf_check"
-  CF_PAYLOAD="$(QS="$QS" B="$BRIDGE_URL" NOW="$NOW" python3 -c "
-import json, os, urllib.request
-qs, b, now = os.environ['QS'], os.environ['B'], int(os.environ['NOW'])
-def get(p):
-    r = urllib.request.Request(b + p, headers={'Authorization': 'Bearer ' + qs, 'User-Agent': 'Mozilla/5.0'})
-    return json.loads(urllib.request.urlopen(r, timeout=8).read())
-try:
-    if get('/health').get('pending', 0) > 0:
-        items = get('/queue').get('items') or []
-        old = [i for i in items if now - int(i.get('ts') or now) >= 25]
-        if old:
-            print(json.dumps({'source': 'cf', 'items': old}, ensure_ascii=False))
-except Exception:
-    pass
-" 2>/dev/null || true)"
-  if [[ -n "$CF_PAYLOAD" ]]; then
-    CF_SIG="$(printf '%s' "$CF_PAYLOAD" | sha256sum | cut -c1-16)"
-    LAST_CF_SIG="$(cat "$STATE_DIR/last_cf_sig" 2>/dev/null || true)"
-    LAST_CF_TS="$(cat "$STATE_DIR/last_cf_wake_ts" 2>/dev/null || echo 0)"
-    if [[ "$CF_SIG" != "$LAST_CF_SIG" || $((NOW - LAST_CF_TS)) -ge 180 ]]; then
-      if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
-        printf '%s' "$CF_SIG" > "$STATE_DIR/last_cf_sig"
-        printf '%s' "$NOW" > "$STATE_DIR/last_cf_wake_ts"
-      fi
-      wake "telegram cf queue rescue" "$CF_PAYLOAD"
       exit 0
     fi
   fi
