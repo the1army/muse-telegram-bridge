@@ -1,0 +1,43 @@
+// Speech-to-text worker for the Telegram bridge (owner's own account).
+// POST /transcribe  header x-stt-secret, JSON {audio: base64, language}
+// Uses Workers AI whisper-large-v3-turbo via the AI binding, so no
+// Workers-AI-scoped API token is needed on the client side.
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, service: "raha-stt" });
+    }
+    if (url.pathname !== "/transcribe" || request.method !== "POST") {
+      return Response.json({ ok: false }, { status: 404 });
+    }
+    const given = request.headers.get("x-stt-secret") || "";
+    if (!env.STT_SECRET || given.length !== env.STT_SECRET.length) {
+      return Response.json({ ok: false }, { status: 403 });
+    }
+    let diff = 0;
+    for (let i = 0; i < given.length; i++) {
+      diff |= given.charCodeAt(i) ^ env.STT_SECRET.charCodeAt(i);
+    }
+    if (diff !== 0) return Response.json({ ok: false }, { status: 403 });
+
+    const body = await request.json().catch(() => null);
+    if (!body || !body.audio) {
+      return Response.json({ ok: false, error: "audio required" },
+                           { status: 400 });
+    }
+    const t0 = Date.now();
+    const result = await env.AI.run("@cf/openai/whisper-large-v3-turbo", {
+      audio: body.audio,
+      task: "transcribe",
+      language: body.language || "fa",
+      vad_filter: true,
+    });
+    return Response.json({
+      ok: true,
+      text: (result.text || "").trim(),
+      model: "@cf/openai/whisper-large-v3-turbo",
+      elapsed_ms: Date.now() - t0,
+    });
+  },
+};
