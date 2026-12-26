@@ -400,11 +400,14 @@ python3 ~/workspace/telegram-bridge/scripts/send-telegram.py text <chat_id> --fo
   دقیقه و تضمین زمان واقعی نیست.
 - اگر رمز اپلیکیشن Gmail باطل شود یا حساب قفل شود، بیدارباش
   می‌ایستد ولی پیام‌ها در صف می‌مانند و گم نمی‌شوند.
-- پیام صوتی (ویس) هم گرفته می‌شود؛ تبدیل صدا به متن محلی روی
-  همان ماشین Muse انجام می‌شود
-  ([scripts/transcribe-voice.py](scripts/transcribe-voice.py) با
-  faster-whisper و مدل محلی) و صدا به هیچ سرویس بیرونی فرستاده
-  نمی‌شود. جواب ویس متنی است.
+- پیام صوتی (ویس) هم گرفته می‌شود؛ تبدیل صدا به متن با Workers AI
+  کلودفلر روی اکانت خود صاحب پل انجام می‌شود
+  ([scripts/transcribe-cf.py](scripts/transcribe-cf.py) و ورکر
+  [scripts/stt-worker/](scripts/stt-worker/) با مدل
+  whisper-large-v3-turbo؛ صدا فقط به اکانت کلودفلر خودتان می‌رود)
+  و مدل محلی faster-whisper
+  ([scripts/transcribe-voice.py](scripts/transcribe-voice.py))
+  فالبک است اگر کلودفلر در دسترس نبود. جواب ویس متنی است.
 
 ## نقشه فایل‌های ریپو
 
@@ -421,7 +424,9 @@ python3 ~/workspace/telegram-bridge/scripts/send-telegram.py text <chat_id> --fo
 | `scripts/send-telegram.py` | ایجنت | ارسال دقیقاً یک‌بار جواب با `--for` |
 | `scripts/typing_refresher.py` | ایجنت | لایه دوم تمدید تایپینگ |
 | `scripts/hook-check.sh` | ایجنت | چک پنج‌ثانیه‌ای آماده: نگهبان شنونده، ضربان شرطی، بیداری یک‌بار برای هر دسته |
-| `scripts/transcribe-voice.py` | ایجنت | تبدیل محلی ویس به متن با faster-whisper؛ صدا از ماشین بیرون نمی‌رود |
+| `scripts/transcribe-cf.py` | ایجنت | تبدیل ویس به متن با Workers AI روی اکانت خود صاحب پل (مسیر اصلی) |
+| `scripts/stt-worker/` | ایجنت | ورکر تبدیل صدا با AI binding و راز مشترک؛ دیپلوی با `deploy.py` همان پوشه |
+| `scripts/transcribe-voice.py` | ایجنت | تبدیل محلی ویس به متن با faster-whisper (فالبک)؛ صدا از ماشین بیرون نمی‌رود |
 | `scripts/bridge.env.example` | ایجنت | نمونه تنظیمات غیرمحرمانه؛ کپی در `config.env` |
 | `wrangler.toml.example` | کاربر فنی | نمونه تنظیمات راه wrangler |
 
