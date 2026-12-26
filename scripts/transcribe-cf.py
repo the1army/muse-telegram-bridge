@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Cloudflare Workers AI speech-to-text for Telegram bridge voice messages.
+
+Primary path (approved by the owner 2026-12-26); local faster-whisper
+(transcribe_voice.py) stays as fallback. Audio goes only to the owner's own
+Cloudflare account via the stored Secure Vault credential surrogate; no raw
+token is read, printed, or stored here.
+
+Usage: python3 transcribe_cf.py <audio-file> [--language fa]
+Prints transcript to stdout, timing/model to stderr.
+"""
+import argparse
+import base64
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import os
+
+
+WORKER_URL = os.environ.get(
+    "STT_WORKER_URL", "https://muse-stt.<your-subdomain>.workers.dev")
+SECRET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "stt-worker", "secret.local.json")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("audio")
+    ap.add_argument("--language", default="fa")
+    args = ap.parse_args()
+
+    t0 = time.time()
+    # Normalize to 16kHz mono wav so any Telegram voice format works.
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        wav = tmp.name
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", args.audio,
+             "-ar", "16000", "-ac", "1", wav], check=True)
+        with open(wav, "rb") as f:
+            audio_b64 = base64.b64encode(f.read()).decode()
+    finally:
+        os.unlink(wav)
+
+    payload = json.dumps({
+        "audio": audio_b64,
+        "task": "transcribe",
+        "language": args.language,
+        "vad_filter": True,
+    }).encode()
+    import json as _json
+    secret = _json.load(open(SECRET_FILE))["STT_SECRET"]
+    req = urllib.request.Request(WORKER_URL + "/transcribe",
+                                 data=payload, method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("x-stt-secret", secret)
+    req.add_header("User-Agent", "raha-telegram-bridge/1.0")
+    try:
+        resp = urllib.request.urlopen(req, timeout=120)
+        out = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:800]
+        print(f"[cf-stt] HTTP {e.code}: {body}", file=sys.stderr)
+        return 2
+
+    text = (out.get("text") or "").strip()
+    if not text:
+        print(f"[cf-stt] empty transcript: {json.dumps(out)[:500]}",
+              file=sys.stderr)
+        return 3
+    print(text)
+    print(f"[cf-stt] model={out.get('model')} elapsed={time.time()-t0:.1f}s",
+          file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
