@@ -90,10 +90,11 @@ try:
         line = line.strip()
         if line:
             d = json.loads(line)
-            items.append({k: d.get(k) for k in ('message_id','chat_id','text','attachment','file_path','file_error','ts')})
+            items.append({k: d.get(k) for k in ('message_id','chat_id','text','transcript','attachment','file_path','file_error','ts')})
 except Exception:
     pass
-print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items}, ensure_ascii=False))
+print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items,
+ 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>.'}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
         printf '%s' "$SIG" > "$STATE_DIR/last_local_sig"
