@@ -18,21 +18,65 @@ const MAX_FILE = 20 * 1024 * 1024;
 const AWAKE_WINDOW = 120; // heartbeat this recent => awake/transitioning: no wake email
 const SLEEP_AFTER = 180; // no heartbeat this long => asleep: cron restores webhook
 
-async function ensureSchema(env) {
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS queue(
-       id INTEGER PRIMARY KEY AUTOINCREMENT,
-       update_id INTEGER UNIQUE,
-       chat_id INTEGER, user_id INTEGER, username TEXT,
-       text TEXT, attachment TEXT, file_id TEXT, file_name TEXT,
-       file_size INTEGER, ts INTEGER, done INTEGER DEFAULT 0)`
-  ).run();
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)`).run();
-  try {
-    await env.DB.prepare(
-      `ALTER TABLE queue ADD COLUMN status_message_id INTEGER`).run();
-  } catch (e) { /* column already exists */ }
+// Schema bootstrap is memoized per isolate: it used to run the CREATE TABLE
+// IF NOT EXISTS statements and the ALTER migration on every request and
+// every cron tick. If an attempt fails, the cached promise is cleared so a
+// transient D1 error does not permanently wedge the isolate. (Long-term,
+// this DDL belongs in a D1 migration / schema.sql step at deploy time.)
+let schemaPromise = null;
+function ensureSchema(env) {
+  if (!schemaPromise) {
+    schemaPromise = (async () => {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS queue(
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           update_id INTEGER UNIQUE,
+           chat_id INTEGER, user_id INTEGER, username TEXT,
+           text TEXT, attachment TEXT, file_id TEXT, file_name TEXT,
+           file_size INTEGER, ts INTEGER, done INTEGER DEFAULT 0)`
+      ).run();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)`).run();
+      try {
+        await env.DB.prepare(
+          `ALTER TABLE queue ADD COLUMN status_message_id INTEGER`).run();
+      } catch (e) { /* column already exists */ }
+    })().catch((e) => {
+      schemaPromise = null;
+      throw e;
+    });
+  }
+  return schemaPromise;
+}
+
+// Constant-time comparison for shared secrets. Missing, non-string or empty
+// values always compare false, so an unset env secret can never match a
+// header such as "Bearer undefined" or a missing one (null).
+// `crypto.subtle.timingSafeEqual` is a Workers-only extension of Web Crypto.
+async function timingSafeEqualStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a.length || !b.length)
+    return false;
+  const enc = new TextEncoder();
+  const ab = enc.encode(a), bb = enc.encode(b);
+  if (ab.byteLength !== bb.byteLength) return false;
+  return crypto.subtle.timingSafeEqual(ab, bb);
+}
+
+// Authorization: Bearer <QUEUE_SECRET>. env.QUEUE_SECRET must be a non-empty
+// string before any comparison happens.
+async function hasValidQueueSecret(req, env) {
+  const secret = env.QUEUE_SECRET;
+  if (typeof secret !== "string" || !secret.length) return false;
+  return timingSafeEqualStr(req.headers.get("Authorization"), "Bearer " + secret);
+}
+
+// X-Telegram-Bot-Api-Secret-Token: <WEBHOOK_SECRET>. env.WEBHOOK_SECRET must
+// be a non-empty string before any comparison happens.
+async function hasValidWebhookSecret(req, env) {
+  const secret = env.WEBHOOK_SECRET;
+  if (typeof secret !== "string" || !secret.length) return false;
+  return timingSafeEqualStr(
+    req.headers.get("X-Telegram-Bot-Api-Secret-Token"), secret);
 }
 
 async function tg(env, method, params) {
@@ -94,6 +138,12 @@ async function smtpSend(env, subject, bodyText) {
   }
 }
 
+// In-flight guard (per isolate): a second message that lands while SMTP is
+// still running returns "debounced" instead of sending a duplicate email.
+// Cleared in finally, so a failed send leaves no 30s lockout behind and the
+// next message retries immediately.
+let wakeInFlight = false;
+
 async function wakeEmail(env, force = false) {
   if (!env.GMAIL_APP_PASSWORD) return "no-gmail-password";
   const now = Math.floor(Date.now() / 1000);
@@ -101,16 +151,26 @@ async function wakeEmail(env, force = false) {
     const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
     if (poll && now - Number(poll.v) < AWAKE_WINDOW) return "awake-no-email";
   }
-  const last = await env.DB.prepare("SELECT v FROM meta WHERE k='last_wake'").first();
-  if (last && now - Number(last.v) < 30) return "debounced";
-  await env.DB.prepare(
-    "INSERT INTO meta(k,v) VALUES('last_wake',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
-  ).bind(String(now)).run();
+  if (wakeInFlight) return "debounced";
+  wakeInFlight = true;
   try {
-    return await smtpSend(env, "پیام تازه در تلگرام — بیدار شو",
+    const last = await env.DB.prepare("SELECT v FROM meta WHERE k='last_wake'").first();
+    if (last && now - Number(last.v) < 30) return "debounced";
+    const out = await smtpSend(env, "پیام تازه در تلگرام — بیدار شو",
       "کاربر در ربات تلگرام پیام داد. صف را از پل کلودفلر بردار و جواب را فقط در تلگرام بده.");
+    // Stamp last_wake only AFTER a successful send: a transient SMTP failure
+    // must not suppress retries for 30 seconds.
+    try {
+      const sentAt = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(
+        "INSERT INTO meta(k,v) VALUES('last_wake',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+      ).bind(String(sentAt)).run();
+    } catch (e) { /* best-effort stamp; the email is already sent */ }
+    return out;
   } catch (e) {
     return "smtp-error:" + String(e && e.message || e).slice(0, 140);
+  } finally {
+    wakeInFlight = false;
   }
 }
 
@@ -157,7 +217,7 @@ export default {
     }
 
     if (url.pathname === "/heartbeat" && req.method === "POST") {
-      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+      if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const now = Math.floor(Date.now() / 1000);
       const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
@@ -171,14 +231,14 @@ export default {
     if (url.pathname === "/webhook-off" && req.method === "POST") {
       // Awake mode: Muse polls Telegram directly (getUpdates), which cannot
       // coexist with a webhook. Pending updates are kept, not dropped.
-      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+      if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const out = await tg(env, "deleteWebhook", { drop_pending_updates: false });
       return Response.json({ deleteWebhook: out.ok, description: out.description || null });
     }
 
     if (url.pathname === "/webhook-info" && req.method === "GET") {
-      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+      if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const out = await tg(env, "getWebhookInfo", {});
       const r = out.result || {};
@@ -187,7 +247,7 @@ export default {
     }
 
     if (url.pathname === "/setup" && req.method === "POST") {
-      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+      if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const hook = `${url.origin}/webhook`;
       const out = await tg(env, "setWebhook", {
@@ -198,7 +258,7 @@ export default {
     }
 
     if (url.pathname === "/webhook" && req.method === "POST") {
-      if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET)
+      if (!(await hasValidWebhookSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const upd = await req.json().catch(() => null);
       const msg = upd && upd.message;
@@ -262,7 +322,7 @@ export default {
     }
 
     if (url.pathname === "/test-wake" && req.method === "POST") {
-      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+      if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       await env.DB.prepare("DELETE FROM meta WHERE k='last_wake'").run();
       // Default respects the awake check (returns "awake-no-email" and sends
@@ -271,7 +331,7 @@ export default {
     }
 
     if (url.pathname === "/queue" && req.method === "GET") {
-      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+      if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       // Heartbeat: an authenticated poll means Muse is awake. Refresh at
       // most every 15s to keep D1 writes low (the hook polls every few secs).
@@ -287,12 +347,16 @@ export default {
     }
 
     if (url.pathname === "/queue/ack" && req.method === "POST") {
-      if (req.headers.get("Authorization") !== `Bearer ${env.QUEUE_SECRET}`)
+      if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const body = await req.json().catch(() => ({}));
-      for (const id of body.ids || [])
-        await env.DB.prepare("UPDATE queue SET done=1 WHERE id=?").bind(id).run();
-      return Response.json({ ok: true });
+      const ids = body && Array.isArray(body.ids)
+        ? body.ids.filter((id) => Number.isInteger(id) && id > 0)
+        : [];
+      if (ids.length)
+        await env.DB.batch(ids.map((id) =>
+          env.DB.prepare("UPDATE queue SET done=1 WHERE id=?").bind(id)));
+      return Response.json({ ok: true, acked: ids.length });
     }
 
     return new Response("not found", { status: 404 });
@@ -305,30 +369,43 @@ export default {
   // Telegram held meanwhile are delivered to the webhook (not dropped).
   async scheduled(event, env, ctx) {
     await ensureSchema(env);
-    // Typing keeper first: while a sleep-mode message is unacked and
-    // recent, pulse typing for most of this minute (the webhook's
-    // waitUntil loop covers the first ~55s; this covers every minute
-    // after, until ack or the 6-minute cap). Runs even if heartbeats
-    // resumed — duplicate pulses with the local refresher are harmless,
-    // and ack (right after the reply) stops both.
-    try {
-      const pending = await env.DB.prepare(
-        "SELECT update_id, chat_id, ts FROM queue WHERE done=0 ORDER BY id DESC LIMIT 1"
-      ).first();
-      const now0 = Math.floor(Date.now() / 1000);
-      if (pending && now0 - Number(pending.ts) < 360)
-        await typingLoop(env, pending.chat_id, pending.update_id, 55);
-    } catch (e) {}
+    // Watchdog FIRST: check the heartbeat and re-arm the webhook before
+    // anything slow. Previously the typing keeper was awaited first, which
+    // could delay setWebhook by nearly a minute.
     const now = Math.floor(Date.now() / 1000);
     const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
-    if (poll && now - Number(poll.v) < SLEEP_AFTER) return; // awake, direct mode
-    if (!env.WORKER_URL) return;
-    const info = await tg(env, "getWebhookInfo", {});
-    if (info.result && info.result.url) return; // sleep mode already armed
-    await tg(env, "setWebhook", {
-      url: `${env.WORKER_URL.replace(/\/$/, "")}/webhook`,
-      secret_token: env.WEBHOOK_SECRET,
-      allowed_updates: ["message"], drop_pending_updates: false,
-    });
+    const asleep = !poll || now - Number(poll.v) >= SLEEP_AFTER;
+    if (asleep && env.WORKER_URL) {
+      const info = await tg(env, "getWebhookInfo", {});
+      if (!(info.result && info.result.url)) { // sleep mode not armed yet
+        await tg(env, "setWebhook", {
+          url: `${env.WORKER_URL.replace(/\/$/, "")}/webhook`,
+          secret_token: env.WEBHOOK_SECRET,
+          allowed_updates: ["message"], drop_pending_updates: false,
+        });
+      }
+    }
+    // Typing keeper: while a sleep-mode message is unacked and recent,
+    // pulse typing for most of this minute (the webhook's waitUntil loop
+    // covers the first ~55s; this covers every minute after, until ack or
+    // the 6-minute cap). Runs even if heartbeats resumed — duplicate pulses
+    // with the local refresher are harmless, and ack (right after the
+    // reply) stops both. Runs via waitUntil so it never delays the watchdog;
+    // the fallback await is only for runtimes without ctx.waitUntil.
+    const typingTask = (async () => {
+      try {
+        const pending = await env.DB.prepare(
+          "SELECT update_id, chat_id, ts FROM queue WHERE done=0 ORDER BY id DESC LIMIT 1"
+        ).first();
+        const now0 = Math.floor(Date.now() / 1000);
+        if (pending && now0 - Number(pending.ts) < 360)
+          await typingLoop(env, pending.chat_id, pending.update_id, 55);
+      } catch (e) {}
+    })();
+    if (ctx && ctx.waitUntil) {
+      ctx.waitUntil(typingTask);
+    } else {
+      await typingTask;
+    }
   },
 };
