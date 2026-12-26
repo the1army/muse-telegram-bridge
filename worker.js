@@ -201,6 +201,27 @@ async function typingLoop(env, chatId, updateId, seconds) {
   }
 }
 
+// Acked queue rows are deleted after 30 days (owner decision 2026-12-26;
+// unacked rows are NEVER deleted). Guarded by meta 'last_cleanup' so the
+// DELETE runs at most once an hour; every other cron tick only pays one
+// indexed meta read. Best-effort: a failure is retried next hour.
+const CLEANUP_EVERY = 3600;         // seconds between cleanup runs
+const CLEANUP_AFTER = 30 * 86400;   // keep acked rows for 30 days
+async function cleanupOldQueue(env) {
+  const now = Math.floor(Date.now() / 1000);
+  const row = await env.DB.prepare(
+    "SELECT v FROM meta WHERE k='last_cleanup'").first();
+  if (row && now - Number(row.v) < CLEANUP_EVERY) return;
+  await env.DB.prepare(
+    "INSERT INTO meta(k,v) VALUES('last_cleanup',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+  ).bind(String(now)).run();
+  try {
+    await env.DB.prepare(
+      "DELETE FROM queue WHERE done=1 AND ts < ?"
+    ).bind(now - CLEANUP_AFTER).run();
+  } catch (e) { /* best-effort: retried on the next hour */ }
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -402,9 +423,15 @@ export default {
           await typingLoop(env, pending.chat_id, pending.update_id, 55);
       } catch (e) {}
     })();
+    // Lightweight queue cleanup (at most once an hour, see cleanupOldQueue).
+    const cleanupTask = (async () => {
+      try { await cleanupOldQueue(env); } catch (e) {}
+    })();
     if (ctx && ctx.waitUntil) {
       ctx.waitUntil(typingTask);
+      ctx.waitUntil(cleanupTask);
     } else {
+      await cleanupTask;
       await typingTask;
     }
   },
