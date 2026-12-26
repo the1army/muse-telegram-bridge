@@ -346,10 +346,15 @@ def queue_claimer():
         try:
             now = time.time()
             try:
-                replied = {str(json.loads(line).get("for"))
-                           for line in open(REPLIED_PATH) if line.strip()}
+                replied = {}
+                for line in open(REPLIED_PATH):
+                    if line.strip():
+                        rec = json.loads(line)
+                        key = str(rec.get("for"))
+                        replied[key] = max(replied.get(key, 0),
+                                           float(rec.get("ts") or 0))
             except Exception:
-                replied = set()
+                replied = {}
             for path in glob.glob(os.path.join(queue_dir, "claimed-*.jsonl")):
                 ids = []
                 try:
@@ -369,15 +374,32 @@ def queue_claimer():
                         newest = str(max(int(i) for i in ids))
                     except ValueError:
                         newest = ids[-1]
-                if newest is not None and newest in replied:
+                # Superseded partial answer: the file went out first
+                # ("<newest>-file") and a newer message has since been
+                # answered, so returning this batch would only re-wake
+                # stale work out of order. Archive it.
+                superseded = (
+                    newest is not None
+                    and f"{newest}-file" in replied
+                    and any(k.isdigit() and int(k) > int(newest)
+                            for k in replied))
+                if newest is not None and (newest in replied or superseded):
                     os.replace(path, os.path.join(
                         queue_dir,
                         f"processing-{int(now)}-{os.path.basename(path)[8:]}"))
-                elif now - os.path.getmtime(path) >= 900 and (
-                        not os.path.exists(QUEUE_PATH)
-                        or os.path.getsize(QUEUE_PATH) == 0):
-                    os.replace(path, QUEUE_PATH)
-                    os.utime(QUEUE_PATH, None)
+                else:
+                    # Recovery deadline runs from the last sign of work,
+                    # not the claim: a file sent first means the worker
+                    # was alive then, and long work after it must not be
+                    # re-woken mid-flight.
+                    base = os.path.getmtime(path)
+                    if newest is not None:
+                        base = max(base, replied.get(f"{newest}-file", 0))
+                    if now - base >= 900 and (
+                            not os.path.exists(QUEUE_PATH)
+                            or os.path.getsize(QUEUE_PATH) == 0):
+                        os.replace(path, QUEUE_PATH)
+                        os.utime(QUEUE_PATH, None)
         except Exception:
             pass
         time.sleep(2)
