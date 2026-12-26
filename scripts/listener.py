@@ -48,7 +48,6 @@ Environment:
 """
 import fcntl
 import glob
-import hashlib
 import json
 import os
 import signal
@@ -132,14 +131,32 @@ def save_offset(offset):
 
 
 def enqueue(item):
-    with open(QUEUE_PATH, "a") as f:
-        f.write(json.dumps(item, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+    # Lock shared with the hook claim so a message cannot land between
+    # the hook reading the payload and mv-ing the queue (it would sit
+    # in claimed-* without being in the wake payload).
+    lock_path = QUEUE_PATH + ".lock"
+    os.makedirs(os.path.dirname(os.path.abspath(QUEUE_PATH)), exist_ok=True)
+    with open(lock_path, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Dedupe redelivery after a crash before offset save.
+        mid = str(item.get("message_id"))
+        qdir = os.path.dirname(os.path.abspath(QUEUE_PATH))
+        for path in [QUEUE_PATH] + glob.glob(os.path.join(qdir, "claimed-*.jsonl")):
+            try:
+                for line in open(path):
+                    if line.strip() and str(json.loads(line).get("message_id")) == mid:
+                        log(f"duplicate message {mid} ignored")
+                        return
+            except Exception:
+                pass
+        with open(QUEUE_PATH, "a") as f:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
 
 
 def download_file(file_id, name_hint):
-    info = api("getFile", {"file_id": file_id}, timeout=30)
+    info = api("getFile", {"file_id": file_id}, timeout=15)
     if not info.get("ok"):
         return None, "getFile failed"
     fp = info["result"]["file_path"]
@@ -150,7 +167,7 @@ def download_file(file_id, name_hint):
     dest = os.path.join(INBOX, f"{int(time.time())}-{safe}")
     url = file_url(fp)
     total = 0
-    with urllib.request.urlopen(url, timeout=120) as resp, open(dest, "wb") as out:
+    with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as out:
         while True:
             chunk = resp.read(65536)
             if not chunk:
@@ -375,14 +392,15 @@ def handle_message(msg):
     pending_path = os.path.join(
         os.path.dirname(os.path.abspath(QUEUE_PATH)),
         f"pending-{msg.get('message_id')}.json")
-    if any(f in msg for f in ("document", "photo", "video", "audio", "voice")):
-        try:
-            os.makedirs(os.path.dirname(pending_path), exist_ok=True)
-            with open(pending_path, "w") as f:
-                json.dump({"message_id": msg.get("message_id"),
-                           "arrived_at": arrived_at}, f)
-        except Exception:
-            pass
+    try:
+        os.makedirs(os.path.dirname(pending_path), exist_ok=True)
+        tmp = pending_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"message_id": msg.get("message_id"),
+                       "arrived_at": arrived_at}, f)
+        os.replace(tmp, pending_path)
+    except Exception:
+        pass
     # Instant typing indicator, before any file download or queueing delay.
     # Stays on until send-telegram.py delivers the reply (deletes the file)
     # or the 15-minute expiry backstop passes; taking the item off the queue is NOT the
@@ -576,6 +594,7 @@ def main():
     threading.Thread(target=heartbeat_watcher, daemon=True).start()
     threading.Thread(target=queue_claimer, daemon=True).start()
     offset = load_offset()
+    fails = {}
     LAST_POLL_OK[0] = time.time()
     log(f"listener up, offset={offset}")
     backoff = 2
@@ -591,18 +610,26 @@ def main():
                         "getUpdates", 409, desc, None, None)
                 raise RuntimeError(f"getUpdates not ok: {desc}")
             LAST_POLL_OK[0] = time.time()
+            try:
+                with open(STATE_PATH + ".poll-ok", "w") as f:
+                    f.write(str(int(time.time())))
+            except Exception:
+                pass
             backoff = 2
             for upd in resp.get("result") or []:
-                offset = max(offset, upd["update_id"] + 1)
                 if "message" in upd:
                     try:
                         handle_message(upd["message"])
                     except Exception as e:
-                        # One bad message must not kill the poll loop or
-                        # poison-retry the same update forever.
+                        fails[upd["update_id"]] = fails.get(upd["update_id"], 0) + 1
                         log(f"handle_message error (update "
-                            f"{upd.get('update_id')}): {e}")
-            save_offset(offset)
+                            f"{upd.get('update_id')}, attempt "
+                            f"{fails[upd['update_id']]}): {e}")
+                        if fails[upd["update_id"]] < 3:
+                            break  # retry same update; offset not advanced
+                        log(f"update {upd.get('update_id')} poison after 3 attempts; skipping")
+                offset = max(offset, upd["update_id"] + 1)
+                save_offset(offset)
         except urllib.error.HTTPError as e:
             if e.code == 409:
                 # Webhook armed while we are awake: reclaim Telegram
