@@ -12,7 +12,7 @@
 // Vars: ALLOWED_USER_ID, WAKE_EMAIL, FROM_EMAIL, WORKER_URL
 import { connect } from "cloudflare:sockets";
 const MAX_FILE = 20 * 1024 * 1024;
-// Grace periods (owner, 2026-12-24): a momentary listener/heartbeat gap
+// Grace periods: a momentary listener/heartbeat gap
 // must NOT flip to Cloudflare + wake email mid-conversation. The listener
 // itself heartbeats every 20s; only a long silence means real sleep.
 const AWAKE_WINDOW = 120; // heartbeat this recent => awake/transitioning: no wake email
@@ -178,7 +178,7 @@ async function wakeEmail(env, force = false) {
 // mode nobody refreshed it until Muse woke and the local refresher
 // started — so the owner saw no typing for the whole wake gap. The webhook
 // handler keeps pulsing via waitUntil, and the per-minute cron continues
-// the pulses while the queue item is unacked (capped at 6 min from the
+// the pulses while the queue item is unacked (capped at 15 min from the
 // message, so a lost ack cannot type forever). Stops as soon as the item
 // is acked, which happens right after the reply is sent.
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -201,7 +201,7 @@ async function typingLoop(env, chatId, updateId, seconds) {
   }
 }
 
-// Acked queue rows are deleted after 30 days (owner decision 2026-12-26;
+// Acked queue rows are deleted after 30 days (
 // unacked rows are NEVER deleted). Guarded by meta 'last_cleanup' so the
 // DELETE runs at most once an hour; every other cron tick only pays one
 // indexed meta read. Best-effort: a failure is retried next hour.
@@ -231,7 +231,13 @@ export default {
       const n = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
       const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
       const now = Math.floor(Date.now() / 1000);
-      return Response.json({ ok: true, pending: n.c,
+      const cronMeta = {};
+      try {
+        const rows = await env.DB.prepare(
+          "SELECT k,v FROM meta WHERE k IN ('cron_last_tick','cron_heartbeat_age','cron_arm')").all();
+        for (const r of rows.results || []) cronMeta[r.k] = r.v;
+      } catch (e) {}
+      return Response.json({ ok: true, pending: n.c, cron: cronMeta,
         last_poll_age_secs: poll ? now - Number(poll.v) : null,
         awake: !!(poll && now - Number(poll.v) < AWAKE_WINDOW),
         has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
@@ -354,14 +360,6 @@ export default {
     if (url.pathname === "/queue" && req.method === "GET") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
-      // Heartbeat: an authenticated poll means Muse is awake. Refresh at
-      // most every 15s to keep D1 writes low (the hook polls every few secs).
-      const now = Math.floor(Date.now() / 1000);
-      const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
-      if (!poll || now - Number(poll.v) >= 15)
-        await env.DB.prepare(
-          "INSERT INTO meta(k,v) VALUES('last_poll',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
-        ).bind(String(now)).run();
       const { results } = await env.DB.prepare(
         "SELECT * FROM queue WHERE done=0 ORDER BY id LIMIT 50").all();
       return Response.json({ ok: true, items: results });
@@ -395,21 +393,43 @@ export default {
     // could delay setWebhook by nearly a minute.
     const now = Math.floor(Date.now() / 1000);
     const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
-    const asleep = !poll || now - Number(poll.v) >= SLEEP_AFTER;
+    const heartbeatAge = poll ? now - Number(poll.v) : null;
+    const asleep = heartbeatAge === null || heartbeatAge >= SLEEP_AFTER;
+    let arm = asleep ? "pending" : "awake-no-arm";
+    if (asleep && !env.WORKER_URL) arm = "fail:no-worker-url";
     if (asleep && env.WORKER_URL) {
-      const info = await tg(env, "getWebhookInfo", {});
-      if (!(info.result && info.result.url)) { // sleep mode not armed yet
-        await tg(env, "setWebhook", {
-          url: `${env.WORKER_URL.replace(/\/$/, "")}/webhook`,
-          secret_token: env.WEBHOOK_SECRET,
-          allowed_updates: ["message"], drop_pending_updates: false,
-        });
+      try {
+        const info = await tg(env, "getWebhookInfo", {});
+        if (info.result && info.result.url) {
+          arm = "already-armed";
+        } else {
+          const out = await tg(env, "setWebhook", {
+            url: `${env.WORKER_URL.replace(/\/$/, "")}/webhook`,
+            secret_token: env.WEBHOOK_SECRET,
+            allowed_updates: ["message"], drop_pending_updates: false,
+          });
+          arm = out.ok ? "armed" : `fail:${String(out.description || "setWebhook").slice(0, 120)}`;
+        }
+      } catch (e) {
+        arm = `fail:${String(e && e.message || e).slice(0, 120)}`;
       }
     }
+    // Record every tick so a silent cron/arm failure is diagnosable
+    // from /health instead of invisible (live incident: no queue row,
+    // no wake email, no trace of why the webhook never armed).
+    try {
+      await env.DB.batch([
+        ["cron_last_tick", String(now)],
+        ["cron_heartbeat_age", heartbeatAge === null ? "" : String(heartbeatAge)],
+        ["cron_arm", arm],
+      ].map(([k, v]) => env.DB.prepare(
+        "INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+      ).bind(k, v)));
+    } catch (e) {}
     // Typing keeper: while a sleep-mode message is unacked and recent,
     // pulse typing for most of this minute (the webhook's waitUntil loop
     // covers the first ~55s; this covers every minute after, until ack or
-    // the 6-minute cap). Runs even if heartbeats resumed — duplicate pulses
+    // the 15-minute cap). Runs even if heartbeats resumed — duplicate pulses
     // with the local refresher are harmless, and ack (right after the
     // reply) stops both. Runs via waitUntil so it never delays the watchdog;
     // the fallback await is only for runtimes without ctx.waitUntil.
@@ -419,7 +439,7 @@ export default {
           "SELECT update_id, chat_id, ts FROM queue WHERE done=0 ORDER BY id DESC LIMIT 1"
         ).first();
         const now0 = Math.floor(Date.now() / 1000);
-        if (pending && now0 - Number(pending.ts) < 360)
+        if (pending && now0 - Number(pending.ts) < 900)
           await typingLoop(env, pending.chat_id, pending.update_id, 55);
       } catch (e) {}
     })();
