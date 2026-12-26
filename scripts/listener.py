@@ -349,6 +349,21 @@ def handle_message(msg):
     sender = msg.get("from") or {}
     if sender.get("id") != ALLOWED:
         return  # allowlist: ignore everyone else completely
+    # Quiet clock starts at arrival: the 4s batching quiet overlaps
+    # download/transcription instead of starting after them. The hook
+    # waits for the pending marker to clear before claiming the batch.
+    arrived_at = time.time()
+    pending_path = os.path.join(
+        os.path.dirname(os.path.abspath(QUEUE_PATH)),
+        f"pending-{msg.get('message_id')}.json")
+    if any(f in msg for f in ("document", "photo", "video", "audio", "voice")):
+        try:
+            os.makedirs(os.path.dirname(pending_path), exist_ok=True)
+            with open(pending_path, "w") as f:
+                json.dump({"message_id": msg.get("message_id"),
+                           "arrived_at": arrived_at}, f)
+        except Exception:
+            pass
     # Instant typing indicator, before any file download or queueing delay.
     # Stays on until send-telegram.py delivers the reply (deletes the file)
     # or the 15-minute expiry backstop passes; taking the item off the queue is NOT the
@@ -395,7 +410,8 @@ def handle_message(msg):
             "chat_id": msg["chat"]["id"], "user_id": sender["id"],
             "username": sender.get("username"),
             "text": msg.get("text") or msg.get("caption") or "",
-            "ts": msg.get("date") or int(time.time())}
+            "ts": msg.get("date") or int(time.time()),
+            "arrived_at": arrived_at}
     for field in ("document", "photo", "video", "audio", "voice"):
         if field in msg:
             att = msg[field][-1] if field == "photo" else msg[field]
@@ -433,6 +449,10 @@ def handle_message(msg):
         except Exception as e:
             log(f"voice transcribe error: {e}; agent will retry")
     enqueue(item)
+    try:
+        os.unlink(pending_path)
+    except Exception:
+        pass
 
 
 def supervise():
