@@ -51,6 +51,10 @@ function ensureSchema(env) {
         await env.DB.prepare(
           `ALTER TABLE queue ADD COLUMN acked_at INTEGER`).run();
       } catch (e) { /* column already exists */ }
+      try {
+        await env.DB.prepare(
+          `ALTER TABLE queue ADD COLUMN message_id INTEGER`).run();
+      } catch (e) { /* column already exists */ }
     })().catch((e) => {
       schemaPromise = null;
       throw e;
@@ -313,9 +317,9 @@ export default {
       }
       const text = msg.text || msg.caption || "";
       const inserted = await env.DB.prepare(
-        `INSERT OR IGNORE INTO queue(update_id,chat_id,user_id,username,text,attachment,file_id,file_name,file_size,ts)
-         VALUES(?,?,?,?,?,?,?,?,?,?)`
-      ).bind(upd.update_id, msg.chat.id, msg.from.id, msg.from.username || null,
+        `INSERT OR IGNORE INTO queue(update_id,message_id,chat_id,user_id,username,text,attachment,file_id,file_name,file_size,ts)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?)`
+      ).bind(upd.update_id, msg.message_id, msg.chat.id, msg.from.id, msg.from.username || null,
              text, attachment, fileId, fileName, fileSize,
              msg.date || Math.floor(Date.now() / 1000)).run();
       if (!inserted.meta || !inserted.meta.changes)
