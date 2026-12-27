@@ -416,13 +416,13 @@ def handle_command(msg):
     raw=(msg.get("text") or "").strip(); text=BUTTON_CMDS.get(raw, raw.split()[0].split("@")[0].lower() if raw else "")
     if text not in ("/ping","/status","/cancel"): return False
     chat=msg["chat"]["id"]
-    if text=="/ping": reply="pong ✅ پل زنده است."
+    if text=="/ping": reply=f"pong ✅ پل زنده و بیدار است؛ آخرین خواندن موفق {int(time.time()-LAST_POLL_OK[0]) if LAST_POLL_OK[0] else -1} ثانیه پیش. مدل بیدار نشد."
     elif text=="/status":
         qdir=os.path.dirname(os.path.abspath(QUEUE_PATH))
         queued=sum(1 for _ in open(QUEUE_PATH)) if os.path.exists(QUEUE_PATH) else 0
         claimed=len(glob.glob(os.path.join(qdir,"claimed-*.jsonl")))
         age=int(time.time()-LAST_POLL_OK[0]) if LAST_POLL_OK[0] else -1
-        reply=f"وضعیت پل: صف {queued}، در حال انجام {claimed}، آخرین خواندن موفق {age} ثانیه پیش."
+        reply=f"وضعیت پل: بیدار، صف {queued}، در حال انجام {claimed}، آخرین خواندن موفق {age} ثانیه پیش. مدل بیدار نشد."
     else:
         qdir=os.path.dirname(os.path.abspath(QUEUE_PATH)); ids=[]
         for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
@@ -438,7 +438,7 @@ def handle_command(msg):
         for path in (TYPING_PATH,STATUS_PATH):
             try: os.unlink(path)
             except OSError: pass
-        reply=f"لغو شد؛ {len(ids)} پیام در صف/انجام کنار گذاشته شد." if ids else "چیزی برای لغو نیست."
+        reply=(f"لغو شد؛ {len(ids)} پیام در صف/انجام کنار گذاشته شد. مدل بیدار نشد." if ids else "چیزی برای لغو نیست. مدل بیدار نشد.")
     try: api("sendMessage",{"chat_id":chat,"text":reply,"reply_markup":BUTTONS},timeout=15)
     except Exception as e: log(f"command reply failed: {e}")
     return True
