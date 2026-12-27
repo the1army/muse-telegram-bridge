@@ -106,6 +106,7 @@ if not ALLOWED:
 # (a reset-at-start heartbeat suppresses the wake email for a
 # transition message nobody has drained yet).
 LAST_POLL_OK = [0.0]
+LISTENER_STARTED_AT = time.time()
 HANDLE_LOCK = threading.Lock()  # poll loop vs CF drain: one intake
 
 
@@ -412,17 +413,50 @@ def queue_claimer():
 BUTTONS = json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)
 BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🛑 لغو":"/cancel"}
 
+def _seconds_text(value):
+    return "نامشخص" if value is None else f"{int(value)} ثانیه"
+
+def _bridge_snapshot():
+    snap = {}
+    for path, key in (("/health", "health"), ("/webhook-info", "webhook")):
+        try:
+            snap[key] = _bridge_req(path, timeout=5)
+        except Exception:
+            snap[key] = {}
+    return snap
+
 def handle_command(msg):
     raw=(msg.get("text") or "").strip(); text=BUTTON_CMDS.get(raw, raw.split()[0].split("@")[0].lower() if raw else "")
     if text not in ("/ping","/status","/cancel"): return False
     chat=msg["chat"]["id"]
-    if text=="/ping": reply=f"pong ✅ پل زنده و بیدار است؛ آخرین خواندن موفق {int(time.time()-LAST_POLL_OK[0]) if LAST_POLL_OK[0] else -1} ثانیه پیش. مدل بیدار نشد."
-    elif text=="/status":
-        qdir=os.path.dirname(os.path.abspath(QUEUE_PATH))
-        queued=sum(1 for _ in open(QUEUE_PATH)) if os.path.exists(QUEUE_PATH) else 0
-        claimed=len(glob.glob(os.path.join(qdir,"claimed-*.jsonl")))
-        age=int(time.time()-LAST_POLL_OK[0]) if LAST_POLL_OK[0] else -1
-        reply=f"وضعیت پل: بیدار، صف {queued}، در حال انجام {claimed}، آخرین خواندن موفق {age} ثانیه پیش. مدل بیدار نشد."
+    if text in ("/ping","/status"):
+        poll_age=int(time.time()-LAST_POLL_OK[0]) if LAST_POLL_OK[0] else None
+        snap=_bridge_snapshot(); health=snap.get("health") or {}; webhook=snap.get("webhook") or {}
+        heartbeat_age=health.get("last_poll_age_secs")
+        if not isinstance(heartbeat_age,(int,float)): heartbeat_age=poll_age
+        awake=bool(LAST_POLL_OK[0] and poll_age is not None and poll_age < 45)
+        if text=="/ping":
+            reply=f"🏓 pong — {'بیدارم' if awake else 'خوابم'} (سن ضربان: {_seconds_text(heartbeat_age)})"
+        else:
+            qdir=os.path.dirname(os.path.abspath(QUEUE_PATH))
+            queued=sum(1 for line in open(QUEUE_PATH) if line.strip()) if os.path.exists(QUEUE_PATH) else 0
+            claimed=0
+            for path in glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
+                try: claimed += sum(1 for line in open(path) if line.strip())
+                except Exception: pass
+            try:
+                typing=1 if time.time() < float(json.load(open(TYPING_PATH)).get("expires") or 0) else 0
+            except Exception:
+                typing=0
+            pending=health.get("pending")
+            pending_text=str(int(pending)) if isinstance(pending,(int,float)) else "نامشخص"
+            webhook_text=str(bool(webhook.get("url"))) if "url" in webhook else "نامشخص"
+            listener_age=max(0,int(time.time()-LISTENER_STARTED_AT))
+            reply=("📊 وضعیت پل\n"
+                   f"شنونده: {'فعال' if awake else 'خواب'} (از {listener_age} ثانیه پیش)\n"
+                   f"صف محلی: {queued} | claimed: {claimed} | تایپینگ: {typing}\n"
+                   f"pending ابری: {pending_text} | وب‌هوک مسلح: {webhook_text} | سن ضربان: {_seconds_text(heartbeat_age)}\n"
+                   "برای امنیت، فقط پیام‌های همین گفت‌وگو پردازش می‌شوند.")
     else:
         qdir=os.path.dirname(os.path.abspath(QUEUE_PATH)); ids=[]
         for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
