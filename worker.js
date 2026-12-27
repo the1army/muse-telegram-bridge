@@ -236,6 +236,49 @@ async function cleanupOldQueue(env) {
   } catch (e) { /* stamp only after success: retried next tick */ }
 }
 
+
+const BUTTONS = { keyboard: [[{text:"🏓 پینگ"},{text:"📊 وضعیت"},{text:"🛑 لغو"}]], resize_keyboard: true, is_persistent: true };
+const BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🛑 لغو":"/cancel"};
+function localCommand(msg) {
+  const raw = String(msg.text || "").trim();
+  const first = raw ? raw.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+  const cmd = BUTTON_CMDS[raw] || first;
+  return ["/ping","/status","/cancel"].includes(cmd) ? cmd : null;
+}
+// Local commands are handled by the bridge itself in BOTH modes. They must
+// never enter the D1/local queue, show typing/status, or send a wake email:
+// pressing ping/status/cancel is a bridge health check, not a model turn.
+async function handleLocalCommand(env, msg, cmd) {
+  const now = Math.floor(Date.now() / 1000);
+  const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
+  const age = poll ? now - Number(poll.v) : null;
+  const awake = !!(poll && age < AWAKE_WINDOW);
+  let reply;
+  if (cmd === "/ping") {
+    reply = awake
+      ? `pong ✅ پل زنده و بیدار است؛ آخرین ضربان ${age} ثانیه پیش. مدل بیدار نشد.`
+      : `pong ✅ پل زنده است ولی محیط خواب است؛ آخرین ضربان ${age === null ? "نامشخص" : age + " ثانیه پیش"}. مدل بیدار نشد.`;
+  } else if (cmd === "/status") {
+    const n = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
+    reply = `وضعیت پل: ${awake ? "بیدار" : "خواب"}، صف خواب ${n.c}، آخرین ضربان ${age === null ? "نامشخص" : age + " ثانیه پیش"}. مدل بیدار نشد.`;
+  } else {
+    const rows = await env.DB.prepare(
+      "SELECT id,status_message_id FROM queue WHERE done=0 AND chat_id=?").bind(msg.chat.id).all();
+    const pending = rows.results || [];
+    for (const r of pending) {
+      if (r.status_message_id)
+        await tg(env, "deleteMessage", { chat_id: msg.chat.id, message_id: r.status_message_id }).catch(() => {});
+    }
+    if (pending.length)
+      await env.DB.prepare("UPDATE queue SET done=1 WHERE done=0 AND chat_id=?").bind(msg.chat.id).run();
+    reply = pending.length
+      ? `لغو شد؛ ${pending.length} پیام صف خواب کنار گذاشته شد. مدل بیدار نشد.`
+      : "چیزی برای لغو در صف خواب نیست. مدل بیدار نشد.";
+  }
+  await tg(env, "sendMessage", { chat_id: msg.chat.id, text: reply, reply_markup: BUTTONS }).catch(() => {});
+  return Response.json({ ok: true, local_command: cmd, queued: false, wake: "none" });
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -306,6 +349,8 @@ export default {
       if (!msg || !msg.from) return Response.json({ ok: true, ignored: "no-message" });
       if (String(msg.from.id) !== String(env.ALLOWED_USER_ID))
         return Response.json({ ok: true, ignored: "not-allowlisted" });
+      const cmd = localCommand(msg);
+      if (cmd) return handleLocalCommand(env, msg, cmd);
       let attachment = null, fileId = null, fileName = null, fileSize = null;
       for (const f of ["document", "photo", "video", "audio", "voice", "animation", "video_note"]) {
         if (msg[f]) {
@@ -345,7 +390,7 @@ export default {
         // during a transition while Muse is already awake, so never claim
         // she was asleep.
         const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-          text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: { keyboard: [[{text:"🏓 پینگ"},{text:"📊 وضعیت"},{text:"🛑 لغو"}]], resize_keyboard: true, is_persistent: true } });
+          text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: BUTTONS });
         const sid = st && st.result && st.result.message_id;
         if (sid) await env.DB.prepare(
           "UPDATE queue SET status_message_id=? WHERE update_id=?"
