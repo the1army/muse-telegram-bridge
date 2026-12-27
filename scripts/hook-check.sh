@@ -158,7 +158,7 @@ except Exception:
     LAST_TS="$(cat "$STATE_DIR/last_local_wake_ts" 2>/dev/null || echo 0)"
     if [[ -n "$SIG" && ( "$SIG" != "$LAST" || $((NOW - LAST_TS)) -ge 900 ) ]]; then
       PAYLOAD="$(LOCAL_Q="$LOCAL_Q" SIG="$SIG" python3 -c "
-import json, os
+import glob, json, os
 items = []
 try:
     for line in open(os.environ['LOCAL_Q']):
@@ -168,7 +168,19 @@ try:
             items.append({k: d.get(k) for k in ('message_id','chat_id','text','transcript','attachment','file_path','file_error','ts')})
 except Exception:
     pass
-print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items,
+current = {i.get('message_id') for i in items}
+context = []
+for path in glob.glob(os.path.join(os.path.dirname(os.environ['LOCAL_Q']), 'processing-*.jsonl')):
+    try:
+        for line in open(path):
+            if line.strip():
+                d = json.loads(line)
+                if d.get('message_id') not in current and (d.get('text') or d.get('transcript')):
+                    context.append({k: d.get(k) for k in ('message_id','text','transcript','ts')})
+    except Exception:
+        pass
+context = sorted({c['message_id']: c for c in context}.values(), key=lambda c: c.get('message_id') or 0)[-10:]
+print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, 'context_previous_10': context,
  'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>.'}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
