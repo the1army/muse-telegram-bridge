@@ -204,6 +204,8 @@ def clear_status(chat_id, for_id=None):
         pass
 
 
+MEDIA_METHODS={".jpg":("sendPhoto","photo"),".jpeg":("sendPhoto","photo"),".png":("sendPhoto","photo"),".webp":("sendPhoto","photo"),".mp4":("sendVideo","video"),".mov":("sendVideo","video"),".mkv":("sendVideo","video"),".mp3":("sendAudio","audio"),".m4a":("sendAudio","audio"),".wav":("sendAudio","audio"),".flac":("sendAudio","audio"),".ogg":("sendVoice","voice"),".oga":("sendVoice","voice"),".gif":("sendAnimation","animation")}
+MAX_SEND=50*1024*1024
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -355,6 +357,8 @@ def main():
         sys.exit(2)
     # A real reply is going out: typing stops now; live status is deleted
     # after a successful send (below), only if it belongs to this reply.
+    if kind == "file" and os.path.getsize(args[0]) > MAX_SEND:
+        print(json.dumps({"ok":False,"error":"file over 50MB; nothing sent"})); sys.exit(2)
     disarm_typing()
     if kind == "text":
         out = call("sendMessage", {"chat_id": chat_id, "text": args[0]})
@@ -362,12 +366,8 @@ def main():
         path = args[0]
         caption = " ".join(args[1:])
         ext = os.path.splitext(path)[1].lower()
-        if ext in (".jpg", ".jpeg", ".png", ".webp"):
-            out = call("sendPhoto", {"chat_id": chat_id, "caption": caption},
-                       {"photo": path})
-        else:
-            out = call("sendDocument", {"chat_id": chat_id, "caption": caption},
-                       {"document": path})
+        method, field = MEDIA_METHODS.get(ext, ("sendDocument", "document"))
+        out = call(method, {"chat_id": chat_id, "caption": caption}, {field: path})
     else:
         sys.exit("kind must be text, file, typing, typing-stop, status or delete")
     if out.get("ok"):
