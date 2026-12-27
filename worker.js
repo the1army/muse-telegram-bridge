@@ -253,14 +253,22 @@ async function handleLocalCommand(env, msg, cmd) {
   const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
   const age = poll ? now - Number(poll.v) : null;
   const awake = !!(poll && age < AWAKE_WINDOW);
+  const ageText = age === null ? "نامشخص" : `${age} ثانیه`;
   let reply;
   if (cmd === "/ping") {
-    reply = awake
-      ? `pong ✅ پل زنده و بیدار است؛ آخرین ضربان ${age} ثانیه پیش. مدل بیدار نشد.`
-      : `pong ✅ پل زنده است ولی محیط خواب است؛ آخرین ضربان ${age === null ? "نامشخص" : age + " ثانیه پیش"}. مدل بیدار نشد.`;
+    reply = `🏓 pong — ${awake ? "بیدارم" : "خوابم"} (سن ضربان: ${ageText})`;
   } else if (cmd === "/status") {
     const n = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
-    reply = `وضعیت پل: ${awake ? "بیدار" : "خواب"}، صف خواب ${n.c}، آخرین ضربان ${age === null ? "نامشخص" : age + " ثانیه پیش"}. مدل بیدار نشد.`;
+    let webhookText = "نامشخص";
+    try {
+      const info = await tg(env, "getWebhookInfo", {});
+      if (info && info.ok) webhookText = info.result && info.result.url ? "True" : "False";
+    } catch (e) {}
+    reply = "📊 وضعیت پل\n" +
+      `شنونده: ${awake ? "فعال" : "خواب"} (آخرین ضربان ${ageText} پیش)\n` +
+      "صف محلی: نامشخص | claimed: نامشخص | تایپینگ: نامشخص\n" +
+      `pending ابری: ${n.c} | وب‌هوک مسلح: ${webhookText} | سن ضربان: ${ageText}\n` +
+      "برای امنیت، فقط پیام‌های همین گفت‌وگو پردازش می‌شوند.";
   } else {
     const rows = await env.DB.prepare(
       "SELECT id,status_message_id FROM queue WHERE done=0 AND chat_id=?").bind(msg.chat.id).all();
