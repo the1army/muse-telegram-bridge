@@ -345,7 +345,7 @@ export default {
         // during a transition while Muse is already awake, so never claim
         // she was asleep.
         const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-          text: "⏳ پیامت رسید، دارم جواب می‌دم…" });
+          text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: { keyboard: [[{text:"🏓 پینگ"},{text:"📊 وضعیت"},{text:"🛑 لغو"}]], resize_keyboard: true, is_persistent: true } });
         const sid = st && st.result && st.result.message_id;
         if (sid) await env.DB.prepare(
           "UPDATE queue SET status_message_id=? WHERE update_id=?"
