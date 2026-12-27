@@ -307,7 +307,7 @@ export default {
       if (String(msg.from.id) !== String(env.ALLOWED_USER_ID))
         return Response.json({ ok: true, ignored: "not-allowlisted" });
       let attachment = null, fileId = null, fileName = null, fileSize = null;
-      for (const f of ["document", "photo", "video", "audio", "voice"]) {
+      for (const f of ["document", "photo", "video", "audio", "voice", "animation", "video_note"]) {
         if (msg[f]) {
           const a = f === "photo" ? msg[f][msg[f].length - 1] : msg[f];
           attachment = f; fileId = a.file_id; fileName = a.file_name || null;
