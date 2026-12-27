@@ -399,20 +399,52 @@ def queue_claimer():
                     base = os.path.getmtime(path)
                     if newest is not None:
                         base = max(base, replied.get(f"{newest}-file", 0))
-                    if now - base >= 900 and (
-                            not os.path.exists(QUEUE_PATH)
-                            or os.path.getsize(QUEUE_PATH) == 0):
-                        os.replace(path, QUEUE_PATH)
+                    if now - base >= 900:  # claim lease expired
+                        with open(path) as src, open(QUEUE_PATH, "a") as dst:
+                            dst.write(src.read())
+                        os.unlink(path)
                         os.utime(QUEUE_PATH, None)
         except Exception:
             pass
         time.sleep(2)
 
 
+def handle_command(msg):
+    text=(msg.get("text") or "").strip().split()[0].split("@")[0].lower() if (msg.get("text") or "").strip() else ""
+    if text not in ("/ping","/status","/cancel"): return False
+    chat=msg["chat"]["id"]
+    if text=="/ping": reply="pong ✅ پل زنده است."
+    elif text=="/status":
+        qdir=os.path.dirname(os.path.abspath(QUEUE_PATH))
+        queued=sum(1 for _ in open(QUEUE_PATH)) if os.path.exists(QUEUE_PATH) else 0
+        claimed=len(glob.glob(os.path.join(qdir,"claimed-*.jsonl")))
+        age=int(time.time()-LAST_POLL_OK[0]) if LAST_POLL_OK[0] else -1
+        reply=f"وضعیت پل: صف {queued}، در حال انجام {claimed}، آخرین خواندن موفق {age} ثانیه پیش."
+    else:
+        qdir=os.path.dirname(os.path.abspath(QUEUE_PATH)); ids=[]
+        for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
+            if not os.path.exists(path): continue
+            for line in open(path):
+                if line.strip():
+                    mid=json.loads(line).get("message_id")
+                    if mid is not None: ids.append(str(mid))
+            os.replace(path, os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{os.path.basename(path)}"))
+        if ids:
+            with open(REPLIED_PATH,"a") as f:
+                for mid in ids: f.write(json.dumps({"for":mid,"ts":int(time.time()),"cancelled":True})+"\n")
+        for path in (TYPING_PATH,STATUS_PATH):
+            try: os.unlink(path)
+            except OSError: pass
+        reply=f"لغو شد؛ {len(ids)} پیام در صف/انجام کنار گذاشته شد." if ids else "چیزی برای لغو نیست."
+    try: api("sendMessage",{"chat_id":chat,"text":reply},timeout=15)
+    except Exception as e: log(f"command reply failed: {e}")
+    return True
+
 def handle_message(msg):
     sender = msg.get("from") or {}
     if sender.get("id") != ALLOWED:
         return  # allowlist: ignore everyone else completely
+    if handle_command(msg): return
     # Quiet clock starts at arrival: the 4s batching quiet overlaps
     # download/transcription instead of starting after them. The hook
     # waits for the pending marker to clear before claiming the batch.
@@ -477,7 +509,7 @@ def handle_message(msg):
             "text": msg.get("text") or msg.get("caption") or "",
             "ts": msg.get("date") or int(time.time()),
             "arrived_at": arrived_at}
-    for field in ("document", "photo", "video", "audio", "voice"):
+    for field in ("document", "photo", "video", "audio", "voice", "animation", "video_note"):
         if field in msg:
             att = msg[field][-1] if field == "photo" else msg[field]
             item["attachment"] = field
