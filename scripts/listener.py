@@ -409,8 +409,11 @@ def queue_claimer():
         time.sleep(2)
 
 
+BUTTONS = json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)
+BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🛑 لغو":"/cancel"}
+
 def handle_command(msg):
-    text=(msg.get("text") or "").strip().split()[0].split("@")[0].lower() if (msg.get("text") or "").strip() else ""
+    raw=(msg.get("text") or "").strip(); text=BUTTON_CMDS.get(raw, raw.split()[0].split("@")[0].lower() if raw else "")
     if text not in ("/ping","/status","/cancel"): return False
     chat=msg["chat"]["id"]
     if text=="/ping": reply="pong ✅ پل زنده است."
@@ -436,7 +439,7 @@ def handle_command(msg):
             try: os.unlink(path)
             except OSError: pass
         reply=f"لغو شد؛ {len(ids)} پیام در صف/انجام کنار گذاشته شد." if ids else "چیزی برای لغو نیست."
-    try: api("sendMessage",{"chat_id":chat,"text":reply},timeout=15)
+    try: api("sendMessage",{"chat_id":chat,"text":reply,"reply_markup":BUTTONS},timeout=15)
     except Exception as e: log(f"command reply failed: {e}")
     return True
 
@@ -482,7 +485,8 @@ def handle_message(msg):
             pass
         out = api("sendMessage",
                   {"chat_id": msg["chat"]["id"],
-                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…"}, timeout=15)
+                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…",
+                   "reply_markup": BUTTONS}, timeout=15)
         sid = (out.get("result") or {}).get("message_id")
         if sid:
             parent = os.path.dirname(os.path.abspath(STATUS_PATH))
@@ -770,6 +774,8 @@ def main():
     threading.Thread(target=cf_drain_watcher, daemon=True).start()
     offset = load_offset()
     fails = {}
+    try: api("setMyCommands",{"commands":json.dumps([{"command":"ping","description":"زنده بودن پل"},{"command":"status","description":"وضعیت پل"},{"command":"cancel","description":"لغو پیام در صف"}])},timeout=15)
+    except Exception: pass
     log(f"listener up, offset={offset}")
     backoff = 2
     while True:
