@@ -605,15 +605,23 @@ def _mana_wav(text):
 
 
 VOICE_FALLBACK_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای پشتیبان مانا جواب می‌دهم…"
-_GEMINI_STYLE = ("این متن را به فارسی روان و خودمونی، گرم و احساسی و طبیعی بخون؛ "
-    "احساس متن (شادی و خنده، غم، عشق و محبت، نگرانی، شیطنت، خستگی، هیجان یا آرامش) "
-    "رو توی لحنت نشون بده و رباتی و کتابی نخون. فقط متن زیر را بخون:\n")
+_GEMINI_STYLE = (
+    "این متن را مثل یک دختر ایرانی، با فارسی محاوره‌ای تهرانیِ روان، گرم، "
+    "طبیعی و احساسی بخون؛ نه کتابی و رسمی و نه رباتی. تلفظ همه واژه‌ها و "
+    "تکیه جمله‌ها دقیقاً تهرانی و درست باشد و هیچ لهجه خارجی، عربی یا انگلیسی "
+    "نداشته باش. احساس متن ــ شادی و خنده، غم، عشق و محبت، نگرانی، شیطنت، "
+    "خستگی، هیجان یا آرامش ــ را در لحن و مکث‌ها نشان بده. واژه «چَشم» را "
+    "خودمونی تهرانی با فتحه روی چ بخون، نه «چِشم» کتابی. "
+    "Speak as an Iranian woman in fluent colloquial Tehrani Persian with correct "
+    "pronunciation and sentence stress, and no foreign, Arabic, or English accent. "
+    "فقط متن زیر را بخون:\n")
 
 
 def _spoken_text(text):
-    """Lexical fixes for ALL engines (Gemini/Mana/Edge/Ganji, 1.3.1):
-    ویس/متن and their suffix forms are mispronounced."""
+    """Lexical fixes for ALL engines (Gemini/Mana/Edge/Ganji):
+    ویس/متن suffix forms and standalone چشم (1.5.3: چَشم, Tehrani)."""
     s = text
+    s = re.sub(r"(?<![\w‌])چشم(?=(?:م|ت|ش|مون|تون|شون)?(?![\w‌]))", "چَشم", s)
     s = re.sub(r"ویس‌?تون", "پیام صوتیتون", s)
     s = re.sub(r"ویس‌?شون", "پیام صوتیشون", s)
     s = re.sub(r"ویس‌?مون", "پیام صوتیمون", s)
