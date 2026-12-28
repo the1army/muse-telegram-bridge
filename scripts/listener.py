@@ -415,24 +415,53 @@ BUTTONS = json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضع
 BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🪙 مصرف توکن ها":"/tokens","🪙 توکن‌ها":"/tokens","🛑 لغو":"/cancel"}
 
 _MONTHS_FA={"Jan":"ژانویه","Feb":"فوریه","Mar":"مارس","Apr":"آوریل","May":"مه","Jun":"ژوئن","Jul":"ژوئیه","Aug":"اوت","Sep":"سپتامبر","Oct":"اکتبر","Nov":"نوامبر","Dec":"دسامبر"}
+_FA_DIGITS=str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬٪","01234567890123456789.,%")
+def _num(s):
+    return float(str(s).translate(_FA_DIGITS).replace(",",""))
+def _remaining_billions(value, unit):
+    unit=(unit or "").strip().lower()
+    if unit in ("亿",): return value/10.0
+    if unit in ("十亿","b","billion","billions","میلیارد"): return value
+    if unit in ("百万","m","million","millions","میلیون"): return value/1000.0
+    if unit in ("千","k","thousand","thousands","هزار"): return value/1000000.0
+    return value/1000000000.0
+def parse_usage_text(text):
+    """Parse subscription-status output in English, Chinese or Persian."""
+    raw=text or ""
+    norm=raw.translate(_FA_DIGITS)
+    snap={"ts":int(time.time())}
+    m=re.search(r"(?:Usage|Weekly(?: usage)?|مصرف هفتگی|每周[^:\n]*)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%",norm,re.I)
+    if m: snap["weekly_used_pct"]=float(m.group(1))
+    m=re.search(r"resets\s+(\w{3})\s+(\d+)\s+at\s+([0-9:]+\s*[AP]M)\s*(\S+)?",norm,re.I)
+    if m:
+        snap["reset_text"]=f"{m.group(2)} {_MONTHS_FA.get(m.group(1).title(),m.group(1))} ساعت {m.group(3)}"
+    else:
+        m=re.search(r"(?:بازنشانی|ریست)[^:\n]*[:：]\s*([^\n]+)",raw)
+        if m: snap["reset_text"]=m.group(1).strip()
+    # Extra-usage segment only, so weekly % is never mistaken for extra %.
+    seg=""
+    for line in norm.splitlines():
+        if re.search(r"additional|extra|额外|اضافه|اعتبار",line,re.I):
+            seg=line; break
+    if not seg:
+        m=re.search(r"[^\n]*(?:已使用|tokens?\s+(?:left|remaining)|توکن[^\n]*(?:مانده|باقی))[^\n]*",norm,re.I)
+        seg=m.group(0) if m else ""
+    if seg:
+        pm=re.search(r"(\d+(?:\.\d+)?)\s*%\s*(?:used|已使用|استفاده|مصرف)?|(?:used|已使用|استفاده(?: شده)?|مصرف(?: شده)?)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%",seg,re.I)
+        if pm: snap["extra_used_pct"]=float(pm.group(1) or pm.group(2))
+        rm=re.search(r"(?:剩余|remaining|left|مانده|باقی(?: مانده)?)\s*[:：]?\s*([\d,]+(?:\.\d+)?)\s*(十亿|亿|百万|千|billion|billions|million|millions|thousand|thousands|میلیارد|میلیون|هزار|B|M|K)?",seg,re.I)
+        if not rm:
+            rm=re.search(r"([\d,]+(?:\.\d+)?)\s*(十亿|亿|百万|千|billion|billions|million|millions|thousand|thousands|میلیارد|میلیون|هزار|B|M|K)\s*(?:个)?\s*(?:tokens?|词元|توکن)?\s*(?:left|remaining|مانده|باقی(?: مانده)?)",seg,re.I)
+        if rm: snap["extra_remaining_billions"]=round(_remaining_billions(_num(rm.group(1)),rm.group(2)),6)
+    return snap if "weekly_used_pct" in snap else None
+
 def fetch_usage():
     """Live Muse usage via subscription-status (script only, no model)."""
     try:
         out=subprocess.run(["subscription-status","status"],capture_output=True,text=True,timeout=15)
-        text=out.stdout or ""
+        return parse_usage_text(out.stdout or "")
     except Exception:
         return None
-    snap={"ts":int(time.time())}
-    m=re.search(r"Usage:\s*(\d+(?:\.\d+)?)%",text)
-    if m: snap["weekly_used_pct"]=float(m.group(1))
-    m=re.search(r"resets\s+(\w{3})\s+(\d+)\s+at\s+([0-9:]+\s*[AP]M)\s*(\S+)?",text)
-    if m:
-        snap["reset_text"]=f"{m.group(2)} {_MONTHS_FA.get(m.group(1),m.group(1))} ساعت {m.group(3)}"
-    m=re.search(r"已使用\s*(\d+(?:\.\d+)?)%.*?剩余\s*([\d.]+)\s*亿",text)
-    if m:
-        snap["extra_used_pct"]=float(m.group(1))
-        snap["extra_remaining_billions"]=float(m.group(2))/10.0
-    return snap if "weekly_used_pct" in snap else None
 
 def usage_reply(snap, cached_age_secs=None):
     lines=["🪙 مصرف میوز"]
