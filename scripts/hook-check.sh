@@ -186,7 +186,13 @@ print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, '
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
         printf '%s' "$SIG" > "$STATE_DIR/last_local_sig"
         printf '%s' "$NOW" > "$STATE_DIR/last_local_wake_ts"
-        mv "$LOCAL_Q" "$(dirname "$LOCAL_Q")/claimed-$NOW-$SIG.jsonl" 2>/dev/null || true
+        CLAIMED="$(dirname "$LOCAL_Q")/claimed-$NOW-$SIG.jsonl"
+        if mv "$LOCAL_Q" "$CLAIMED" 2>/dev/null; then
+          # Lease starts at claim time, never arrival/mtime: mv preserves
+          # the queue mtime, so touch + explicit sidecar (2026-12-28).
+          touch "$CLAIMED"
+          printf '{"claimed_at":%s,"lease_secs":900}' "$NOW" > "$CLAIMED.lease"
+        fi
       fi
       wake "telegram local queue" "$PAYLOAD"
       exit 0
