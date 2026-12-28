@@ -129,6 +129,10 @@ VOICE_QUOTA_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای
 VOICE_NEUTRAL_STATUS = "⏳ صدای جمینی الان در دسترس نیست؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_GANJI_STATUS = "⏳ صدای پشتیبان مانا هم نشد؛ با صدای پشتیبان گنجی جواب می‌دهم…"
 VOICE_GANJI_MALE_STATUS = "⏳ صدای جمینی در دسترس نیست؛ با صدای پشتیبان مردانه گنجی جواب می‌دهم…"
+# 1.9.3: fallback notice must stay visible long enough to be read
+# before the status bubble is deleted and the final voice is sent.
+VOICE_NOTICE_MIN_SECONDS = 4.0
+STATUS_CANCEL_MARKUP = json.dumps({"inline_keyboard": [[{"text": "🛑 لغو", "callback_data": "__cancel__"}]]}, ensure_ascii=False)
 
 def _safe_error(e, limit=120):
     """Redacted, surrogate-free error text for stdout (1.3.1)."""
@@ -851,7 +855,8 @@ def synthesize_voice(text, on_fallback_notice=None, notice_state=None):
         notice_state[key] = True
         if on_fallback_notice is not None:
             try:
-                on_fallback_notice(msg)
+                if on_fallback_notice(msg) is not False:
+                    notice_state["shown_at"] = time.time()
             except TypeError:
                 try:
                     on_fallback_notice()
@@ -945,6 +950,30 @@ def synthesize_voice(text, on_fallback_notice=None, notice_state=None):
             raise RuntimeError("ffmpeg failed: " + _safe_error(r.stderr.decode("utf-8", "replace")[-200:], 200))
         return open(ogg, "rb").read()
 
+def _wait_fallback_notice(notice_state):
+    """1.9.3: hold the final send until the fallback notice has been
+    visible VOICE_NOTICE_MIN_SECONDS (env override, clamped 0..10).
+    Root cause of the invisible quota notice: the status was edited
+    and then deleted by _sweep_orphans a moment later when Mana
+    synthesis finished fast, so the owner never saw it."""
+    try:
+        shown = float((notice_state or {}).get("shown_at") or 0)
+    except Exception:
+        shown = 0
+    if not shown:
+        return 0.0
+    try:
+        dwell = float(os.environ.get("BRIDGE_VOICE_NOTICE_MIN_SECONDS",
+                                     VOICE_NOTICE_MIN_SECONDS))
+    except Exception:
+        dwell = VOICE_NOTICE_MIN_SECONDS
+    dwell = max(0.0, min(10.0, dwell))
+    left = shown + dwell - time.time()
+    if left > 0:
+        time.sleep(left)
+        return left
+    return 0.0
+
 def _edit_live_status(chat_id, for_id, text):
     """Edit (or recreate) this message's live-status bubble (1.2.6).
     Never resurrects a replied id and never overwrites a newer
@@ -958,8 +987,9 @@ def _edit_live_status(chat_id, for_id, text):
         info = None
     try:
         if info is not None:
-            if str(info.get("for_message_id")) != str(for_id):
-                return False
+            _cur = str(info.get("for_message_id"))
+            if _cur != str(for_id) and _cur.isdigit() and str(for_id).isdigit() and int(_cur) > int(for_id):
+                return False  # newer message's bubble: never overwrite
             out = call("editMessageText",
                        {"chat_id": chat_id,
                         "message_id": info["status_message_id"],
@@ -1471,6 +1501,7 @@ def main():
         except Exception:
             kind = "text"  # second failure only; same --for, once
             voice_bytes = None
+        _wait_fallback_notice(notice_state)
     # Reserve only now: request fully built/validated above.
     _record_attempt(replied_path, for_id, "sending")
     try:
