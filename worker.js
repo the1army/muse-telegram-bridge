@@ -194,7 +194,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.8.1";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.8.2";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -1035,7 +1035,7 @@ export default {
         if (row && !row.done) {
           if (!row.status_message_id) {
             const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-              text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: BUTTONS });
+              text: "⏳ پیامت رسید، دارم جواب می‌دم…" }); // no keyboard on status (1.8.2): deleting it must not drop the 2x2 keyboard
             const sid = st && st.result && st.result.message_id;
             if (sid) await env.DB.prepare(
               "UPDATE queue SET status_message_id=? WHERE update_id=? AND status_message_id IS NULL")
@@ -1074,7 +1074,7 @@ export default {
         // during a transition while Muse is already awake, so never claim
         // she was asleep.
         const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-          text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: BUTTONS });
+          text: "⏳ پیامت رسید، دارم جواب می‌دم…" }); // no keyboard on status (1.8.2): deleting it must not drop the 2x2 keyboard
         const sid = st && st.result && st.result.message_id;
         if (sid) await env.DB.prepare(
           "UPDATE queue SET status_message_id=? WHERE update_id=?"
@@ -1083,7 +1083,7 @@ export default {
       // File too big: tell the user right away.
       if (fileSize && fileSize > MAX_FILE) {
         await tg(env, "sendMessage", { chat_id: msg.chat.id,
-          text: "فایل بالای ۲۰ مگابایته و نمی‌تونم دانلودش کنم؛ پیامت رسید ولی فایل رو کوچک‌تر بفرست." });
+          text: "فایل بالای ۲۰ مگابایته و نمی‌تونم دانلودش کنم؛ پیامت رسید ولی فایل رو کوچک‌تر بفرست.", reply_markup: BUTTONS });
       }
       // Keep "typing…" alive through the wake gap (see typingLoop). Start
       // before the wake email so pulses continue during SMTP too.

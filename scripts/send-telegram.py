@@ -1483,6 +1483,12 @@ def main():
             os.unlink(typing_path)
     except Exception:
         pass
+    # Delete the status bubble BEFORE the final send (1.8.2): deleting
+    # any message after the keyboard-bearing final makes clients drop
+    # the 2x2 reply keyboard until the next message. The final message
+    # (text/file/voice, all with KEYBOARD_MARKUP unless inline glass
+    # buttons were explicitly chosen) is then the last keyboard state.
+    _sweep_orphans(chat_id, for_id)
     voice_fallback = False
     try:
         if kind == "text":

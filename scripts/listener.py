@@ -1365,9 +1365,12 @@ def handle_callback(cb, st=None, update_id=None):
     except Exception:
         pass
     try:
+        # Status bubble carries NO reply keyboard (1.8.2): deleting a
+       # keyboard-bearing status after the final reply drops the 2x2
+       # keyboard in clients until the next message. No markup leaves
+       # the previous final's keyboard untouched; final restores it.
         out = api("sendMessage", {"chat_id": chat.get("id"),
-            "text": "⏳ پیامت رسید، دارم جواب می‌دم…",
-            "reply_markup": BUTTONS}, timeout=15)
+            "text": "⏳ پیامت رسید، دارم جواب می‌دم…"}, timeout=15)
         sid = (out.get("result") or {}).get("message_id")
         if sid:
             parent = os.path.dirname(os.path.abspath(STATUS_PATH))
@@ -1587,10 +1590,10 @@ def handle_message(msg, st=None, update_id=None):
                      "message_id": old["status_message_id"]}, timeout=10)
         except Exception:
             pass
+        # No reply keyboard on the status bubble (1.8.2, see callback path).
         out = api("sendMessage",
                   {"chat_id": msg["chat"]["id"],
-                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…",
-                   "reply_markup": BUTTONS}, timeout=15)
+                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…"}, timeout=15)
         sid = (out.get("result") or {}).get("message_id")
         if sid and _message_replied(msg.get("message_id")):
             # The final reply landed while the status was being
