@@ -74,6 +74,15 @@ TELEGRAM_CRED = os.environ.get("TELEGRAM_CRED", "custom.telegram-bridge")
 TELEGRAM_HOST = "api.telegram.org"
 
 
+def _loads(line):
+    """Per-line JSONL parse (1.3.1): corrupt/non-dict line -> {} so
+    one bad line never hides later replied/attempts/queue rows."""
+    try:
+        rec = _loads(line)
+    except Exception:
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
 def api_url(method):
     surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
     url = f"https://{TELEGRAM_HOST}/bot{surrogate}/{method}"
@@ -152,7 +161,7 @@ def enqueue(item):
         for path in [QUEUE_PATH] + glob.glob(os.path.join(qdir, "claimed-*.jsonl")):
             try:
                 for line in open(path):
-                    if line.strip() and str(json.loads(line).get("message_id")) == mid:
+                    if line.strip() and str(_loads(line).get("message_id")) == mid:
                         log(f"duplicate message {mid} ignored")
                         return False
             except Exception:
@@ -412,10 +421,10 @@ def _read_replied(path):
     try:
         for line in open(path):
             if not line.strip(): continue
-            rec=json.loads(line); key=str(rec.get("for"))
+            rec=_loads(line); key=str(rec.get("for"))
             if key=="__compacted_through__":
                 through=max(through,int(rec.get("through") or 0)); continue
-            replied[key]=max(replied.get(key,0),float(rec.get("ts") or 0))
+            replied[key]=max(replied.get(key,0),float(rec.get("ts") or 0)) if rec.get("for") is not None else replied.get(key,0)
     except Exception: pass
     return replied,through
 def _is_replied(key,replied,through):
@@ -456,10 +465,10 @@ def cleanup_retention(now=None):
             try:
                 for line in open(replied_path):
                     if not line.strip(): continue
-                    rec=json.loads(line)
+                    rec=_loads(line)
                     if str(rec.get("for"))=="__compacted_through__":
                         through=max(through,int(rec.get("through") or 0))
-                    else: records.append(rec)
+                    elif rec.get("for") is not None: records.append(rec)
             except Exception: records=[]
             keep=[]
             for rec in records:
@@ -481,7 +490,7 @@ def cleanup_retention(now=None):
                 kept=[]
                 for line in open(attempts):
                     if not line.strip(): continue
-                    rec=json.loads(line); key=str(rec.get("for"))
+                    rec=_loads(line); key=str(rec.get("for"))
                     base=key[:-5] if key.endswith("-file") else key
                     if float(rec.get("ts") or 0)<cutoff and base.isdigit() and int(base)<=through:
                         removed+=1
@@ -513,7 +522,7 @@ def unanswered_claimed_count():
         try:
             for line in open(path):
                 if line.strip():
-                    mid = json.loads(line).get("message_id")
+                    mid = _loads(line).get("message_id")
                     if mid is not None:
                         ids.append(str(mid))
         except Exception:
@@ -622,7 +631,7 @@ def _terminal_attempt_ids(state_dir):
     try:
         for line in open(os.path.join(state_dir,"send-attempts.jsonl")):
             if line.strip():
-                rec=json.loads(line); last[str(rec.get("for"))]=rec.get("state")
+                rec=_loads(line); last[str(rec.get("for"))]=rec.get("state")
     except Exception:
         pass
     return {k for k,v in last.items() if v in ("sending","ambiguous","failed-terminal")}
@@ -639,7 +648,7 @@ def cancel_local_work(tombstone=None):
         try:
             for line in open(path):
                 if not line.strip(): continue
-                rec=json.loads(line); mid=rec.get("message_id")
+                rec=_loads(line); mid=rec.get("message_id")
                 if mid is not None and (not tombstone or int(mid)<tombstone):
                     ids.append(str(mid)); cancelled.append(line)
                 else: keep.append(line)
@@ -710,7 +719,7 @@ def queue_claimer():
                 try:
                     for line in open(path):
                         if line.strip():
-                            mid = json.loads(line).get("message_id")
+                            mid = _loads(line).get("message_id")
                             if mid is not None:
                                 ids.append(str(mid))
                 except Exception:
@@ -1199,7 +1208,7 @@ def _known_message_ids():
         try:
             for line in open(path):
                 if line.strip():
-                    mid = json.loads(line).get("message_id")
+                    mid = _loads(line).get("message_id")
                     if mid is not None:
                         ids.add(int(mid))
         except Exception:
@@ -1385,6 +1394,62 @@ def supervise():
     return 0
 
 
+BOT_COMMANDS = [{"command": "ping", "description": "زنده بودن پل"},
+                {"command": "status", "description": "وضعیت پل"},
+                {"command": "tokens", "description": "مصرف توکن میوز"},
+                {"command": "cancel", "description": "لغو پیام در صف"}]
+
+def ensure_bot_menu(chat_id=None):
+    """Command menu + menu button, verified (1.3.1). The old single
+    swallowed setMyCommands(default scope only) could silently fail
+    or be overridden by a chat/language scope, leaving no menu.
+    Now: delete chat-specific override, set default +
+    all_private_chats scopes, setChatMenuButton=commands, verify
+    with getMyCommands, retry 3x, log every outcome."""
+    cmds = json.dumps(BOT_COMMANDS, ensure_ascii=False)
+    last = "not-run"
+    for attempt in range(1, 4):
+        try:
+            if chat_id:
+                try:
+                    api("deleteMyCommands",
+                        {"scope": json.dumps(
+                            {"type": "chat", "chat_id": int(chat_id)})},
+                        timeout=15)
+                except Exception:
+                    pass
+            for scope in ({"type": "default"},
+                          {"type": "all_private_chats"}):
+                out = api("setMyCommands",
+                          {"commands": cmds,
+                           "scope": json.dumps(scope)}, timeout=15)
+                if not out.get("ok"):
+                    raise RuntimeError(
+                        f"setMyCommands {scope['type']}: "
+                        f"{out.get('description')}")
+            if chat_id:
+                out = api("setChatMenuButton",
+                          {"chat_id": int(chat_id),
+                           "menu_button": json.dumps(
+                               {"type": "commands"})}, timeout=15)
+                if not out.get("ok"):
+                    raise RuntimeError(
+                        f"setChatMenuButton: {out.get('description')}")
+            got = api("getMyCommands",
+                      {"scope": json.dumps(
+                          {"type": "all_private_chats"})}, timeout=15)
+            names = [c.get("command") for c in (got.get("result") or [])]
+            if names != ["ping", "status", "tokens", "cancel"]:
+                raise RuntimeError(f"getMyCommands verify: {names}")
+            log(f"bot menu verified: {names}")
+            return names
+        except Exception as e:
+            last = str(e)[:160]
+            log(f"bot menu attempt {attempt}/3 failed: {last}")
+            time.sleep(2 * attempt)
+    log(f"bot menu FAILED after 3 attempts: {last}")
+    return []
+
 def main():
     if os.environ.get("TG_LISTENER_CHILD") != "1":
         return supervise()
@@ -1412,8 +1477,8 @@ def main():
     threading.Thread(target=cf_drain_watcher, daemon=True).start()
     offset = load_offset()
     fails = {}
-    try: api("setMyCommands",{"commands":json.dumps([{"command":"ping","description":"زنده بودن پل"},{"command":"status","description":"وضعیت پل"},{"command":"tokens","description":"مصرف توکن میوز"},{"command":"cancel","description":"لغو پیام در صف"}])},timeout=15)
-    except Exception: pass
+    threading.Thread(target=ensure_bot_menu,
+                     args=(ALLOWED,), daemon=True).start()
     log(f"listener up, offset={offset}")
     backoff = 2
     while True:
