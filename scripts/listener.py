@@ -809,6 +809,17 @@ def drain_cf_queue():
     except Exception:
         return
     if not health.get("pending"):
+        # Webhook can stay armed with an empty cloud queue (local commands
+        # are answered in the Worker and never queued). An awake listener
+        # must still reclaim Telegram, or getUpdates stays on 409, poll
+        # health never refreshes, and heartbeat age grows while claimed
+        # work waits (Ava pattern, 2026-12-28).
+        try:
+            info = _bridge_req("/webhook-info")
+            if info.get("url"):
+                reclaim_from_webhook()
+        except Exception:
+            pass
         return
     try:
         items = _bridge_req("/queue").get("items") or []
