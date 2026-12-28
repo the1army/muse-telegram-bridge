@@ -1,5 +1,9 @@
 # تاریخچه تغییرات پل تلگرام
 
+## 1.5.1 — 2026-12-28
+
+جواب صوتی صریحاً اختیاری مستند شد: بدون کلید جمینی پل کامل کار می‌کند و جواب‌ها متنی می‌مانند. آموزش قدم‌به‌قدم گرفتن کلید از https://aistudio.google.com/apikey، ورود فقط از صفحه امن گاوصندوق امن (هرگز در چت/کد/محیط/لاگ)، توصیه سه کلید جدا با چرخش `BRIDGE_GEMINI_CONNECTORS`، سقف روزانه هر کلید و کنارگذاشتن کلید 429 همان روز، و اطلاع در پیام وضعیت پیش از صدای پشتیبان مانا/گنجی به README و FOR-MUSE و AGENTS و muse-instructions و PDF اضافه شد؛ نمونه محیطی به سه کانکتور به‌روز شد.
+
 ## 1.5.0 — 2026-12-28
 
 نسخه ۱٫۵٫۰ (۲۰۲۶-۱۲-۲۸): اصلاح ممیزی اثبات‌شده ورکر/شنونده/هوک. ورکر: خطای SMTP کاملاً redacted (بدون برش base64 رمز) و /health عمومی فقط {ok:true}؛ سلامت کامل با queue secret (cron_age/stale، webhook info، config presence، oldest pending، last_wake، سن usage). فقط چت خصوصی مالک (chat.id==from.id)؛ tombstone یکنوا با CAS در SQL و انقضای ۳۰روزه؛ cancel generation به message_id بسته است و claimed تازه‌تر از لغو سرکوب نمی‌شود و cancel-ack فقط generation اعمال‌شده را پاک می‌کند. wakeEmail در همه مسیرها سقف/backoff دارد، last_wake پیش از SMTP اتمیک claim می‌شود و شکست SMTP تلاش/پنجره را با backoff پلکانی می‌شمارد. duplicate pending وضعیت/wake را retry می‌کند؛ دستور محلی با update_id dedupe می‌شود. لغو تعداد واقعی را می‌گوید و وضعیت پیام حفظ‌شده تازه‌تر را حذف نمی‌کند (batch اتمیک). کرن در بیداری وب‌هوک exact را پس می‌گیرد و پیش از setWebhook ضربان را دوباره چک می‌کند؛ شکست arm backoff/alert دارد؛ tg timeout و چک وضعیت دارد؛ ALTER فقط duplicate-column را نادیده می‌گیرد. صف cursor (after_id/limit تا ۲۰۰)، ack تعداد واقعی و idempotent و سقف ids. پارسر دستور exact با نام ربات، برچسب بیدار/خواب توکن و انقضای snapshot، اعتبارسنجی بازه usage-cache، گارد photo[] و استیکر، پاک‌کردن status_message_id و تایپینگ تازه‌ترین pending.
