@@ -122,6 +122,73 @@ if [[ -n "$QS" && "$LISTENER_ALIVE" == "1" && "$POLL_OK_AGE" -lt 45 && -n "${BRI
   fi
 fi
 
+# Single-claim gate (2026-12-28 burst delay): while a claimed batch is
+# still unanswered and inside its 900s lease, do NOT claim/wake the next
+# queue batch. Spaced follow-ups used to each become their own claim+wake
+# turn, serialized behind the first answer with typing/status held the
+# whole time (single message fine, burst long). Follow-ups stay queued
+# and merge into ONE next batch once the reply is recorded. Escapes:
+# exact reply / compaction sentinel / superseded -file / terminal send
+# attempt open the gate; an expired lease (>=900s) opens it too, so a
+# dead/frozen worker can never deadlock the queue (listener requeue
+# merges claimed+queue, or the recovery wake re-reads claimed-*.jsonl).
+# A lone "<id>-file" partial does NOT open it: final text still owed.
+single_claim_gate_closed() {
+  GATE_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}" GATE_REPLIED="${REPLIED_PATH:-$BRIDGE_DIR/state/replied.jsonl}" python3 -c "
+import glob, json, os, re, sys, time
+q = os.environ['GATE_Q']; state = os.path.dirname(q)
+replied = {}; through = 0
+try:
+    for line in open(os.environ['GATE_REPLIED']):
+        if line.strip():
+            r = json.loads(line); k = str(r.get('for'))
+            if k == '__compacted_through__':
+                through = max(through, int(r.get('through') or 0))
+            else:
+                replied[k] = float(r.get('ts') or 0)
+except Exception:
+    pass
+last = {}
+try:
+    for line in open(os.path.join(state, 'send-attempts.jsonl')):
+        if line.strip():
+            r = json.loads(line); last[str(r.get('for'))] = r.get('state')
+except Exception:
+    pass
+terminal = {k for k, v in last.items() if v in ('sending', 'ambiguous', 'failed-terminal')}
+now = time.time()
+for path in glob.glob(os.path.join(state, 'claimed-*.jsonl')):
+    ids = []
+    try:
+        for line in open(path):
+            if line.strip():
+                mid = json.loads(line).get('message_id')
+                if mid is not None:
+                    ids.append(int(mid))
+    except Exception:
+        continue
+    if not ids:
+        continue
+    newest = max(ids); key = str(newest)
+    if key in replied or newest <= through or key in terminal:
+        continue
+    if key + '-file' in replied and (through > newest or
+            any(k.isdigit() and int(k) > newest for k in replied)):
+        continue  # superseded partial answer
+    start = None
+    try:
+        start = float(json.load(open(path + '.lease')).get('claimed_at') or 0) or None
+    except Exception:
+        pass
+    if start is None:
+        m = re.match(r'claimed-(\d+)-', os.path.basename(path))
+        start = float(m.group(1)) if m else None
+    if start is None or now - start < 900:
+        sys.exit(0)  # fresh unanswered claimed batch: gate closed
+sys.exit(1)
+" 2>/dev/null
+}
+
 # Local batch: wake once, claim the queue so it can never wake twice.
 # Wait for 4s of quiet first so a burst becomes one batch/one reply.
 # The wake payload carries the message text (fast path): a simple chat
@@ -131,6 +198,10 @@ LOCAL_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}"
 # download/transcription (pending-*.json markers beside the queue),
 # and this hook waits out the remaining quiet itself instead of losing
 # up to a whole 5s poll tick. Batching unchanged: burst = one reply.
+if [[ -s "$LOCAL_Q" ]] && single_claim_gate_closed; then
+  silent "telegram single-claim gate: unanswered claimed batch in flight" '{}'
+  exit 0
+fi
 for _try in $(seq 1 155); do
   [[ -s "$LOCAL_Q" ]] || break
   WAIT="$(LOCAL_Q="$LOCAL_Q" python3 -c "
@@ -211,6 +282,9 @@ except Exception:
 " 2>/dev/null || echo 0)"
     if python3 -c "import sys; sys.exit(0 if $NOW - float('$MTIME2') < 4 else 1)"; then
       silent "telegram quiet recheck under lock" '{}'; exit 0
+    if single_claim_gate_closed; then
+      silent "telegram single-claim gate recheck under lock" '{}'; exit 0
+    fi
     fi
     SIG="$(sha256sum "$LOCAL_Q" 2>/dev/null | cut -c1-16 || true)"
     LAST="$(cat "$STATE_DIR/last_local_sig" 2>/dev/null || true)"
