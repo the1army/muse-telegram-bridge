@@ -21,6 +21,51 @@ source "$HATCH_HOOK_RUNTIME"
 BRIDGE_DIR="${BRIDGE_DIR:-$HOME/workspace/telegram-bridge}"
 # shellcheck disable=SC1091
 source "$BRIDGE_DIR/config.env"
+
+# Heartbeat WITH unanswered_claimed count (freeze-before-heartbeat fix):
+# the old body-less heartbeat never told the Worker a batch was claimed,
+# so a freeze right after claim (before the listener's next 20s
+# heartbeat) left unanswered_claimed=0 on the Worker and its watchdog
+# never re-woke for the claimed batch. Post immediately after claim.
+post_heartbeat() {
+  [[ -n "$QS" && -n "${BRIDGE_URL:-}" ]] || return 0
+  local count
+  count="$(HB_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}" HB_REPLIED="${REPLIED_PATH:-$BRIDGE_DIR/state/replied.jsonl}" python3 -c "
+import glob, json, os
+q=os.environ['HB_Q']; replied_path=os.environ['HB_REPLIED']
+replied=set(); through=0
+try:
+    for line in open(replied_path):
+        if line.strip():
+            r=json.loads(line); k=str(r.get('for'))
+            if k=='__compacted_through__': through=max(through,int(r.get('through') or 0))
+            else: replied.add(k)
+except Exception: pass
+terminal=set(); last={}
+try:
+    for line in open(os.path.join(os.path.dirname(q),'send-attempts.jsonl')):
+        if line.strip():
+            r=json.loads(line); last[str(r.get('for'))]=r.get('state')
+except Exception: pass
+terminal={k for k,v in last.items() if v in ('sending','ambiguous','failed-terminal')}
+count=0
+for path in glob.glob(os.path.join(os.path.dirname(q),'claimed-*.jsonl')):
+    ids=[]
+    try:
+        for line in open(path):
+            if line.strip() and json.loads(line).get('message_id') is not None:
+                ids.append(int(json.loads(line)['message_id']))
+    except Exception: continue
+    if not ids: continue
+    newest=str(max(ids))
+    if newest not in replied and newest+'-file' not in replied and int(newest)>through and newest not in terminal:
+        count+=1
+print(count)
+" 2>/dev/null || echo 0)"
+  curl -s -m 3 -X POST -H "Authorization: Bearer $QS" -H "Content-Type: application/json" \
+    --data "{\"unanswered_claimed\": ${count:-0}}" "$BRIDGE_URL/heartbeat" >/dev/null 2>&1 || true
+}
+
 STATE_DIR="$HATCH_HOOK_STATE_DIR"
 mkdir -p "$STATE_DIR" "$BRIDGE_DIR/state"
 NOW="$(date +%s)"
@@ -73,7 +118,7 @@ if [[ -n "$QS" && "$LISTENER_ALIVE" == "1" && "$POLL_OK_AGE" -lt 45 && -n "${BRI
   LAST_HB="$(cat "$STATE_DIR/last_hb" 2>/dev/null || echo 0)"
   if (( NOW - LAST_HB >= 20 )); then
     printf '%s' "$NOW" > "$STATE_DIR/last_hb"
-    curl -s -m 8 -X POST -H "Authorization: Bearer $QS" "$BRIDGE_URL/heartbeat" >/dev/null 2>&1 || true
+    post_heartbeat
   fi
 fi
 
@@ -195,8 +240,9 @@ for path in glob.glob(os.path.join(os.path.dirname(os.environ['LOCAL_Q']), 'proc
         pass
 context = sorted({c['message_id']: c for c in context}.values(), key=lambda c: c.get('message_id') or 0)[-10:]
 print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, 'context_previous_10': context,
- 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>. Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them.'}, ensure_ascii=False))
+ 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>. Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now, never wait for the 900s lease; on a recovery wake re-read unanswered claimed-*.jsonl and answer promptly (the send --for guard prevents duplicates).'}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
+      CLAIMED_OK=0
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
         printf '%s' "$SIG" > "$STATE_DIR/last_local_sig"
         printf '%s' "$NOW" > "$STATE_DIR/last_local_wake_ts"
@@ -206,9 +252,14 @@ print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, '
           # the queue mtime, so touch + explicit sidecar (2026-12-28).
           touch "$CLAIMED"
           printf '{"claimed_at":%s,"lease_secs":900}' "$NOW" > "$CLAIMED.lease"
+          CLAIMED_OK=1
         fi
       fi
       exec 9>&-  # release intake lock before wake
+      # Freeze-before-heartbeat: tell the Worker NOW that a claimed
+      # batch is unanswered, before wake; if the environment freezes
+      # next, the watchdog still re-wakes for it.
+      if [[ "$CLAIMED_OK" == "1" ]]; then post_heartbeat; fi
       wake "telegram local queue" "$PAYLOAD"
       exit 0
     fi
