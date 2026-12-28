@@ -31,6 +31,8 @@ Environment:
   ALLOWED_USER_ID numeric Telegram user id (only this chat is typed in)
   TYPING_PATH     default ./telegram-typing.json (shared with
                   listener.py / send-telegram.py)
+  REPLIED_PATH    default ./telegram-replied.jsonl (a replied id is
+                  never typed for again)
 """
 import fcntl
 import json
@@ -63,6 +65,31 @@ def api_url(method):
 
 ALLOWED = int(os.environ.get("ALLOWED_USER_ID", "0") or 0)
 TYPING_PATH = os.environ.get("TYPING_PATH", "./telegram-typing.json")
+REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
+
+
+def message_replied(message_id):
+    """True when a final reply/cancel for this id is recorded (1.2.3):
+    typing for a replied id must never be refreshed again."""
+    if message_id is None:
+        return False
+    base = str(message_id).removesuffix("-file")
+    if not base.isdigit():
+        return False
+    try:
+        for line in open(REPLIED_PATH):
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            key = str(rec.get("for"))
+            if key == "__compacted_through__":
+                if int(base) <= int(rec.get("through") or 0):
+                    return True
+            elif key.removesuffix("-file") == base:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def send_typing(chat_id):
@@ -96,6 +123,13 @@ def main():
         except Exception:
             log("typing file gone (reply sent); refresher exits")
             return 0  # disarmed (reply sent) or never armed: stop typing
+        if message_replied(info.get("message_id")):
+            try:
+                os.unlink(TYPING_PATH)
+            except OSError:
+                pass
+            log("typing message already replied; refresher exits")
+            return 0
         if time.time() >= float(info.get("expires") or 0):
             try:
                 os.unlink(TYPING_PATH)
