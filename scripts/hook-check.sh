@@ -153,6 +153,20 @@ except Exception:
 " 2>/dev/null || echo 0)"
   if python3 -c "import sys; sys.exit(0 if $NOW - float('$MTIME') >= 4 else 1)"; then
     exec 9>"$LOCAL_Q.lock"; flock 9
+    # Recheck quiet under lock: a message/pending marker may have landed
+    # between the unlocked check and flock; never claim a split batch.
+    NOW="$(date +%s)"
+    MTIME2="$(LOCAL_Q="$LOCAL_Q" python3 -c "
+import json, os
+try:
+    items=[json.loads(l) for l in open(os.environ['LOCAL_Q']) if l.strip()]
+    print(max(float(i.get('arrived_at') or i.get('ts') or 0) for i in items))
+except Exception:
+    print(0)
+" 2>/dev/null || echo 0)"
+    if python3 -c "import sys; sys.exit(0 if $NOW - float('$MTIME2') < 4 else 1)"; then
+      silent "telegram quiet recheck under lock" '{}'; exit 0
+    fi
     SIG="$(sha256sum "$LOCAL_Q" 2>/dev/null | cut -c1-16 || true)"
     LAST="$(cat "$STATE_DIR/last_local_sig" 2>/dev/null || true)"
     LAST_TS="$(cat "$STATE_DIR/last_local_wake_ts" 2>/dev/null || echo 0)"
@@ -181,7 +195,7 @@ for path in glob.glob(os.path.join(os.path.dirname(os.environ['LOCAL_Q']), 'proc
         pass
 context = sorted({c['message_id']: c for c in context}.values(), key=lambda c: c.get('message_id') or 0)[-10:]
 print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, 'context_previous_10': context,
- 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>.'}, ensure_ascii=False))
+ 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>. Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them.'}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
         printf '%s' "$SIG" > "$STATE_DIR/last_local_sig"
@@ -194,6 +208,7 @@ print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, '
           printf '{"claimed_at":%s,"lease_secs":900}' "$NOW" > "$CLAIMED.lease"
         fi
       fi
+      exec 9>&-  # release intake lock before wake
       wake "telegram local queue" "$PAYLOAD"
       exit 0
     fi
