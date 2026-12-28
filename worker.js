@@ -248,6 +248,12 @@ function localCommand(msg) {
 // Local commands are handled by the bridge itself in BOTH modes. They must
 // never enter the D1/local queue, show typing/status, or send a wake email:
 // pressing ping/status/tokens/cancel is a bridge health check, not a model turn.
+async function cancelRequested(env) {
+  try {
+    const r = await env.DB.prepare("SELECT v FROM meta WHERE k='cancel_requested'").first();
+    return !!(r && Number(r.v) > 0);
+  } catch (e) { return false; }
+}
 async function handleLocalCommand(env, msg, cmd) {
   const now = Math.floor(Date.now() / 1000);
   const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
@@ -299,9 +305,12 @@ async function handleLocalCommand(env, msg, cmd) {
     }
     if (pending.length)
       await env.DB.prepare("UPDATE queue SET done=1 WHERE done=0 AND chat_id=?").bind(msg.chat.id).run();
+    await env.DB.prepare(
+      "INSERT INTO meta(k,v) VALUES('cancel_requested',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+    ).bind(String(now)).run();
     reply = pending.length
-      ? `لغو شد؛ ${pending.length} پیام صف خواب کنار گذاشته شد. مدل بیدار نشد.`
-      : "چیزی برای لغو در صف خواب نیست. مدل بیدار نشد.";
+      ? `لغو شد؛ ${pending.length} پیام صف خواب کنار گذاشته شد و لغو کار محلی هم ثبت شد. مدل بیدار نشد.`
+      : "درخواست لغو ثبت شد؛ اگر کاری در صف محلی باشد کنار گذاشته می‌شود. مدل بیدار نشد.";
   }
   await tg(env, "sendMessage", { chat_id: msg.chat.id, text: reply, reply_markup: BUTTONS }).catch(() => {});
   return Response.json({ ok: true, local_command: cmd, queued: false, wake: "none" });
@@ -323,7 +332,7 @@ export default {
           "SELECT k,v FROM meta WHERE k IN ('cron_last_tick','cron_heartbeat_age','cron_arm')").all();
         for (const r of rows.results || []) cronMeta[r.k] = r.v;
       } catch (e) {}
-      return Response.json({ ok: true, pending: n.c, unanswered_claimed: claimedMeta ? Number(claimedMeta.v) || 0 : 0, cron: cronMeta,
+      return Response.json({ ok: true, pending: n.c, unanswered_claimed: claimedMeta ? Number(claimedMeta.v) || 0 : 0, cancel_requested: await cancelRequested(env), cron: cronMeta,
         last_poll_age_secs: poll ? now - Number(poll.v) : null,
         awake: !!(poll && now - Number(poll.v) < AWAKE_WINDOW),
         has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
@@ -345,7 +354,17 @@ export default {
         await env.DB.prepare(
           "INSERT INTO meta(k,v) VALUES('unanswered_claimed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
         ).bind(String(unanswered)).run();
-      return Response.json({ ok: true, awake: true, unanswered_claimed: unanswered });
+      return Response.json({ ok: true, awake: true, unanswered_claimed: unanswered, cancel_requested: await cancelRequested(env) });
+    }
+
+    if (url.pathname === "/cancel-ack" && req.method === "POST") {
+      if (!(await hasValidQueueSecret(req, env)))
+        return new Response("forbidden", { status: 403 });
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM meta WHERE k='cancel_requested'"),
+        env.DB.prepare("INSERT INTO meta(k,v) VALUES('unanswered_claimed','0') ON CONFLICT(k) DO UPDATE SET v='0'"),
+      ]);
+      return Response.json({ ok: true, cancel_requested: false, unanswered_claimed: 0 });
     }
 
     if (url.pathname === "/usage-cache" && req.method === "POST") {
@@ -415,6 +434,8 @@ export default {
         }
       }
       const text = msg.text || msg.caption || "";
+      if (!text && !attachment)
+        return Response.json({ ok: true, ignored: "empty-or-service" });
       const inserted = await env.DB.prepare(
         `INSERT OR IGNORE INTO queue(update_id,message_id,chat_id,user_id,username,text,attachment,file_id,file_name,file_size,ts)
          VALUES(?,?,?,?,?,?,?,?,?,?,?)`
@@ -555,7 +576,7 @@ export default {
         const n = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
         const claimedMeta = await env.DB.prepare("SELECT v FROM meta WHERE k='unanswered_claimed'").first();
         const unanswered = claimedMeta ? Number(claimedMeta.v) || 0 : 0;
-        if ((n && n.c > 0) || unanswered > 0) await wakeEmail(env);
+        if ((n && n.c > 0) || (unanswered > 0 && !(await cancelRequested(env)))) await wakeEmail(env);
       } catch (e) {}
     }
     // Typing keeper: while a sleep-mode message is unacked and recent,
