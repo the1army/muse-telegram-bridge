@@ -196,7 +196,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.3";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.4";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -793,6 +793,22 @@ async function storeReaction(env, upd) {
   return "stored";
 }
 
+
+// 1.9.4: exact sleep watchdog. The per-minute cron phase made the
+// transition window 60-120s (message ownerless 59-118s). Each heartbeat
+// now pulses a Durable Object alarm set exactly SLEEP_AFTER after that
+// beat; the alarm runs the same watchdogTick the cron runs. Cron stays
+// as fallback (binding absent / alarm failure). Constants unchanged:
+// AWAKE_WINDOW=45, SLEEP_AFTER=60, poll gate 45 (safe margins kept).
+async function pulseWatchdog(env) {
+  if (!env.WATCHDOG) return "no-binding";
+  try {
+    const stub = env.WATCHDOG.get(env.WATCHDOG.idFromName("watchdog"));
+    const r = await stub.fetch("https://watchdog/beat", { method: "POST" });
+    return r && r.ok ? "alarm-set" : "alarm-fail";
+  } catch (e) { return "alarm-fail"; }
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -910,6 +926,7 @@ export default {
       const tombstone = body && Number.isInteger(body.cancel_before_message_id)
         ? await setCancelBeforeMessageId(env, body.cancel_before_message_id)
         : await cancelBeforeMessageId(env);
+      if (ctx && ctx.waitUntil) ctx.waitUntil(pulseWatchdog(env));
       return Response.json({ ok: true, awake: true, unanswered_claimed: unanswered, cancel_requested: (await cancelGeneration(env)) > 0, cancel_generation: await cancelGeneration(env), cancel_before_message_id: tombstone });
     }
 
@@ -1240,7 +1257,13 @@ export default {
   // heartbeat stops (environment asleep/replaced), restore the webhook so
   // the next message queues here and the wake email fires. Pending updates
   // Telegram held meanwhile are delivered to the webhook (not dropped).
+
   async scheduled(event, env, ctx) {
+    await watchdogTick(env, ctx, "cron");
+  },
+};
+
+async function watchdogTick(env, ctx, source) {
     await ensureSchema(env);
     // Watchdog FIRST: check the heartbeat and re-arm the webhook before
     // anything slow. Previously the typing keeper was awaited first, which
@@ -1389,5 +1412,29 @@ export default {
       await cleanupTask;
       await typingTask;
     }
-  },
-};
+  try { await setMeta(env, "watchdog_last_source", source || "cron"); } catch (e) {}
+}
+
+export class WatchdogAlarm {
+  constructor(state, env) { this.state = state; this.env = env; }
+  async fetch() {
+    const now = Date.now();
+    await this.state.storage.put("last_beat", now);
+    await this.state.storage.setAlarm(now + SLEEP_AFTER * 1000);
+    return Response.json({ ok: true, alarm_at: now + SLEEP_AFTER * 1000 });
+  }
+  async alarm() {
+    const last = Number(await this.state.storage.get("last_beat")) || 0;
+    const now = Date.now();
+    if (last && now - last < (SLEEP_AFTER - 2) * 1000) {
+      await this.state.storage.setAlarm(last + SLEEP_AFTER * 1000);
+      return;
+    }
+    await ensureSchema(this.env);
+    await watchdogTick(this.env, null, "alarm");
+    // Keep ticking every 60s while asleep (arm backoff / wake retries),
+    // anchored to the transition, not the cron phase. A heartbeat
+    // fetch pushes this alarm out again.
+    await this.state.storage.setAlarm(Date.now() + 60000);
+  }
+}
