@@ -46,15 +46,23 @@ function ensureSchema(env) {
       try {
         await env.DB.prepare(
           `ALTER TABLE queue ADD COLUMN status_message_id INTEGER`).run();
-      } catch (e) { /* column already exists */ }
+      } catch (e) {
+        if (!/duplicate column/i.test(String(e && e.message || e))) throw e;
+      }
       try {
         await env.DB.prepare(
           `ALTER TABLE queue ADD COLUMN acked_at INTEGER`).run();
-      } catch (e) { /* column already exists */ }
+      } catch (e) {
+        if (!/duplicate column/i.test(String(e && e.message || e))) throw e;
+      }
       try {
         await env.DB.prepare(
           `ALTER TABLE queue ADD COLUMN message_id INTEGER`).run();
-      } catch (e) { /* column already exists */ }
+      } catch (e) {
+        if (!/duplicate column/i.test(String(e && e.message || e))) throw e;
+      }
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS local_commands(update_id INTEGER PRIMARY KEY, ts INTEGER)`).run();
     })().catch((e) => {
       schemaPromise = null;
       throw e;
@@ -93,12 +101,26 @@ async function hasValidWebhookSecret(req, env) {
     req.headers.get("X-Telegram-Bot-Api-Secret-Token"), secret);
 }
 
+// Redacted error label: never echo upstream text (SMTP replies can echo
+// the base64 AUTH line; Telegram descriptions can carry ids). Only a
+// stage word + numeric code survive.
+function safeErr(e, stage = "error") {
+  const m = String(e && e.message || e || "");
+  const code = (m.match(/\b(\d{3})\b/) || [])[1];
+  return code ? `${stage}:${code}` : stage;
+}
 async function tg(env, method, params) {
-  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
-  });
-  return r.json().catch(() => ({ ok: false }));
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(10000),
+    });
+    const out = await r.json().catch(() => ({ ok: false }));
+    if (!r.ok && out.ok !== false) return { ok: false, description: `http ${r.status}` };
+    if (out && out.description) out.description = String(out.description).slice(0, 120);
+    return out;
+  } catch (e) { return { ok: false, description: safeErr(e, "tg") }; }
 }
 
 async function smtpSend(env, subject, bodyText) {
@@ -123,12 +145,12 @@ async function smtpSend(env, subject, bodyText) {
   async function cmd(line, expect) {
     await writer.write(enc.encode(line + "\r\n"));
     const r = await readReply();
-    if (expect && !r.startsWith(expect)) throw new Error("smtp " + line.slice(0, 12) + ": " + r.slice(0, 120));
+    if (expect && !r.startsWith(expect)) throw new Error("smtp " + (r.match(/^\d{3}/) || ["err"])[0]);
     return r;
   }
   try {
     const greet = await readReply();
-    if (!greet.startsWith("220")) throw new Error("smtp greet: " + greet.slice(0, 120));
+    if (!greet.startsWith("220")) throw new Error("smtp " + (greet.match(/^\d{3}/) || ["greet"])[0]);
     await cmd("EHLO muse-telegram-bridge", "250");
     await cmd("AUTH LOGIN", "334");
     await cmd(btoa(env.FROM_EMAIL), "334");
@@ -144,7 +166,7 @@ async function smtpSend(env, subject, bodyText) {
       bodyText.replace(/\n/g, "\r\n") + "\r\n.\r\n";
     await writer.write(enc.encode(msg));
     const r = await readReply();
-    if (!r.startsWith("250")) throw new Error("smtp data: " + r.slice(0, 120));
+    if (!r.startsWith("250")) throw new Error("smtp " + (r.match(/^\d{3}/) || ["data"])[0]);
     await cmd("QUIT", "221").catch(() => {});
     return "sent";
   } finally {
@@ -205,6 +227,34 @@ async function resetWakeBackoff(env) {
     await deleteMeta(env, ["wake_backoff_state"]);
 }
 
+async function claimWakeSlot(env, now, force) {
+  // Atomic last_wake claim BEFORE SMTP: concurrent isolates cannot both
+  // pass a read-then-send dedupe. 30s floor; backoff/cap checked by caller
+  // from wake state, and a failed SMTP still consumes the slot + attempt.
+  const upd = await env.DB.prepare(
+    "UPDATE meta SET v=? WHERE k='last_wake' AND CAST(v AS INTEGER) <= ?"
+  ).bind(String(now), now - 30).run();
+  if (upd.meta && upd.meta.changes) return true;
+  const ins = await env.DB.prepare(
+    "INSERT OR IGNORE INTO meta(k,v) VALUES('last_wake',?)").bind(String(now)).run();
+  if (ins.meta && ins.meta.changes) return true;
+  if (force) { await setMeta(env, "last_wake", now); return true; }
+  return false;
+}
+async function recordWakeAttempt(env, reason, at) {
+  const s = (await readWakeState(env)) ||
+    { attempts: 0, last_at: 0, next_at: 0, reason, window: [] };
+  s.attempts = (Number(s.attempts) || 0) + 1;
+  s.last_at = at; s.reason = reason;
+  s.window = (s.window || []).filter((x) => x > at - 3600);
+  s.window.push(at);
+  const gap = WAKE_BACKOFF[Math.min(s.attempts - 1, WAKE_BACKOFF.length - 1)];
+  s.next_at = at + gap;
+  if (s.window.length >= WAKE_MAX_PER_HOUR)
+    s.next_at = Math.max(s.next_at, s.window[0] + 3600);
+  await writeWakeState(env, s);
+  return s;
+}
 async function wakeEmail(env, opts = {}) {
   if (typeof opts === "boolean") opts = { force: opts };
   const force = !!opts.force;
@@ -217,8 +267,13 @@ async function wakeEmail(env, opts = {}) {
   if (wakeInFlight) return "debounced";
   wakeInFlight = true;
   try {
-    const last = await env.DB.prepare("SELECT v FROM meta WHERE k='last_wake'").first();
-    if (last && now - Number(last.v) < 30) return "debounced";
+    if (!force) {
+      const st = await readWakeState(env);
+      const win = st ? st.window.filter((x) => x > now - 3600) : [];
+      if (st && now < st.next_at) return `backoff-until:${st.next_at}`;
+      if (win.length >= WAKE_MAX_PER_HOUR) return `backoff-until:${win[0] + 3600}`;
+    }
+    if (!(await claimWakeSlot(env, now, force))) return "debounced";
     // Distinguish cloud pending from claimed-but-unanswered work: with
     // pending=0 the old generic "take the cloud queue" email let the
     // woken agent conclude there was nothing to do (reproduced).
@@ -254,40 +309,17 @@ async function wakeEmail(env, opts = {}) {
     try {
       out = await smtpSend(env, subject, lines.join("\n"));
     } catch (e) {
-      // Failed send: retry no sooner than the first backoff step, but
-      // do not count it as a wake attempt/email.
-      try {
-        const s = (await readWakeState(env)) ||
-          { attempts: 0, last_at: 0, next_at: 0, reason, window: [] };
-        s.next_at = Math.max(s.next_at || 0, now + WAKE_BACKOFF[0]);
-        s.reason = reason;
-        await writeWakeState(env, s);
-      } catch (e2) {}
+      // SMTP failure counts as an attempt in the window with escalating
+      // backoff (a broken SMTP must not retry every cron tick / message).
+      try { if (!force) await recordWakeAttempt(env, reason, now); } catch (e2) {}
       throw e;
     }
-    // Stamp last_wake only AFTER a successful send: a transient SMTP failure
-    // must not suppress retries for 30 seconds.
     try {
-      const sentAt = Math.floor(Date.now() / 1000);
-      await setMeta(env, "last_wake", sentAt);
-      if (!force) {
-        const s = (await readWakeState(env)) ||
-          { attempts: 0, last_at: 0, next_at: 0, reason, window: [] };
-        s.attempts = (Number(s.attempts) || 0) + 1;
-        s.last_at = sentAt;
-        s.reason = reason;
-        s.window = (s.window || []).filter((t) => t > sentAt - 3600);
-        s.window.push(sentAt);
-        const gap = WAKE_BACKOFF[Math.min(s.attempts - 1, WAKE_BACKOFF.length - 1)];
-        s.next_at = sentAt + gap;
-        if (s.window.length >= WAKE_MAX_PER_HOUR)
-          s.next_at = Math.max(s.next_at, s.window[0] + 3600);
-        await writeWakeState(env, s);
-      }
-    } catch (e) { /* best-effort stamp; the email is already sent */ }
+      if (!force) await recordWakeAttempt(env, reason, Math.floor(Date.now() / 1000));
+    } catch (e) { /* best-effort; email already sent, slot already claimed */ }
     return out;
   } catch (e) {
-    return "smtp-error:" + String(e && e.message || e).slice(0, 140);
+    return "smtp-error:" + safeErr(e, "smtp");
   } finally {
     wakeInFlight = false;
   }
@@ -336,8 +368,16 @@ async function cleanupOldQueue(env) {
       "DELETE FROM queue WHERE done=1 AND ((acked_at IS NOT NULL AND acked_at < ?) OR (acked_at IS NULL AND ts < ?))"
     ).bind(now - CLEANUP_AFTER, now - CLEANUP_AFTER).run();
     await env.DB.prepare(
-      "DELETE FROM meta WHERE k='cancel_requested' AND CAST(v AS INTEGER) < ?"
+      "DELETE FROM meta WHERE k='cancel_requested_at' AND CAST(v AS INTEGER) < ?"
     ).bind(now - CLEANUP_AFTER).run();
+    // Tombstone/cancel generation expire after 30d (message ids are
+    // monotonic; a month-old tombstone only risks suppressing nothing).
+    const tombAt = Number(await getMeta(env, "cancel_before_at")) || 0;
+    if (tombAt && tombAt < now - CLEANUP_AFTER)
+      await deleteMeta(env, ["cancel_before_message_id", "cancel_before_at",
+                             "cancel_requested", "cancel_requested_at"]);
+    await env.DB.prepare("DELETE FROM local_commands WHERE ts < ?")
+      .bind(now - 7 * 86400).run();
     await env.DB.prepare(
       "INSERT INTO meta(k,v) VALUES('last_cleanup',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
     ).bind(String(now)).run();
@@ -347,20 +387,42 @@ async function cleanupOldQueue(env) {
 
 const BUTTONS = { keyboard: [[{text:"🏓 پینگ"},{text:"📊 وضعیت"}],[{text:"🪙 مصرف توکن ها"},{text:"🛑 لغو"}]], resize_keyboard: true, is_persistent: true };
 const BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🪙 مصرف توکن ها":"/tokens","🪙 توکن‌ها":"/tokens","🛑 لغو":"/cancel"};
-function localCommand(msg) {
+function localCommand(msg, env) {
   const raw = String(msg.text || "").trim();
-  const first = raw ? raw.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
-  const cmd = BUTTON_CMDS[raw] || first;
-  return ["/ping","/status","/cancel","/tokens"].includes(cmd) ? cmd : null;
+  if (BUTTON_CMDS[raw]) return BUTTON_CMDS[raw];
+  const m = raw.match(/^\/(ping|status|cancel|tokens)(?:@([A-Za-z0-9_]+))?(?:\s|$)/);
+  if (!m) return null;
+  if (m[2] && env && env.BOT_USERNAME &&
+      m[2].toLowerCase() !== String(env.BOT_USERNAME).replace(/^@/, "").toLowerCase())
+    return null; // addressed to another bot
+  return "/" + m[1];
+}
+function isPrivateOwner(msg, env) {
+  return !!(msg && msg.chat && msg.from &&
+    String(msg.from.id) === String(env.ALLOWED_USER_ID) &&
+    String(msg.chat.id) === String(msg.from.id) &&
+    (!msg.chat.type || msg.chat.type === "private"));
 }
 // Local commands are handled by the bridge itself in BOTH modes. They must
 // never enter the D1/local queue, show typing/status, or send a wake email:
 // pressing ping/status/tokens/cancel is a bridge health check, not a model turn.
-async function cancelRequested(env) {
+async function cancelGeneration(env) {
+  // cancel_requested stores the tombstone message_id (generation), not a
+  // timestamp: claimed work newer than the generation is NOT cancelled.
   try {
     const r = await env.DB.prepare("SELECT v FROM meta WHERE k='cancel_requested'").first();
-    return !!(r && Number(r.v) > 0);
-  } catch (e) { return false; }
+    return r ? Number(r.v) || 0 : 0;
+  } catch (e) { return 0; }
+}
+async function cancelRequested(env) { return (await cancelGeneration(env)) > 0; }
+async function effectiveClaimed(env, now) {
+  let claimed = Number(await getMeta(env, "unanswered_claimed")) || 0;
+  let claimedAt = Number(await getMeta(env, "unanswered_claimed_at")) || 0;
+  const maxId = Number(await getMeta(env, "unanswered_claimed_max_id")) || 0;
+  const gen = await cancelGeneration(env);
+  if (claimed > 0 && claimedAt && now - claimedAt > CLAIMED_TTL) claimed = 0;
+  if (claimed > 0 && gen > 0 && maxId > 0 && maxId <= gen) claimed = 0;
+  return { claimed, claimedAt, maxId, gen };
 }
 
 async function cancelBeforeMessageId(env) {
@@ -370,11 +432,16 @@ async function cancelBeforeMessageId(env) {
   } catch (e) { return 0; }
 }
 async function setCancelBeforeMessageId(env, value) {
-  const next = Math.max(await cancelBeforeMessageId(env), Number(value) || 0);
-  if (next > 0) await env.DB.prepare(
-    "INSERT INTO meta(k,v) VALUES('cancel_before_message_id',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
-  ).bind(String(next)).run();
-  return next;
+  const v = Math.max(0, Math.floor(Number(value) || 0));
+  if (v > 0) {
+    // Monotonic CAS in SQL: concurrent writers can never lower it.
+    await env.DB.prepare(
+      "INSERT INTO meta(k,v) VALUES('cancel_before_message_id',?) " +
+      "ON CONFLICT(k) DO UPDATE SET v=CAST(MAX(CAST(meta.v AS INTEGER), CAST(excluded.v AS INTEGER)) AS TEXT)"
+    ).bind(String(v)).run();
+    await setMeta(env, "cancel_before_at", Math.floor(Date.now() / 1000));
+  }
+  return cancelBeforeMessageId(env);
 }
 function expectedWebhookUrl(env, origin) {
   const base = env.WORKER_URL ? env.WORKER_URL.replace(/\/+$/, "") : origin;
@@ -409,7 +476,7 @@ async function ensureBotMenu(env) {
     for (const scope of [{ type: "default" }, { type: "all_private_chats" }]) {
       const out = await tg(env, "setMyCommands",
         { commands: BOT_COMMANDS, scope });
-      if (!out.ok) return `fail:${String(out.description || "setMyCommands").slice(0, 100)}`;
+      if (!out.ok) return `fail:${safeErr(out.description || "setMyCommands", "setMyCommands")}`;
     }
     if (env.ALLOWED_USER_ID)
       await tg(env, "setChatMenuButton",
@@ -420,10 +487,10 @@ async function ensureBotMenu(env) {
     const names = ((got && got.result) || []).map((c) => c.command);
     return names.join(",") === "ping,status,tokens,cancel"
       ? `ok:${names.join(",")}` : `fail:verify:${names.join(",")}`;
-  } catch (e) { return `fail:${String(e).slice(0, 100)}`; }
+  } catch (e) { return `fail:${safeErr(e, "menu")}`; }
 }
 
-async function armWebhookExact(env, origin) {
+async function armWebhookExact(env, origin, opts = {}) {
   const want = expectedWebhookUrl(env, origin);
   if (!want) return "fail:no-worker-url";
   if (!env.WEBHOOK_SECRET) return "fail:no-webhook-secret";
@@ -434,11 +501,17 @@ async function armWebhookExact(env, origin) {
     if (!r || r.url !== want) drift.push("url");
     if (!r || !Array.isArray(r.allowed_updates) || r.allowed_updates.length !== 1 || r.allowed_updates[0] !== "message") drift.push("allowed_updates");
   } catch (e) { drift.push("info"); }
+  if (!opts.force) {
+    // Race guard: listener may have revived while we checked drift.
+    const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
+    if (poll && Math.floor(Date.now() / 1000) - Number(poll.v) < AWAKE_WINDOW)
+      return "awake-no-arm";
+  }
   const out = await tg(env, "setWebhook", {
     url: want, secret_token: env.WEBHOOK_SECRET,
     allowed_updates: ["message"], drop_pending_updates: false,
   });
-  if (!out.ok) return `fail:${String(out.description || "setWebhook").slice(0, 120)}`;
+  if (!out.ok) return `fail:${safeErr(out.description || "setWebhook", "setWebhook")}`;
   const menu = await ensureBotMenu(env);
   return (drift.length ? `repaired:${drift.join("+")}+secret` : "armed-always:exact+secret-refreshed") + `;menu=${menu}`;
 }
@@ -456,11 +529,11 @@ async function handleLocalCommand(env, msg, cmd) {
     let webhookText = "نامشخص";
     try {
       const info = await tg(env, "getWebhookInfo", {});
-      if (info && info.ok) webhookText = webhookExact(info, env) ? "True" : "False";
+      if (info && info.ok) webhookText = webhookExact(info, env, env.WORKER_URL) ? "True" : "False";
     } catch (e) {}
     reply = "📊 وضعیت پل\n" +
       `شنونده: ${awake ? "فعال" : "خواب"} (آخرین ضربان ${ageText} پیش)\n` +
-      "صف محلی: نامشخص | claimed: نامشخص | تایپینگ: نامشخص\n" +
+      `صف محلی: نامشخص | claimed: ${(await effectiveClaimed(env, now)).claimed} | تایپینگ: نامشخص\n` +
       `pending ابری: ${n.c} | وب‌هوک مسلح: ${webhookText} | سن ضربان: ${ageText}\n` +
       "برای امنیت، فقط پیام‌های همین گفت‌وگو پردازش می‌شوند.";
   } else if (cmd === "/tokens") {
@@ -479,27 +552,55 @@ async function handleLocalCommand(env, msg, cmd) {
           ? `مصرف اضافه: ${snap.extra_used_pct}٪ استفاده شده` +
             (snap.extra_remaining_billions !== undefined ? `، ${snap.extra_remaining_billions} میلیارد توکن مانده` : "") + "\n"
           : "") +
-        `خوابم؛ این آخرین مقدار ذخیره‌شده است (${mins} دقیقه پیش). مدل بیدار نشد.`;
+        `${awake ? "بیدارم" : "خوابم"}؛ این آخرین مقدار ذخیره‌شده است (${mins} دقیقه پیش)${mins > 360 ? " و کهنه/منقضی است" : ""}. مدل بیدار نشد.`;
     } else {
       reply = "🪙 مصرف میوز\nهنوز مقدار ذخیره‌شده‌ای ندارم؛ مدل بیدار نشد.";
     }
   } else {
+    const tombstoneWanted = Math.floor(Number(msg.message_id) || 0);
     const rows = await env.DB.prepare(
-      "SELECT id,status_message_id FROM queue WHERE done=0 AND chat_id=?").bind(msg.chat.id).all();
+      "SELECT id,status_message_id,message_id FROM queue WHERE done=0 AND chat_id=? AND message_id IS NOT NULL AND message_id < ?")
+      .bind(msg.chat.id, tombstoneWanted).all();
     const pending = rows.results || [];
-    for (const r of pending) {
-      if (r.status_message_id)
+    // Atomic batch: tombstone (monotonic) + queue cancel + generation.
+    // A row inserted concurrently with message_id < tombstone is caught
+    // by the UPDATE; its status bubble is cleared in the sweep below.
+    const batch = [
+      env.DB.prepare(
+        "INSERT INTO meta(k,v) VALUES('cancel_before_message_id',?) " +
+        "ON CONFLICT(k) DO UPDATE SET v=CAST(MAX(CAST(meta.v AS INTEGER), CAST(excluded.v AS INTEGER)) AS TEXT)")
+        .bind(String(tombstoneWanted)),
+      env.DB.prepare(
+        "UPDATE queue SET done=1, acked_at=COALESCE(acked_at,?) WHERE done=0 AND chat_id=? AND message_id IS NOT NULL AND message_id < ?")
+        .bind(now, msg.chat.id, tombstoneWanted),
+      env.DB.prepare(
+        "INSERT INTO meta(k,v) VALUES('cancel_requested',?) " +
+        "ON CONFLICT(k) DO UPDATE SET v=CAST(MAX(CAST(meta.v AS INTEGER), CAST(excluded.v AS INTEGER)) AS TEXT)")
+        .bind(String(tombstoneWanted)),
+      env.DB.prepare(
+        "INSERT INTO meta(k,v) VALUES('cancel_requested_at',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+        .bind(String(now)),
+      env.DB.prepare(
+        "INSERT INTO meta(k,v) VALUES('cancel_before_at',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+        .bind(String(now)),
+    ];
+    const results = await env.DB.batch(batch);
+    const cancelledCount = (results[1] && results[1].meta && results[1].meta.changes) || 0;
+    const tombstone = await cancelBeforeMessageId(env);
+    // Delete status bubbles of actually-cancelled rows only; a preserved
+    // newer row keeps its status. Then clear status_message_id.
+    try {
+      const dead = await env.DB.prepare(
+        "SELECT id,status_message_id FROM queue WHERE done=1 AND chat_id=? AND message_id IS NOT NULL AND message_id < ? AND status_message_id IS NOT NULL")
+        .bind(msg.chat.id, tombstone).all();
+      for (const r of dead.results || []) {
         await tg(env, "deleteMessage", { chat_id: msg.chat.id, message_id: r.status_message_id }).catch(() => {});
-    }
-    const tombstone = await setCancelBeforeMessageId(env, msg.message_id);
-    if (pending.length)
-      await env.DB.prepare("UPDATE queue SET done=1, acked_at=? WHERE done=0 AND chat_id=? AND (message_id IS NULL OR message_id < ?)").bind(now, msg.chat.id, tombstone).run();
-    await env.DB.prepare(
-      "INSERT INTO meta(k,v) VALUES('cancel_requested',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
-    ).bind(String(now)).run();
+        await env.DB.prepare("UPDATE queue SET status_message_id=NULL WHERE id=?").bind(r.id).run();
+      }
+    } catch (e) {}
     await resetWakeBackoff(env);
-    reply = pending.length
-      ? `لغو شد؛ ${pending.length} پیام صف خواب کنار گذاشته شد و لغو کار محلی هم ثبت شد. مدل بیدار نشد.`
+    reply = cancelledCount
+      ? `لغو شد؛ ${cancelledCount} پیام صف خواب کنار گذاشته شد و لغو کار محلی هم ثبت شد. مدل بیدار نشد.`
       : "درخواست لغو ثبت شد؛ اگر کاری در صف محلی باشد کنار گذاشته می‌شود. مدل بیدار نشد.";
   }
   await tg(env, "sendMessage", { chat_id: msg.chat.id, text: reply, reply_markup: BUTTONS }).catch(() => {});
@@ -512,20 +613,43 @@ export default {
     await ensureSchema(env);
 
     if (url.pathname === "/health") {
-      const n = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
+      // Public health is minimal: no cron/arm/cancel/tombstone/token
+      // existence, no counts. Full health needs the queue secret
+      // (listener/hook already send it).
+      if (!(await hasValidQueueSecret(req, env)))
+        return Response.json({ ok: true });
+      const n = await env.DB.prepare("SELECT COUNT(*) c, MIN(ts) oldest FROM queue WHERE done=0").first();
       const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
-      const claimedMeta = await env.DB.prepare("SELECT v FROM meta WHERE k='unanswered_claimed'").first();
       const now = Math.floor(Date.now() / 1000);
       const cronMeta = {};
       try {
         const rows = await env.DB.prepare(
-          "SELECT k,v FROM meta WHERE k IN ('cron_last_tick','cron_heartbeat_age','cron_arm','cron_wake','unanswered_claimed_at')").all();
+          "SELECT k,v FROM meta WHERE k IN ('cron_last_tick','cron_heartbeat_age','cron_arm','cron_wake','unanswered_claimed_at','last_wake','usage_snapshot','arm_state')").all();
         for (const r of rows.results || []) cronMeta[r.k] = r.v;
       } catch (e) {}
-      const claimedAt = Number(cronMeta.unanswered_claimed_at) || 0;
+      const eff = await effectiveClaimed(env, now);
+      const claimedAt = eff.claimedAt;
       const wakeState = await readWakeState(env);
       const heartbeatAge = poll ? now - Number(poll.v) : null;
-      return Response.json({ ok: true, pending: n.c, unanswered_claimed: claimedMeta ? Number(claimedMeta.v) || 0 : 0,
+      const cronTick = Number(cronMeta.cron_last_tick) || 0;
+      let usageAge = null;
+      try { const u = JSON.parse(cronMeta.usage_snapshot || "null");
+            if (u && u.ts) usageAge = now - Number(u.ts); } catch (e) {}
+      let webhookInfo = null;
+      try {
+        const info = await tg(env, "getWebhookInfo", {});
+        const r = (info && info.result) || {};
+        webhookInfo = { ok: !!(info && info.ok), url: r.url || "",
+          allowed_updates: r.allowed_updates || [],
+          exact: webhookExact(info, env, url.origin),
+          pending_update_count: r.pending_update_count || 0,
+          last_error_date: r.last_error_date || null };
+      } catch (e) { webhookInfo = { ok: false }; }
+      return Response.json({ ok: true, version: "1.5.0", pending: n.c,
+        oldest_pending_age_secs: n.oldest ? now - Number(n.oldest) : null,
+        unanswered_claimed: eff.claimed,
+        unanswered_claimed_raw: Number(await getMeta(env, "unanswered_claimed")) || 0,
+        unanswered_claimed_max_id: eff.maxId || null,
         unanswered_claimed_at: claimedAt || null,
         unanswered_claimed_age_secs: claimedAt ? now - claimedAt : null,
         unanswered_claimed_ttl_secs: CLAIMED_TTL,
@@ -537,8 +661,24 @@ export default {
           max_per_hour: WAKE_MAX_PER_HOUR, backoff_secs: WAKE_BACKOFF,
         } : { attempts: 0, last_at: null, next_at: null, reason: null,
               window_count: 0, max_per_hour: WAKE_MAX_PER_HOUR, backoff_secs: WAKE_BACKOFF },
-        cancel_requested: await cancelRequested(env), cancel_before_message_id: await cancelBeforeMessageId(env), cron: cronMeta,
+        cancel_requested: eff.gen > 0, cancel_generation: eff.gen || null,
+        cancel_before_message_id: await cancelBeforeMessageId(env),
+        cron: { cron_last_tick: cronMeta.cron_last_tick || null,
+                cron_heartbeat_age: cronMeta.cron_heartbeat_age || null,
+                cron_arm: cronMeta.cron_arm || null,
+                cron_wake: cronMeta.cron_wake || null },
         cron_arm: cronMeta.cron_arm || null, cron_wake: cronMeta.cron_wake || null,
+        cron_age_secs: cronTick ? now - cronTick : null,
+        cron_stale: !cronTick || now - cronTick > 180,
+        arm_state: (() => { try { return JSON.parse(cronMeta.arm_state || "null"); } catch (e) { return null; } })(),
+        last_wake: Number(cronMeta.last_wake) || null,
+        last_wake_age_secs: cronMeta.last_wake ? now - Number(cronMeta.last_wake) : null,
+        usage_snapshot_age_secs: usageAge,
+        webhook: webhookInfo,
+        config: { bot_token: !!env.BOT_TOKEN, webhook_secret: !!env.WEBHOOK_SECRET,
+                  queue_secret: !!env.QUEUE_SECRET, gmail_password: !!env.GMAIL_APP_PASSWORD,
+                  allowed_user_id: !!env.ALLOWED_USER_ID, worker_url: !!env.WORKER_URL,
+                  wake_email: !!env.WAKE_EMAIL, from_email: !!env.FROM_EMAIL },
         last_poll_age_secs: heartbeatAge,
         commands: await (async () => { try {
           const g = await tg(env, "getMyCommands",
@@ -546,8 +686,7 @@ export default {
           return ((g && g.result) || []).map((c) => c.command);
         } catch (e) { return null; } })(),
         awake: !!(poll && heartbeatAge < AWAKE_WINDOW),
-        asleep: heartbeatAge === null || heartbeatAge >= SLEEP_AFTER,
-        has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
+        asleep: heartbeatAge === null || heartbeatAge >= SLEEP_AFTER });
     }
 
     if (url.pathname === "/heartbeat" && req.method === "POST") {
@@ -557,6 +696,8 @@ export default {
       const body = await req.json().catch(() => null);
       const unanswered = body && Number.isInteger(body.unanswered_claimed)
         ? Math.max(0, Math.min(1000, body.unanswered_claimed)) : null;
+      const claimedMax = body && Number.isInteger(body.unanswered_claimed_max_id)
+        ? Math.max(0, body.unanswered_claimed_max_id) : null;
       const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
       if (!poll || now - Number(poll.v) >= 15)
         await env.DB.prepare(
@@ -573,26 +714,50 @@ export default {
           const ws = await readWakeState(env);
           if (ws && ws.attempts > 0)
             await writeWakeState(env, { ...ws, attempts: 0, next_at: 0 });
-        } else if (await getMeta(env, "unanswered_claimed_at") !== null) {
-          await deleteMeta(env, ["unanswered_claimed_at"]);
+        } else {
+          await deleteMeta(env, ["unanswered_claimed_at", "unanswered_claimed_max_id"]);
+          await resetWakeBackoff(env); // zero work resets backoff
         }
+        if (claimedMax !== null && unanswered > 0)
+          await setMeta(env, "unanswered_claimed_max_id", claimedMax);
       }
       const tombstone = body && Number.isInteger(body.cancel_before_message_id)
         ? await setCancelBeforeMessageId(env, body.cancel_before_message_id)
         : await cancelBeforeMessageId(env);
-      return Response.json({ ok: true, awake: true, unanswered_claimed: unanswered, cancel_requested: await cancelRequested(env), cancel_before_message_id: tombstone });
+      return Response.json({ ok: true, awake: true, unanswered_claimed: unanswered, cancel_requested: (await cancelGeneration(env)) > 0, cancel_generation: await cancelGeneration(env), cancel_before_message_id: tombstone });
     }
 
     if (url.pathname === "/cancel-ack" && req.method === "POST") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM meta WHERE k='cancel_requested'"),
-        env.DB.prepare("INSERT INTO meta(k,v) VALUES('unanswered_claimed','0') ON CONFLICT(k) DO UPDATE SET v='0'"),
-        env.DB.prepare("DELETE FROM meta WHERE k='unanswered_claimed_at'"),
-        env.DB.prepare("DELETE FROM meta WHERE k='wake_backoff_state'"),
-      ]);
-      return Response.json({ ok: true, cancel_requested: false, unanswered_claimed: 0, cancel_before_message_id: await cancelBeforeMessageId(env) });
+      const body = await req.json().catch(() => null);
+      const ackGen = body && Number.isInteger(body.cancel_generation)
+        ? body.cancel_generation
+        : (body && Number.isInteger(body.cancel_before_message_id)
+            ? body.cancel_before_message_id : 0);
+      const gen = await cancelGeneration(env);
+      // Only clear a generation the listener actually applied; a newer
+      // claimed batch / newer cancel must not be suppressed by a stale ack.
+      if (ackGen > 0 && gen > 0 && gen <= ackGen) {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM meta WHERE k='cancel_requested' AND CAST(v AS INTEGER) <= ?").bind(ackGen),
+          env.DB.prepare("DELETE FROM meta WHERE k='cancel_requested_at'"),
+        ]);
+        const eff = await effectiveClaimed(env, Math.floor(Date.now() / 1000));
+        if (!eff.claimed) {
+          await env.DB.batch([
+            env.DB.prepare("INSERT INTO meta(k,v) VALUES('unanswered_claimed','0') ON CONFLICT(k) DO UPDATE SET v='0'"),
+            env.DB.prepare("DELETE FROM meta WHERE k='unanswered_claimed_at'"),
+            env.DB.prepare("DELETE FROM meta WHERE k='unanswered_claimed_max_id'"),
+            env.DB.prepare("DELETE FROM meta WHERE k='wake_backoff_state'"),
+          ]);
+        }
+      }
+      const eff2 = await effectiveClaimed(env, Math.floor(Date.now() / 1000));
+      return Response.json({ ok: true, cancel_requested: eff2.gen > 0,
+        cancel_generation: eff2.gen || null,
+        unanswered_claimed: eff2.claimed,
+        cancel_before_message_id: await cancelBeforeMessageId(env) });
     }
 
     if (url.pathname === "/cancel-tombstone" && req.method === "POST") {
@@ -613,7 +778,11 @@ export default {
         reset_text: typeof (body && body.reset_text) === "string" ? body.reset_text.slice(0, 80) : undefined,
         extra_used_pct: num(body && body.extra_used_pct),
         extra_remaining_billions: num(body && body.extra_remaining_billions) };
-      if (snap.weekly_used_pct === undefined)
+      const inRange = (v, lo, hi) => v === undefined || (v >= lo && v <= hi);
+      if (snap.weekly_used_pct === undefined ||
+          !inRange(snap.weekly_used_pct, 0, 100) ||
+          !inRange(snap.extra_used_pct, 0, 100) ||
+          !inRange(snap.extra_remaining_billions, 0, 100000))
         return Response.json({ ok: false, error: "bad snapshot" }, { status: 400 });
       await env.DB.prepare(
         "INSERT INTO meta(k,v) VALUES('usage_snapshot',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
@@ -644,7 +813,7 @@ export default {
     if (url.pathname === "/setup" && req.method === "POST") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
-      const arm = await armWebhookExact(env, url.origin);
+      const arm = await armWebhookExact(env, url.origin, { force: true });
       return Response.json({ setWebhook: !arm.startsWith("fail:"), arm, description: arm.startsWith("fail:") ? arm.slice(5) : null });
     }
 
@@ -654,22 +823,42 @@ export default {
       const upd = await req.json().catch(() => null);
       const msg = upd && upd.message;
       if (!msg || !msg.from) return Response.json({ ok: true, ignored: "no-message" });
-      if (String(msg.from.id) !== String(env.ALLOWED_USER_ID))
-        return Response.json({ ok: true, ignored: "not-allowlisted" });
-      const cmd = localCommand(msg);
-      if (cmd) return handleLocalCommand(env, msg, cmd);
+      if (!isPrivateOwner(msg, env))
+        return Response.json({ ok: true, ignored: "not-private-owner" });
+      const cmd = localCommand(msg, env);
+      if (cmd) {
+        if (Number.isInteger(upd.update_id)) {
+          const seen = await env.DB.prepare(
+            "INSERT OR IGNORE INTO local_commands(update_id,ts) VALUES(?,?)")
+            .bind(upd.update_id, Math.floor(Date.now() / 1000)).run();
+          if (!seen.meta || !seen.meta.changes)
+            return Response.json({ ok: true, ignored: "duplicate-command" });
+        }
+        try { return await handleLocalCommand(env, msg, cmd); }
+        catch (e) {
+          if (Number.isInteger(upd.update_id))
+            await env.DB.prepare("DELETE FROM local_commands WHERE update_id=?")
+              .bind(upd.update_id).run().catch(() => {});
+          throw e;
+        }
+      }
       if (msg.message_id && msg.message_id < await cancelBeforeMessageId(env))
         return Response.json({ ok: true, ignored: "cancelled-before" });
       let attachment = null, fileId = null, fileName = null, fileSize = null;
-      for (const f of ["document", "photo", "video", "audio", "voice", "animation", "video_note"]) {
+      for (const f of ["document", "photo", "video", "audio", "voice", "animation", "video_note", "sticker"]) {
         if (msg[f]) {
-          const a = f === "photo" ? msg[f][msg[f].length - 1] : msg[f];
-          attachment = f; fileId = a.file_id; fileName = a.file_name || null;
+          const a = f === "photo"
+            ? (Array.isArray(msg[f]) && msg[f].length ? msg[f][msg[f].length - 1] : null)
+            : msg[f];
+          if (!a || typeof a !== "object") { attachment = f; break; }
+          attachment = f; fileId = a.file_id || null; fileName = a.file_name || null;
           fileSize = a.file_size || null;
           break;
         }
       }
-      const text = msg.text || msg.caption || "";
+      let text = msg.text || msg.caption || "";
+      if (attachment === "sticker" && !text)
+        text = "[استیکر]" + (msg.sticker && msg.sticker.emoji ? " " + msg.sticker.emoji : "");
       if (!text && !attachment)
         return Response.json({ ok: true, ignored: "empty-or-service" });
       const inserted = await env.DB.prepare(
@@ -678,8 +867,30 @@ export default {
       ).bind(upd.update_id, msg.message_id, msg.chat.id, msg.from.id, msg.from.username || null,
              text, attachment, fileId, fileName, fileSize,
              msg.date || Math.floor(Date.now() / 1000)).run();
-      if (!inserted.meta || !inserted.meta.changes)
+      if (!inserted.meta || !inserted.meta.changes) {
+        // Redelivery of a still-pending row: retry status/wake (capped
+        // by wakeEmail backoff) instead of silently dropping it.
+        const row = await env.DB.prepare(
+          "SELECT done,status_message_id FROM queue WHERE update_id=?")
+          .bind(upd.update_id).first();
+        if (row && !row.done) {
+          if (!row.status_message_id) {
+            const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
+              text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: BUTTONS });
+            const sid = st && st.result && st.result.message_id;
+            if (sid) await env.DB.prepare(
+              "UPDATE queue SET status_message_id=? WHERE update_id=? AND status_message_id IS NULL")
+              .bind(sid, upd.update_id).run();
+          }
+          const pc = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
+          const eff = await effectiveClaimed(env, Math.floor(Date.now() / 1000));
+          const wake = await wakeEmail(env, {
+            reason: eff.claimed > 0 ? "pending+claimed" : "pending",
+            pending: pc ? Number(pc.c) || 1 : 1, unansweredClaimed: eff.claimed });
+          return Response.json({ ok: true, ignored: "duplicate-pending", wake });
+        }
         return Response.json({ ok: true, ignored: "duplicate" });
+      }
       // Instant live-status message (Telegram has no custom status text;
       // an editable message is the closest equivalent). The agent edits
       // it at milestones and deletes it when the reply is sent.
@@ -690,11 +901,14 @@ export default {
       // not stack stale statuses in the chat.
       try {
         const olds = await env.DB.prepare(
-          "SELECT status_message_id FROM queue WHERE done=0 AND chat_id=? AND status_message_id IS NOT NULL AND update_id<>?"
+          "SELECT id,status_message_id FROM queue WHERE done=0 AND chat_id=? AND status_message_id IS NOT NULL AND update_id<>?"
         ).bind(msg.chat.id, upd.update_id).all();
-        for (const o of olds.results || [])
+        for (const o of olds.results || []) {
           await tg(env, "deleteMessage",
             { chat_id: msg.chat.id, message_id: o.status_message_id }).catch(() => {});
+          await env.DB.prepare("UPDATE queue SET status_message_id=NULL WHERE id=?")
+            .bind(o.id).run();
+        }
       } catch (e) {}
       try {
         // Neutral wording, same as awake mode: this webhook can also fire
@@ -720,7 +934,7 @@ export default {
       try {
         const pc = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
         if (pc) pendingNow = Number(pc.c) || 1;
-        claimedNow = Number(await getMeta(env, "unanswered_claimed")) || 0;
+        claimedNow = (await effectiveClaimed(env, Math.floor(Date.now() / 1000))).claimed;
       } catch (e) {}
       const wake = await wakeEmail(env, {
         reason: claimedNow > 0 ? "pending+claimed" : "pending",
@@ -732,7 +946,6 @@ export default {
     if (url.pathname === "/test-wake" && req.method === "POST") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
-      await env.DB.prepare("DELETE FROM meta WHERE k='last_wake'").run();
       // Default respects the awake check (returns "awake-no-email" and sends
       // nothing while Muse is polling); ?force=1 sends a real test email.
       return Response.json({ wake: await wakeEmail(env, url.searchParams.get("force") === "1") });
@@ -741,22 +954,34 @@ export default {
     if (url.pathname === "/queue" && req.method === "GET") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
+      const afterId = Math.max(0, Math.floor(Number(url.searchParams.get("after_id")) || 0));
+      const limit = Math.max(1, Math.min(200,
+        Math.floor(Number(url.searchParams.get("limit")) || 50)));
       const { results } = await env.DB.prepare(
-        "SELECT * FROM queue WHERE done=0 ORDER BY id LIMIT 50").all();
-      return Response.json({ ok: true, items: results });
+        "SELECT * FROM queue WHERE done=0 AND id > ? ORDER BY id LIMIT ?")
+        .bind(afterId, limit + 1).all();
+      const items = (results || []).slice(0, limit);
+      return Response.json({ ok: true, items,
+        next_after_id: items.length ? items[items.length - 1].id : afterId,
+        has_more: (results || []).length > limit });
     }
 
     if (url.pathname === "/queue/ack" && req.method === "POST") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const body = await req.json().catch(() => ({}));
-      const ids = body && Array.isArray(body.ids)
-        ? body.ids.filter((id) => Number.isInteger(id) && id > 0)
-        : [];
-      if (ids.length)
-        await env.DB.batch(ids.map((id) =>
-          env.DB.prepare("UPDATE queue SET done=1, acked_at=? WHERE id=?").bind(Math.floor(Date.now()/1000), id)));
-      return Response.json({ ok: true, acked: ids.length });
+      const ids = [...new Set(body && Array.isArray(body.ids)
+        ? body.ids.filter((id) => Number.isInteger(id) && id > 0) : [])].slice(0, 200);
+      let acked = 0;
+      if (ids.length) {
+        const nowAck = Math.floor(Date.now() / 1000);
+        const res = await env.DB.batch(ids.map((id) =>
+          env.DB.prepare(
+            "UPDATE queue SET done=1, acked_at=COALESCE(acked_at,?) WHERE id=? AND done=0")
+            .bind(nowAck, id)));
+        acked = res.reduce((a, r) => a + ((r.meta && r.meta.changes) || 0), 0);
+      }
+      return Response.json({ ok: true, acked, requested: ids.length });
     }
 
     return new Response("not found", { status: 404 });
@@ -777,9 +1002,39 @@ export default {
     const heartbeatAge = poll ? now - Number(poll.v) : null;
     const asleep = heartbeatAge === null || heartbeatAge >= SLEEP_AFTER;
     let arm = asleep ? "pending" : "awake-no-arm";
+    if (!asleep && heartbeatAge !== null && heartbeatAge < AWAKE_WINDOW) {
+      // Awake reclaim: a webhook armed during a transition must not
+      // keep stealing updates from the polling listener (409 loop).
+      try {
+        const info = await tg(env, "getWebhookInfo", {});
+        if (webhookExact(info, env)) {
+          const del = await tg(env, "deleteWebhook", { drop_pending_updates: false });
+          arm = del && del.ok ? "awake-reclaimed" : `fail:${safeErr(del && del.description, "deleteWebhook")}`;
+        }
+      } catch (e) { arm = `fail:${safeErr(e, "reclaim")}`; }
+    }
     if (asleep) {
-      try { arm = await armWebhookExact(env); }
-      catch (e) { arm = `fail:${String(e && e.message || e).slice(0, 120)}`; }
+      // Arm-failure backoff + alert state: repeated setWebhook failures
+      // back off 1/2/4/8/15min instead of hammering every tick; the
+      // failure stays visible in auth health (arm_state/alert).
+      let armState = null;
+      try { armState = JSON.parse((await getMeta(env, "arm_state")) || "null"); } catch (e) {}
+      if (armState && armState.next_at && now < armState.next_at) {
+        arm = `backoff-until:${armState.next_at}`;
+      } else {
+        try { arm = await armWebhookExact(env); }
+        catch (e) { arm = `fail:${safeErr(e, "arm")}`; }
+        try {
+          if (arm.startsWith("fail:")) {
+            const attempts = ((armState && armState.attempts) || 0) + 1;
+            const gap = WAKE_BACKOFF[Math.min(attempts - 1, WAKE_BACKOFF.length - 1)];
+            await setMeta(env, "arm_state", JSON.stringify(
+              { attempts, last_at: now, next_at: now + gap, alert: arm }));
+          } else if (armState) {
+            await deleteMeta(env, ["arm_state"]);
+          }
+        } catch (e) {}
+      }
     }
     // Record every tick so a silent cron/arm failure is diagnosable
     // from /health instead of invisible (live incident: no queue row,
@@ -810,7 +1065,8 @@ export default {
         const pending = n ? Number(n.c) || 0 : 0;
         let claimed = Number(await getMeta(env, "unanswered_claimed")) || 0;
         let claimedAt = Number(await getMeta(env, "unanswered_claimed_at")) || 0;
-        const cancelled = await cancelRequested(env);
+        const effCron = await effectiveClaimed(env, now);
+        const cancelled = effCron.gen > 0 && effCron.maxId > 0 && effCron.maxId <= effCron.gen;
         if (claimed > 0 && !claimedAt) {
           // Legacy count with no timestamp: it was reported at or
           // before the last heartbeat, so that is its TTL origin.
@@ -824,8 +1080,9 @@ export default {
           await deleteMeta(env, ["unanswered_claimed_at"]);
           if (!pending) await resetWakeBackoff(env);
         }
-        const claimedWork = claimed > 0 && !cancelled;
-        if (cancelled && !pending) {
+        claimed = effCron.claimed;
+        const claimedWork = claimed > 0;
+        if (cancelled && !pending && !claimedWork) {
           if (claimed > 0) cronWake = "cancelled-claimed";
           await resetWakeBackoff(env);
         } else if (pending > 0 || claimedWork) {
@@ -850,7 +1107,7 @@ export default {
           await resetWakeBackoff(env);
         }
       } catch (e) {
-        cronWake = `fail:${String(e && e.message || e).slice(0, 120)}`;
+        cronWake = `fail:${safeErr(e, "cron")}`;
       }
     }
     try { await setMeta(env, "cron_wake", cronWake); } catch (e) {}
@@ -863,10 +1120,10 @@ export default {
     // the fallback await is only for runtimes without ctx.waitUntil.
     const typingTask = (async () => {
       try {
-        const pending = await env.DB.prepare(
-          "SELECT update_id, chat_id, ts FROM queue WHERE done=0 ORDER BY id DESC LIMIT 1"
-        ).first();
         const now0 = Math.floor(Date.now() / 1000);
+        const pending = await env.DB.prepare(
+          "SELECT update_id, chat_id, ts FROM queue WHERE done=0 AND ts > ? ORDER BY ts DESC, id DESC LIMIT 1"
+        ).bind(now0 - 900).first();
         const age = pending ? now0 - Number(pending.ts) : 900;
         if (pending && age < 900)
           await typingLoop(env, pending.chat_id, pending.update_id,
