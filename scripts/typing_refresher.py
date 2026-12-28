@@ -80,13 +80,15 @@ def message_replied(message_id):
         for line in open(REPLIED_PATH):
             if not line.strip():
                 continue
-            rec = json.loads(line)
+            try: rec = json.loads(line)
+            except Exception: continue
+            if not isinstance(rec,dict): continue
             key = str(rec.get("for"))
             if key == "__compacted_through__":
                 if int(base) <= int(rec.get("through") or 0):
                     return True
-            elif key.removesuffix("-file") == base:
-                return True
+            elif key == base:
+                return True  # exact final only; lone -file is not final
     except Exception:
         pass
     return False
@@ -138,7 +140,7 @@ def main():
             log("typing expired; refresher exits")
             return 0
         chat_id = info.get("chat_id")
-        if ALLOWED and str(chat_id) != str(ALLOWED):
+        if not ALLOWED or str(chat_id) != str(ALLOWED):
             log("typing chat is not the owner; refresher exits")
             return 0  # never type anywhere but the owner's chat
         key = (str(chat_id), str(info.get("message_id")))
