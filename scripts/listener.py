@@ -324,9 +324,19 @@ def _read_replied(path):
     except Exception: pass
     return replied,through
 def _is_replied(key,replied,through):
+    # Media-final equivalence for claimed-batch accounting: a reply
+    # recorded as "<id>-file" (file+caption is the one final bubble)
+    # answers <id>, and "<id>" answers "<id>-file". Without this a
+    # media-only reply left the batch unanswered, counted in every
+    # heartbeat and requeued after the 900s lease. This helper is
+    # only used by unanswered_claimed_count/queue_claimer; the send
+    # duplicate guard (_is_done) deliberately stays exact so a file
+    # sent first/alongside can still be followed by the final text.
     key=str(key)
     if key in replied: return True
     base=key[:-5] if key.endswith("-file") else key
+    if base.isdigit() and (f"{base}-file" in replied or base in replied):
+        return True
     return base.isdigit() and int(base)<=through
 def cleanup_retention(now=None):
     """30-day retention (1.1.1): archived/cancelled batches and stale
@@ -344,7 +354,7 @@ def cleanup_retention(now=None):
             except OSError: pass
     replied_path=REPLIED_PATH
     try:
-        lock_path=os.path.join(os.path.dirname(os.path.abspath(replied_path)),"send.lock")
+        lock_path=replied_path+".lock"  # same lock send.py/send-telegram.py holds across check+send+record
         with open(lock_path,"a+") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
             records=[]; through=0
@@ -551,8 +561,15 @@ def cancel_local_work(tombstone=None):
             try: os.unlink(path)
             except OSError: pass
     if ids:
-        with open(REPLIED_PATH,"a") as f:
-            for mid in ids: f.write(json.dumps({"for":mid,"ts":int(time.time()),"cancelled":True})+"\n")
+        # Same REPLIED_PATH+".lock" as send/compaction: an unlocked
+        # append can land in the pre-compaction inode and be lost
+        # when compaction os.replace()s replied.jsonl.
+        os.makedirs(os.path.dirname(os.path.abspath(REPLIED_PATH)),exist_ok=True)
+        with open(REPLIED_PATH+".lock","a+") as _lock:
+            fcntl.flock(_lock,fcntl.LOCK_EX)
+            with open(REPLIED_PATH,"a") as f:
+                for mid in ids: f.write(json.dumps({"for":mid,"ts":int(time.time()),"cancelled":True})+"\n")
+                f.flush(); os.fsync(f.fileno())
     if ids:
         for path in (TYPING_PATH,STATUS_PATH):
             try: os.unlink(path)
@@ -673,23 +690,42 @@ def _remaining_billions(value, unit):
     if unit in ("千","k","thousand","thousands","هزار"): return value/1000000.0
     return value/1000000000.0
 def parse_usage_text(text):
-    """Parse subscription-status output in English, Chinese or Persian."""
+    """Parse subscription-status output in English, Chinese or Persian.
+
+    Line-aware (Nila fixtures): an Additional/extra line before the
+    Weekly line must not be mistaken for weekly (its "usage" word
+    matched the old bare-Usage alternative); a fullwidth colon in
+    the Chinese weekly line must not be swallowed by [^:] (it
+    captured the last digit of 40% as 0%); and a tokens-remaining
+    figure on its own line after the Additional line must still be
+    read (the old parser only looked at the Additional line)."""
     raw=text or ""
     norm=raw.translate(_FA_DIGITS)
     snap={"ts":int(time.time())}
-    m=re.search(r"(?:Usage|Weekly(?: usage)?|مصرف هفتگی|每周[^:\n]*)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%",norm,re.I)
-    if m: snap["weekly_used_pct"]=float(m.group(1))
+    lines=norm.splitlines()
+    extra_re=r"additional|extra|额外|اضافه|اعتبار"
+    for line in lines:
+        if re.search(extra_re,line,re.I): continue
+        m=re.search(r"(?:weekly(?: usage)?|مصرف هفتگی|每周[^:：\n]*?|usage)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%",line,re.I)
+        if m:
+            snap["weekly_used_pct"]=float(m.group(1)); break
     m=re.search(r"resets\s+(\w{3})\s+(\d+)\s+at\s+([0-9:]+\s*[AP]M)\s*(\S+)?",norm,re.I)
     if m:
         snap["reset_text"]=f"{m.group(2)} {_MONTHS_FA.get(m.group(1).title(),m.group(1))} ساعت {m.group(3)}"
     else:
         m=re.search(r"(?:بازنشانی|ریست)[^:\n]*[:：]\s*([^\n]+)",raw)
         if m: snap["reset_text"]=m.group(1).strip()
-    # Extra-usage segment only, so weekly % is never mistaken for extra %.
+    # Extra-usage segment: the Additional/extra line plus following
+    # lines that carry the remaining-tokens figure, so weekly % is
+    # never mistaken for extra % and a separate remaining line counts.
     seg=""
-    for line in norm.splitlines():
-        if re.search(r"additional|extra|额外|اضافه|اعتبار",line,re.I):
-            seg=line; break
+    for i,line in enumerate(lines):
+        if re.search(extra_re,line,re.I):
+            seg=line
+            for nxt in lines[i+1:i+3]:
+                if re.search(r"remaining|left|tokens?|剩余|词元|مانده|باقی|توکن",nxt,re.I) and not re.search(r"weekly|每周|هفتگی",nxt,re.I):
+                    seg+="\n"+nxt
+            break
     if not seg:
         m=re.search(r"[^\n]*(?:已使用|tokens?\s+(?:left|remaining)|توکن[^\n]*(?:مانده|باقی))[^\n]*",norm,re.I)
         seg=m.group(0) if m else ""
@@ -698,7 +734,7 @@ def parse_usage_text(text):
         if pm: snap["extra_used_pct"]=float(pm.group(1) or pm.group(2))
         rm=re.search(r"(?:剩余|remaining|left|مانده|باقی(?: مانده)?)\s*[:：]?\s*([\d,]+(?:\.\d+)?)\s*(十亿|亿|百万|千|billion|billions|million|millions|thousand|thousands|میلیارد|میلیون|هزار|B|M|K)?",seg,re.I)
         if not rm:
-            rm=re.search(r"([\d,]+(?:\.\d+)?)\s*(十亿|亿|百万|千|billion|billions|million|millions|thousand|thousands|میلیارد|میلیون|هزار|B|M|K)\s*(?:个)?\s*(?:tokens?|词元|توکن)?\s*(?:left|remaining|مانده|باقی(?: مانده)?)",seg,re.I)
+            rm=re.search(r"([\d,]+(?:\.\d+)?)\s*(十亿|亿|百万|千|billion|billions|million|millions|thousand|thousands|میلیارد|میلیون|هزار|B|M|K)?\s*(?:个)?\s*(?:tokens?|词元|توکن)?\s*(?:left|remaining|مانده|باقی(?: مانده)?)",seg,re.I)
         if rm: snap["extra_remaining_billions"]=round(_remaining_billions(_num(rm.group(1)),rm.group(2)),6)
     return snap if "weekly_used_pct" in snap else None
 
@@ -1003,7 +1039,8 @@ def _known_message_ids():
             pass
     replied, through = _read_replied(REPLIED_PATH)
     for key in replied:
-        if key.isdigit(): ids.add(int(key))
+        base=key[:-5] if key.endswith("-file") else key
+        if base.isdigit(): ids.add(int(base))
     return ids, through
 
 
