@@ -32,12 +32,18 @@ post_heartbeat() {
   local count
   count="$(HB_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}" HB_REPLIED="${REPLIED_PATH:-$BRIDGE_DIR/state/replied.jsonl}" python3 -c "
 import glob, json, os
+def _loads(s):
+    try:
+        r=json.loads(s)
+    except Exception:
+        return {}
+    return r if isinstance(r,dict) else {}
 q=os.environ['HB_Q']; replied_path=os.environ['HB_REPLIED']
 replied=set(); through=0
 try:
     for line in open(replied_path):
         if line.strip():
-            r=json.loads(line); k=str(r.get('for'))
+            r=_loads(line); k=str(r.get('for'))
             if k=='__compacted_through__': through=max(through,int(r.get('through') or 0))
             else: replied.add(k)
 except Exception: pass
@@ -45,7 +51,7 @@ terminal=set(); last={}
 try:
     for line in open(os.path.join(os.path.dirname(q),'send-attempts.jsonl')):
         if line.strip():
-            r=json.loads(line); last[str(r.get('for'))]=r.get('state')
+            r=_loads(line); last[str(r.get('for'))]=r.get('state')
 except Exception: pass
 terminal={k for k,v in last.items() if v in ('sending','ambiguous','failed-terminal')}
 count=0
@@ -53,8 +59,8 @@ for path in glob.glob(os.path.join(os.path.dirname(q),'claimed-*.jsonl')):
     ids=[]
     try:
         for line in open(path):
-            if line.strip() and json.loads(line).get('message_id') is not None:
-                ids.append(int(json.loads(line)['message_id']))
+            if line.strip() and _loads(line).get('message_id') is not None:
+                ids.append(int(_loads(line)['message_id']))
     except Exception: continue
     if not ids: continue
     newest=str(max(ids))
@@ -136,12 +142,18 @@ fi
 single_claim_gate_closed() {
   GATE_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}" GATE_REPLIED="${REPLIED_PATH:-$BRIDGE_DIR/state/replied.jsonl}" python3 -c "
 import glob, json, os, re, sys, time
+def _loads(s):
+    try:
+        r=json.loads(s)
+    except Exception:
+        return {}
+    return r if isinstance(r,dict) else {}
 q = os.environ['GATE_Q']; state = os.path.dirname(q)
 replied = {}; through = 0
 try:
     for line in open(os.environ['GATE_REPLIED']):
         if line.strip():
-            r = json.loads(line); k = str(r.get('for'))
+            r = _loads(line); k = str(r.get('for'))
             if k == '__compacted_through__':
                 through = max(through, int(r.get('through') or 0))
             else:
@@ -152,7 +164,7 @@ last = {}
 try:
     for line in open(os.path.join(state, 'send-attempts.jsonl')):
         if line.strip():
-            r = json.loads(line); last[str(r.get('for'))] = r.get('state')
+            r = _loads(line); last[str(r.get('for'))] = r.get('state')
 except Exception:
     pass
 terminal = {k for k, v in last.items() if v in ('sending', 'ambiguous', 'failed-terminal')}
@@ -162,7 +174,7 @@ for path in glob.glob(os.path.join(state, 'claimed-*.jsonl')):
     try:
         for line in open(path):
             if line.strip():
-                mid = json.loads(line).get('message_id')
+                mid = _loads(line).get('message_id')
                 if mid is not None:
                     ids.append(int(mid))
     except Exception:
@@ -206,13 +218,19 @@ for _try in $(seq 1 155); do
   [[ -s "$LOCAL_Q" ]] || break
   WAIT="$(LOCAL_Q="$LOCAL_Q" python3 -c "
 import glob, json, os, time
+def _loads(s):
+    try:
+        r=json.loads(s)
+    except Exception:
+        return {}
+    return r if isinstance(r,dict) else {}
 now = time.time()
 q = os.environ['LOCAL_Q']
 items = []
 try:
     for line in open(q):
         if line.strip():
-            items.append(json.loads(line))
+            items.append(_loads(line))
 except Exception:
     pass
 if not items:
@@ -245,6 +263,12 @@ NOW="$(date +%s)"
 # (download/transcription in flight, up to the 60s budget) exists.
 if python3 -c "
 import glob, json, os, sys, time
+def _loads(s):
+    try:
+        r=json.loads(s)
+    except Exception:
+        return {}
+    return r if isinstance(r,dict) else {}
 q = os.environ.get('QUEUE_PATH') or os.path.join(os.environ['BRIDGE_DIR'], 'state', 'queue.jsonl')
 now = time.time()
 for path in glob.glob(os.path.join(os.path.dirname(q), 'pending-*.json')):
@@ -261,8 +285,14 @@ fi
 if [[ -s "$LOCAL_Q" ]]; then
   MTIME="$(LOCAL_Q="$LOCAL_Q" python3 -c "
 import json, os
+def _loads(s):
+    try:
+        r=json.loads(s)
+    except Exception:
+        return {}
+    return r if isinstance(r,dict) else {}
 try:
-    items=[json.loads(l) for l in open(os.environ['LOCAL_Q']) if l.strip()]
+    items=[d for d in (_loads(l) for l in open(os.environ['LOCAL_Q']) if l.strip()) if d]
     print(max(float(i.get('arrived_at') or i.get('ts') or 0) for i in items))
 except Exception:
     print(0)
@@ -274,8 +304,14 @@ except Exception:
     NOW="$(date +%s)"
     MTIME2="$(LOCAL_Q="$LOCAL_Q" python3 -c "
 import json, os
+def _loads(s):
+    try:
+        r=json.loads(s)
+    except Exception:
+        return {}
+    return r if isinstance(r,dict) else {}
 try:
-    items=[json.loads(l) for l in open(os.environ['LOCAL_Q']) if l.strip()]
+    items=[d for d in (_loads(l) for l in open(os.environ['LOCAL_Q']) if l.strip()) if d]
     print(max(float(i.get('arrived_at') or i.get('ts') or 0) for i in items))
 except Exception:
     print(0)
@@ -292,12 +328,18 @@ except Exception:
     if [[ -n "$SIG" && ( "$SIG" != "$LAST" || $((NOW - LAST_TS)) -ge 900 ) ]]; then
       PAYLOAD="$(LOCAL_Q="$LOCAL_Q" SIG="$SIG" python3 -c "
 import glob, json, os
+def _loads(s):
+    try:
+        r=json.loads(s)
+    except Exception:
+        return {}
+    return r if isinstance(r,dict) else {}
 items = []
 try:
     for line in open(os.environ['LOCAL_Q']):
         line = line.strip()
         if line:
-            d = json.loads(line)
+            d = _loads(line)
             items.append({k: d.get(k) for k in ('message_id','chat_id','text','transcript','attachment','file_path','file_error','ts')})
 except Exception:
     pass
@@ -307,7 +349,7 @@ for path in glob.glob(os.path.join(os.path.dirname(os.environ['LOCAL_Q']), 'proc
     try:
         for line in open(path):
             if line.strip():
-                d = json.loads(line)
+                d = _loads(line)
                 if d.get('message_id') not in current and (d.get('text') or d.get('transcript')):
                     context.append({k: d.get(k) for k in ('message_id','text','transcript','ts')})
     except Exception:
