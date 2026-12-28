@@ -59,6 +59,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 
 # Token never appears here: it lives in Muse Secure Vault as a custom API
@@ -78,7 +79,7 @@ def _loads(line):
     """Per-line JSONL parse (1.3.1): corrupt/non-dict line -> {} so
     one bad line never hides later replied/attempts/queue rows."""
     try:
-        rec = _loads(line)
+        rec = json.loads(line)
     except Exception:
         return {}
     return rec if isinstance(rec, dict) else {}
@@ -116,6 +117,7 @@ if not ALLOWED:
 # (a reset-at-start heartbeat suppresses the wake email for a
 # transition message nobody has drained yet).
 LAST_POLL_OK = [0.0]
+HANDLING_UNTIL = [0.0]
 LISTENER_STARTED_AT = time.time()
 HANDLE_LOCK = threading.Lock()  # poll loop vs CF drain: one intake
 
@@ -154,18 +156,27 @@ def enqueue(item):
     with open(lock_path, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         # Dedupe redelivery after a crash before offset save.
-        mid = str(item.get("message_id"))
-        if mid.isdigit() and int(mid) < cancel_before_message_id():
+        raw_mid = item.get("message_id")
+        mid = str(raw_mid) if raw_mid is not None else None
+        if mid is not None and mid.isdigit() and int(mid) < cancel_before_message_id():
             log(f"cancelled-before message {mid} ignored"); return False
+        if mid is not None and mid.isdigit():
+            replied, through = _read_replied(REPLIED_PATH)
+            if _is_replied(mid, replied, through):
+                log(f"replied message {mid} not re-queued"); return False
         qdir = os.path.dirname(os.path.abspath(QUEUE_PATH))
-        for path in [QUEUE_PATH] + glob.glob(os.path.join(qdir, "claimed-*.jsonl")):
-            try:
-                for line in open(path):
-                    if line.strip() and str(_loads(line).get("message_id")) == mid:
-                        log(f"duplicate message {mid} ignored")
-                        return False
-            except Exception:
-                pass
+        if mid is not None:
+            for path in ([QUEUE_PATH] + glob.glob(os.path.join(qdir, "claimed-*.jsonl"))
+                         + glob.glob(os.path.join(qdir, "processing-*.jsonl"))):
+                try:
+                    for line in open(path):
+                        if not line.strip(): continue
+                        other = _loads(line).get("message_id")
+                        if other is not None and str(other) == mid:
+                            log(f"duplicate message {mid} ignored")
+                            return False
+                except Exception:
+                    pass
         with open(QUEUE_PATH, "a") as f:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
             f.flush()
@@ -182,7 +193,8 @@ def download_file(file_id, name_hint):
         return None, "file over 20MB"
     os.makedirs(INBOX, exist_ok=True)
     safe = os.path.basename(name_hint or os.path.basename(fp)) or "file"
-    dest = os.path.join(INBOX, f"{int(time.time())}-{safe}")
+    os.makedirs(INBOX, exist_ok=True)
+    dest = os.path.join(INBOX, f"{int(time.time())}-{uuid.uuid4().hex[:8]}-{safe}")
     url = file_url(fp)
     total = 0
     with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as out:
@@ -356,9 +368,12 @@ def typing_watcher():
         try:
             _sweep_orphan_indicators()
             info = json.load(open(TYPING_PATH))
-            if time.time() < float(info.get("expires") or 0):
+            if time.time() >= float(info.get("expires") or 0):
+                try: os.unlink(TYPING_PATH)
+                except OSError: pass
+            elif True:
                 chat_id = info.get("chat_id")
-                if not ALLOWED or str(chat_id) == str(ALLOWED):
+                if ALLOWED and str(chat_id) == str(ALLOWED):
                     key = (str(chat_id), str(info.get("message_id")))
                     now = time.time()
                     if key != last_key or now - last_sent >= 3:
@@ -428,27 +443,26 @@ def _read_replied(path):
     except Exception: pass
     return replied,through
 def _is_replied(key,replied,through):
-    # Media-final equivalence for claimed-batch accounting: a reply
-    # recorded as "<id>-file" (file+caption is the one final bubble)
-    # answers <id>, and "<id>" answers "<id>-file". Without this a
-    # media-only reply left the batch unanswered, counted in every
-    # heartbeat and requeued after the 900s lease. This helper is
-    # only used by unanswered_claimed_count/queue_claimer; the send
-    # duplicate guard (_is_done) deliberately stays exact so a file
-    # sent first/alongside can still be followed by the final text.
+    # Exact final only (1.5.0): a lone "<id>-file" is NOT a final reply
+    # for sweep/archive/unanswered/typing — final text is still owed.
+    # Send guard _is_done stays exact too. Superseded partials are
+    # handled separately by _is_superseded_file.
     key=str(key)
     if key in replied: return True
     base=key[:-5] if key.endswith("-file") else key
-    if base.isdigit() and (f"{base}-file" in replied or base in replied):
-        return True
-    return base.isdigit() and int(base)<=through
+    return base.isdigit() and not key.endswith("-file") and int(base)<=through
+def _is_superseded_file(newest,replied,through):
+    """<newest>-file sent AND a newer final exists: batch is superseded."""
+    try: n=int(newest)
+    except Exception: return False
+    return (f"{n}-file" in replied and
+            (through > n or any(k.isdigit() and int(k) > n for k in replied)))
 def cleanup_retention(now=None):
-    """30-day retention (1.1.1): archived/cancelled batches and stale
-    pending markers older than 30d are deleted; replied.jsonl is
-    compacted to the last 30d plus a __compacted_through__ sentinel so
-    exactly-once survives compaction; send-attempts older than 30d and
-    covered by the sentinel are dropped. Queue/claimed/unacked work is
-    never deleted here."""
+    """30-day retention (1.5.0): never fabricate replied ids. The
+    compaction sentinel advances only over a contiguous run of old
+    exact ids; non-contiguous old ids stay as explicit records.
+    Malformed lines are preserved verbatim. Inbox/dead-letter files
+    older than 30d are removed; queue/claimed work never is."""
     now=now or time.time(); cutoff=now-30*86400; removed=0
     qdir=_state_dir()
     for pat in ("processing-*.jsonl","pending-*.json"):
@@ -456,48 +470,79 @@ def cleanup_retention(now=None):
             try:
                 if os.path.getmtime(path)<cutoff: os.unlink(path); removed+=1
             except OSError: pass
+    for base in (INBOX,):
+        try:
+            for name in os.listdir(base):
+                path=os.path.join(base,name)
+                try:
+                    if os.path.isfile(path) and os.path.getmtime(path)<cutoff:
+                        os.unlink(path); removed+=1
+                except OSError: pass
+        except Exception: pass
+    dl=os.path.join(qdir,"dead-letter.jsonl")
+    try:
+        if os.path.exists(dl) and os.path.getmtime(dl)<cutoff:
+            os.unlink(dl); removed+=1
+    except OSError: pass
     replied_path=REPLIED_PATH
     try:
-        lock_path=replied_path+".lock"  # same lock send.py/send-telegram.py holds across check+send+record
-        with open(lock_path,"a+") as lock:
+        os.makedirs(os.path.dirname(os.path.abspath(replied_path)),exist_ok=True)
+        with open(replied_path+".lock","a+") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            records=[]; through=0
-            try:
+            records=[]; raw_keep=[]; through=0
+            if os.path.exists(replied_path):
                 for line in open(replied_path):
                     if not line.strip(): continue
                     rec=_loads(line)
+                    if not rec:
+                        raw_keep.append(line if line.endswith("\n") else line+"\n"); continue
                     if str(rec.get("for"))=="__compacted_through__":
-                        through=max(through,int(rec.get("through") or 0))
+                        try: through=max(through,int(rec.get("through") or 0))
+                        except Exception: raw_keep.append(line)
                     elif rec.get("for") is not None: records.append(rec)
-            except Exception: records=[]
+                    else: raw_keep.append(line if line.endswith("\n") else line+"\n")
+            old_exact=set()
             keep=[]
             for rec in records:
-                ts=float(rec.get("ts") or 0); key=str(rec.get("for"))
-                base=key[:-5] if key.endswith("-file") else key
-                if ts and ts<cutoff:
-                    if base.isdigit(): through=max(through,int(base))
-                    removed+=1
+                try: ts=float(rec.get("ts") or 0)
+                except Exception: ts=0
+                key=str(rec.get("for"))
+                if ts and ts<cutoff and key.isdigit():
+                    old_exact.add(int(key))
+                elif ts and ts<cutoff and key.endswith("-file"):
+                    removed+=1  # partial marker, not a final: safe to drop old
                 else: keep.append(rec)
-            if through or removed:
-                tmp=replied_path+".tmp"
-                with open(tmp,"w") as f:
-                    if through: f.write(json.dumps({"for":"__compacted_through__","through":through,"ts":int(now)})+"\n")
-                    for rec in keep: f.write(json.dumps(rec,ensure_ascii=False)+"\n")
-                    f.flush(); os.fsync(f.fileno())
-                os.replace(tmp,replied_path)
+            # Advance sentinel only contiguously from current through.
+            nxt=through+1
+            while nxt in old_exact:
+                through=nxt; old_exact.discard(nxt); nxt+=1; removed+=1
+            for mid in sorted(old_exact):
+                keep.append({"for":str(mid),"ts":int(cutoff)-1})
+            keep.sort(key=lambda r: (0,int(r["for"])) if str(r.get("for")).isdigit() else (1,str(r.get("for"))))
+            tmp=replied_path+".tmp"
+            with open(tmp,"w") as f:
+                if through: f.write(json.dumps({"for":"__compacted_through__","through":through,"ts":int(now)})+"\n")
+                for rec in keep: f.write(json.dumps(rec,ensure_ascii=False)+"\n")
+                for line in raw_keep: f.write(line)
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp,replied_path)
             attempts=os.path.join(os.path.dirname(os.path.abspath(replied_path)),"send-attempts.jsonl")
             if os.path.exists(attempts):
                 kept=[]
                 for line in open(attempts):
                     if not line.strip(): continue
-                    rec=_loads(line); key=str(rec.get("for"))
+                    rec=_loads(line)
+                    if not rec:
+                        kept.append(line if line.endswith("\n") else line+"\n"); continue
+                    key=str(rec.get("for"))
                     base=key[:-5] if key.endswith("-file") else key
-                    if float(rec.get("ts") or 0)<cutoff and base.isdigit() and int(base)<=through:
+                    try: ts=float(rec.get("ts") or 0)
+                    except Exception: ts=0
+                    if ts and ts<cutoff and base.isdigit() and int(base)<=through and not key.endswith("-file"):
                         removed+=1
-                    else: kept.append(rec)
+                    else: kept.append(json.dumps(rec,ensure_ascii=False)+"\n")
                 tmp=attempts+".tmp"
-                with open(tmp,"w") as f:
-                    for rec in kept: f.write(json.dumps(rec,ensure_ascii=False)+"\n")
+                with open(tmp,"w") as f: f.writelines(kept)
                 os.replace(tmp,attempts)
     except Exception as e:
         log(f"retention cleanup failed: {e}")
@@ -533,12 +578,36 @@ def unanswered_claimed_count():
             newest = str(max(int(i) for i in ids))
         except ValueError:
             newest = ids[-1]
-        superseded = (_is_replied(f"{newest}-file", replied, through) and
-                      (through > int(newest) or any(k.isdigit() and int(k) > int(newest) for k in replied)))
+        superseded = _is_superseded_file(newest, replied, through)
         if not _is_replied(newest, replied, through) and not superseded and newest not in _terminal_attempt_ids(state_dir):
             count += 1
     return count
 
+
+def unanswered_claimed_max_id():
+    """Newest message_id among unanswered claimed batches (0 if none).
+    Binds Worker cancel generation: newer claimed work is not cancelled
+    by an older /cancel."""
+    state_dir = os.path.dirname(os.path.abspath(QUEUE_PATH))
+    replied, through = _read_replied(REPLIED_PATH)
+    best = 0
+    for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
+        ids=[]
+        try:
+            for line in open(path):
+                if line.strip():
+                    mid=_loads(line).get("message_id")
+                    if mid is not None:
+                        try: ids.append(int(mid))
+                        except Exception: pass
+        except Exception: continue
+        if not ids: continue
+        newest=max(ids)
+        if (not _is_replied(str(newest), replied, through)
+                and not _is_superseded_file(newest, replied, through)
+                and str(newest) not in _terminal_attempt_ids(state_dir)):
+            best=max(best,newest)
+    return best
 
 def heartbeat_watcher():
     """Prove to the bridge Worker that Muse is awake, from the listener
@@ -560,10 +629,10 @@ def heartbeat_watcher():
             # messages vanishing into a queue nobody wakes for. The 45s
             # gate stays above one 25s long poll, so a healthy idle poll
             # never looks dead.
-            if time.time() - LAST_POLL_OK[0] < 45:
+            if time.time() - LAST_POLL_OK[0] < 45 or time.time() < HANDLING_UNTIL[0]:
                 req = urllib.request.Request(
                     bridge + "/heartbeat",
-                    data=json.dumps({"unanswered_claimed": unanswered_claimed_count(), "cancel_before_message_id": cancel_before_message_id()}).encode(),
+                    data=json.dumps({"unanswered_claimed": unanswered_claimed_count(), "unanswered_claimed_max_id": unanswered_claimed_max_id(), "cancel_before_message_id": cancel_before_message_id()}).encode(),
                     method="POST",
                     headers={"Authorization": f"Bearer {secret}",
                              "Content-Type": "application/json",
@@ -637,60 +706,88 @@ def _terminal_attempt_ids(state_dir):
     return {k for k,v in last.items() if v in ("sending","ambiguous","failed-terminal")}
 
 def cancel_local_work(tombstone=None):
-    """Cancel queued/claimed ids below the tombstone; newer work that
-    arrived after /cancel is preserved in place (1.1.1)."""
+    """Cancel queued/claimed ids below tombstone under the queue lock.
+    Malformed/id-less and newer lines are preserved verbatim; indicators
+    of preserved newer work survive, only the cancelled indicator's
+    status bubble is deleted."""
     if tombstone: set_cancel_before_message_id(tombstone)
     tombstone=cancel_before_message_id()
+    if not tombstone:
+        return []
     qdir=os.path.dirname(os.path.abspath(QUEUE_PATH)); ids=[]
-    for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
-        if not os.path.exists(path): continue
-        keep=[]; cancelled=[]
-        try:
-            for line in open(path):
+    os.makedirs(qdir,exist_ok=True)
+    with open(QUEUE_PATH+".lock","a+") as _qlock:
+        fcntl.flock(_qlock,fcntl.LOCK_EX)
+        for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
+            if not os.path.exists(path): continue
+            keep=[]; cancelled=[]
+            try:
+                lines=open(path).readlines()
+            except Exception:
+                continue
+            for line in lines:
                 if not line.strip(): continue
                 rec=_loads(line); mid=rec.get("message_id")
-                if mid is not None and (not tombstone or int(mid)<tombstone):
-                    ids.append(str(mid)); cancelled.append(line)
+                try: mid_int=int(mid) if mid is not None else None
+                except Exception: mid_int=None
+                if mid_int is not None and mid_int<tombstone:
+                    ids.append(str(mid_int)); cancelled.append(line)
                 else: keep.append(line)
-        except Exception: pass
-        if cancelled:
-            arch=os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{os.path.basename(path)}")
-            with open(arch,"w") as f: f.writelines(cancelled)
-        if keep:
-            tmp=path+".tmp"
-            with open(tmp,"w") as f: f.writelines(keep)
-            os.replace(tmp,path)
-        elif cancelled:
-            _drop_lease(path)
-            try: os.unlink(path)
-            except OSError: pass
+            if cancelled:
+                arch=os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{uuid.uuid4().hex[:6]}-{os.path.basename(path)}")
+                with open(arch,"w") as f: f.writelines(cancelled)
+            if keep:
+                tmp=path+".tmp"
+                with open(tmp,"w") as f: f.writelines(keep); f.flush(); os.fsync(f.fileno())
+                os.replace(tmp,path)
+            elif cancelled:
+                _drop_lease(path)
+                try: os.unlink(path)
+                except OSError: pass
     if ids:
-        # Same REPLIED_PATH+".lock" as send/compaction: an unlocked
-        # append can land in the pre-compaction inode and be lost
-        # when compaction os.replace()s replied.jsonl.
         os.makedirs(os.path.dirname(os.path.abspath(REPLIED_PATH)),exist_ok=True)
         with open(REPLIED_PATH+".lock","a+") as _lock:
             fcntl.flock(_lock,fcntl.LOCK_EX)
             with open(REPLIED_PATH,"a") as f:
                 for mid in ids: f.write(json.dumps({"for":mid,"ts":int(time.time()),"cancelled":True})+"\n")
                 f.flush(); os.fsync(f.fileno())
-    if ids:
-        for path in (TYPING_PATH,STATUS_PATH):
+        # Indicators: delete only if they belong to a cancelled id and
+        # no newer preserved indicator exists.
+        cancelled_set=set(ids)
+        for path,key in ((TYPING_PATH,"message_id"),(STATUS_PATH,"for_message_id")):
+            try: info=json.load(open(path))
+            except Exception: continue
+            mid=info.get(key)
+            if mid is None or str(mid) not in cancelled_set:
+                continue
+            if path==STATUS_PATH and info.get("status_message_id"):
+                try:
+                    api("deleteMessage",{"chat_id":info.get("chat_id"),
+                        "message_id":info["status_message_id"]},timeout=10)
+                except Exception: pass
             try: os.unlink(path)
             except OSError: pass
     return ids
 
 def check_cancel_requested(health=None):
-    """If Worker flagged sleep /cancel, cancel local work and ack."""
+    """Sleep /cancel: tombstone is required; ack only the generation
+    actually applied. Cancel without tombstone never wipes all work."""
     try:
-        if (health or {}).get("cancel_before_message_id"):
-            set_cancel_before_message_id(health.get("cancel_before_message_id"))
-        flagged = (health or {}).get("cancel_requested")
-        if flagged is None:
-            flagged = _bridge_req("/health",timeout=5).get("cancel_requested")
+        health=health or {}
+        tomb=health.get("cancel_before_message_id")
+        gen=health.get("cancel_generation") or tomb
+        flagged=health.get("cancel_requested")
+        if flagged is None or (flagged and not tomb):
+            h=_bridge_req("/health",timeout=5)
+            flagged=h.get("cancel_requested"); tomb=h.get("cancel_before_message_id")
+            gen=h.get("cancel_generation") or tomb
         if flagged:
-            ids=cancel_local_work()
-            _bridge_req("/cancel-ack","POST",{},timeout=10)
+            if not tomb:
+                log("sleep cancel without tombstone ignored (not acked)")
+                return False
+            set_cancel_before_message_id(tomb)
+            ids=cancel_local_work(tomb)
+            _bridge_req("/cancel-ack","POST",{"cancel_generation":int(gen or tomb)},timeout=10)
             log(f"sleep cancel applied locally: {len(ids)} message(s)")
             return True
     except Exception as e:
@@ -737,11 +834,7 @@ def queue_claimer():
                 # ("<newest>-file") and a newer message has since been
                 # answered, so returning this batch would only re-wake
                 # stale work out of order. Archive it.
-                superseded = (
-                    newest is not None
-                    and _is_replied(f"{newest}-file", replied, through)
-                    and (through > int(newest) or any(k.isdigit() and int(k) > int(newest)
-                            for k in replied)))
+                superseded = (newest is not None and _is_superseded_file(newest, replied, through))
                 if newest is not None and (_is_replied(newest, replied, through) or superseded or newest in _terminal_attempt_ids(queue_dir)):
                     _drop_lease(path)
                     os.replace(path, os.path.join(
@@ -810,12 +903,13 @@ def parse_usage_text(text):
     extra_re=r"additional|extra|额外|اضافه|اعتبار"
     for line in lines:
         if re.search(extra_re,line,re.I): continue
+        if re.search(r"daily|روزانه|每日|每天",line,re.I) and not re.search(r"weekly|هفتگی|每周",line,re.I): continue
         m=re.search(r"(?:weekly(?: usage)?|مصرف هفتگی|每周[^:：\n]*?|usage)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%",line,re.I)
         if m:
             snap["weekly_used_pct"]=float(m.group(1)); break
     m=re.search(r"resets\s+(\w{3})\s+(\d+)\s+at\s+([0-9:]+\s*[AP]M)\s*(\S+)?",norm,re.I)
     if m:
-        snap["reset_text"]=f"{m.group(2)} {_MONTHS_FA.get(m.group(1).title(),m.group(1))} ساعت {m.group(3)}"
+        snap["reset_text"]=f"{m.group(2)} {_MONTHS_FA.get(m.group(1).title(),m.group(1))} ساعت {m.group(3)}" + (f" {m.group(4)}" if m.group(4) else "")
     else:
         m=re.search(r"(?:بازنشانی|ریست)[^:\n]*[:：]\s*([^\n]+)",raw)
         if m: snap["reset_text"]=m.group(1).strip()
@@ -826,7 +920,7 @@ def parse_usage_text(text):
     for i,line in enumerate(lines):
         if re.search(extra_re,line,re.I):
             seg=line
-            for nxt in lines[i+1:i+3]:
+            for nxt in lines[i+1:i+6]:
                 if re.search(r"remaining|left|tokens?|剩余|词元|مانده|باقی|توکن",nxt,re.I) and not re.search(r"weekly|每周|هفتگی",nxt,re.I):
                     seg+="\n"+nxt
             break
@@ -876,14 +970,28 @@ def push_usage_cache(snap):
     except Exception:
         return False
 
-_USAGE_LOCK=threading.Lock(); _USAGE_FETCH_LOCK=threading.Lock(); _USAGE_WAITERS={}; _USAGE_RUNNING=[False]
+_USAGE_LOCK=threading.Lock(); _USAGE_WAITERS={}; _USAGE_RUNNING=[False]
+_USAGE_INFLIGHT=[None]; _USAGE_RESULT=[None]
 def fetch_usage_singleflight():
-    """One subscription-status run at a time (1.1.1): concurrent
-    /tokens presses and the 5-min watcher coalesce on one fetch."""
-    with _USAGE_FETCH_LOCK:
+    """Coalesce concurrent fetches: waiters share the in-flight result
+    instead of queueing a second subscription-status run."""
+    with _USAGE_LOCK:
+        ev=_USAGE_INFLIGHT[0]
+        if ev is None:
+            ev=threading.Event(); _USAGE_INFLIGHT[0]=ev; owner=True
+        else:
+            owner=False
+    if not owner:
+        ev.wait(timeout=20)
+        return _USAGE_RESULT[0]
+    try:
         snap=fetch_usage()
         if snap: push_usage_cache(snap)
+        _USAGE_RESULT[0]=snap
         return snap
+    finally:
+        with _USAGE_LOCK: _USAGE_INFLIGHT[0]=None
+        ev.set()
 def request_tokens_reply(chat):
     """Async /tokens: never block the poll loop on subscription-status.
     Presses during one fetch coalesce to one reply per chat."""
@@ -924,9 +1032,42 @@ def _bridge_snapshot():
             snap[key] = {}
     return snap
 
-def handle_command(msg):
-    raw=(msg.get("text") or "").strip(); text=BUTTON_CMDS.get(raw, raw.split()[0].split("@")[0].lower() if raw else "")
-    if text not in ("/ping","/status","/cancel","/tokens"): return False
+def _command_seen(update_id):
+    """Local command redelivery dedupe (update_id, 7d TTL)."""
+    if update_id is None: return False
+    path=os.path.join(_state_dir(),"command-updates.jsonl")
+    try:
+        os.makedirs(_state_dir(),exist_ok=True)
+        with open(path+".lock","a+") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            seen=set(); rows=[]
+            if os.path.exists(path):
+                for line in open(path):
+                    rec=_loads(line)
+                    if rec.get("update_id") is not None and float(rec.get("ts") or 0)>time.time()-7*86400:
+                        seen.add(int(rec["update_id"])); rows.append(rec)
+            if int(update_id) in seen: return True
+            rows.append({"update_id":int(update_id),"ts":int(time.time())})
+            tmp=path+".tmp"
+            with open(tmp,"w") as f:
+                for r in rows: f.write(json.dumps(r)+"\n")
+            os.replace(tmp,path)
+            return False
+    except Exception:
+        return False
+
+def handle_command(msg, update_id=None):
+    raw=(msg.get("text") or "").strip()
+    if raw in BUTTON_CMDS:
+        text=BUTTON_CMDS[raw]
+    else:
+        m=re.match(r"^/(ping|status|cancel|tokens)(?:@([A-Za-z0-9_]+))?(?:\s|$)",raw)
+        if not m: return False
+        bot_user=os.environ.get("BOT_USERNAME","").lstrip("@")
+        if m.group(2) and bot_user and m.group(2).lower()!=bot_user.lower(): return False
+        text="/"+m.group(1)
+    if _command_seen(update_id if update_id is not None else msg.get("_update_id")):
+        return True
     chat=msg["chat"]["id"]
     if text=="/tokens":
         request_tokens_reply(chat); return True
@@ -940,11 +1081,24 @@ def handle_command(msg):
             reply=f"🏓 pong — {'بیدارم' if awake else 'خوابم'} (سن ضربان: {_seconds_text(heartbeat_age)})"
         else:
             qdir=os.path.dirname(os.path.abspath(QUEUE_PATH))
-            queued=sum(1 for line in open(QUEUE_PATH) if line.strip()) if os.path.exists(QUEUE_PATH) else 0
-            claimed=0
-            for path in glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
-                try: claimed += sum(1 for line in open(path) if line.strip())
+            replied_s,through_s=_read_replied(REPLIED_PATH); tomb_s=cancel_before_message_id()
+            def _effective(path):
+                n=0
+                try:
+                    for line in open(path):
+                        if not line.strip(): continue
+                        rec=_loads(line); mid=rec.get("message_id")
+                        if mid is None: continue
+                        try: mid=int(mid)
+                        except Exception: continue
+                        if mid<tomb_s or _is_replied(str(mid),replied_s,through_s): continue
+                        n+=1
                 except Exception: pass
+                return n
+            with open(QUEUE_PATH+".lock","a+") as _slock:
+                fcntl.flock(_slock,fcntl.LOCK_EX)
+                queued=_effective(QUEUE_PATH)
+                claimed=sum(_effective(path) for path in glob.glob(os.path.join(qdir,"claimed-*.jsonl")))
             try:
                 typing=1 if time.time() < float(json.load(open(TYPING_PATH)).get("expires") or 0) else 0
             except Exception:
@@ -968,13 +1122,16 @@ def handle_command(msg):
     except Exception as e: log(f"command reply failed: {e}")
     return True
 
-def handle_message(msg):
+def handle_message(msg, st=None, update_id=None):
     sender = msg.get("from") or {}
     if sender.get("id") != ALLOWED:
         return False  # allowlist: ignore everyone else completely
-    if handle_command(msg): return False
+    chat_obj=msg.get("chat") or {}
+    if str(chat_obj.get("id")) != str(sender.get("id")) or chat_obj.get("type") not in (None,"private"):
+        return False
+    if handle_command(msg, update_id): return False
     if msg.get("message_id") and int(msg["message_id"]) < cancel_before_message_id(): return False
-    if not (msg.get("text") or msg.get("caption")) and not any(f in msg for f in ("document","photo","video","audio","voice","animation","video_note")): return False
+    if not (msg.get("text") or msg.get("caption")) and not any(f in msg for f in ("document","photo","video","audio","voice","animation","video_note","sticker")): return False
     # Replied/known guard (1.2.3): a redelivery of an answered or
     # already-queued/claimed message must not re-arm typing/status.
     if msg.get("message_id") is not None and _message_replied(msg.get("message_id")):
@@ -1010,7 +1167,10 @@ def handle_message(msg):
             "text": msg.get("text") or msg.get("caption") or "",
             "ts": msg.get("date") or int(time.time()),
             "arrived_at": arrived_at}
-    for field in ("document", "photo", "video", "audio", "voice", "animation", "video_note"):
+    if "sticker" in msg and not item["text"]:
+        item["text"]="[استیکر]"+((" "+msg["sticker"].get("emoji")) if isinstance(msg.get("sticker"),dict) and msg["sticker"].get("emoji") else "")
+    HANDLING_UNTIL[0]=time.time()+180
+    for field in ("document", "photo", "video", "audio", "voice", "animation", "video_note", "sticker"):
         if field in msg:
             # Preparation is isolated per item (1.2.3): a malformed
             # attachment, a missing file_id or a failed download must
@@ -1102,9 +1262,15 @@ def handle_message(msg):
     # preparation/enqueue can no longer leave indicators armed for a
     # message that was never queued, and the cloud drain acks only
     # after this enqueue (or its fallback) has preserved the message.
+    if msg.get("message_id") is not None and int(msg["message_id"]) < cancel_before_message_id():
+        try: os.unlink(pending_path)
+        except Exception: pass
+        HANDLING_UNTIL[0]=0
+        return False  # cancelled during download/transcription
+    enqueued=False
     try:
         try:
-            enqueue(item)
+            enqueued=enqueue(item)
         except Exception as e:
             log(f"enqueue failed for message {msg.get('message_id')}: {e}; "
                 f"retrying with fallback text item")
@@ -1116,12 +1282,15 @@ def handle_message(msg):
                         "ts": msg.get("date") or int(time.time()),
                         "arrived_at": arrived_at,
                         "preparation_error": str(e)[:200]}
-            enqueue(fallback)  # raises only if preservation itself fails
+            enqueued=enqueue(fallback)
     finally:
         try:
             os.unlink(pending_path)
         except Exception:
             pass
+    HANDLING_UNTIL[0]=0
+    if not enqueued:
+        return False  # duplicate/cancelled/replied: no typing/status
     if _message_replied(msg.get("message_id")):
         _sweep_orphan_indicators(msg["chat"]["id"])
         return True
@@ -1162,6 +1331,9 @@ def handle_message(msg):
                 pass
             _sweep_orphan_indicators(msg["chat"]["id"])
             return True
+        if not sid:
+            try: os.unlink(STATUS_PATH)
+            except Exception: pass
         if sid:
             parent = os.path.dirname(os.path.abspath(STATUS_PATH))
             os.makedirs(parent, exist_ok=True)
@@ -1204,7 +1376,7 @@ def _bridge_req(path, method="GET", body=None, timeout=10):
 def _known_message_ids():
     ids = set()
     qdir = os.path.dirname(os.path.abspath(QUEUE_PATH))
-    for path in glob.glob(os.path.join(qdir, "claimed-*.jsonl")) + [QUEUE_PATH]:
+    for path in (glob.glob(os.path.join(qdir, "claimed-*.jsonl")) + glob.glob(os.path.join(qdir, "processing-*.jsonl")) + [QUEUE_PATH]):
         try:
             for line in open(path):
                 if line.strip():
@@ -1215,8 +1387,7 @@ def _known_message_ids():
             pass
     replied, through = _read_replied(REPLIED_PATH)
     for key in replied:
-        base=key[:-5] if key.endswith("-file") else key
-        if base.isdigit(): ids.add(int(base))
+        if key.isdigit(): ids.add(int(key))  # exact final only, not -file
     return ids, through
 
 
@@ -1253,7 +1424,13 @@ def drain_cf_queue():
             pass
         return
     try:
-        items = _bridge_req("/queue").get("items") or []
+        items=[]; _after=0
+        for _page in range(20):
+            _resp=_bridge_req(f"/queue?after_id={_after}&limit=50")
+            _batch=_resp.get("items") or []
+            items.extend(_batch)
+            if not _resp.get("has_more") or not _batch: break
+            _after=_resp.get("next_after_id") or _batch[-1].get("id") or _after
     except Exception as e:
         log(f"cf drain: queue fetch failed: {e}")
         return
@@ -1268,8 +1445,11 @@ def drain_cf_queue():
         mid = None
         try:
             mid = it.get("message_id")
-            if mid is None and it.get("status_message_id"):
-                mid = int(it["status_message_id"]) - 1  # pre-rootfix rows
+            if mid is None:
+                # Poison/id-less row: preserve + ack, never wake empty.
+                if _dead_letter(it, "missing message_id"):
+                    ack_ids.append(it["id"])
+                continue
             if mid is not None and (int(mid) in known or int(mid) <= replied_through or int(mid) < cancel_before_message_id()):
                 ack_ids.append(it["id"])  # already local/answered: just ack
                 continue
@@ -1294,8 +1474,13 @@ def drain_cf_queue():
                          "file_size": it.get("file_size")}
                 msg[att] = [entry] if att == "photo" else entry
             with HANDLE_LOCK:
-                handle_message(msg)
-            ack_ids.append(it["id"])
+                handled=handle_message(msg, None, it.get("update_id"))
+            if handled or int(mid) in _known_message_ids()[0] or _message_replied(mid) or int(mid) < cancel_before_message_id():
+                ack_ids.append(it["id"])
+            elif _dead_letter(it, "handle_message did not queue"):
+                ack_ids.append(it["id"])
+            else:
+                continue
             if mid is not None:
                 known.add(int(mid))
             log(f"cf drain: message {mid} moved to local queue")
@@ -1304,7 +1489,7 @@ def drain_cf_queue():
             preserved = False
             try:
                 with HANDLE_LOCK:
-                    enqueue({"kind": "message", "message_id": mid,
+                    preserved=enqueue({"kind": "message", "message_id": mid,
                              "chat_id": it.get("chat_id"),
                              "user_id": it.get("user_id"),
                              "username": it.get("username"),
@@ -1312,7 +1497,8 @@ def drain_cf_queue():
                              "ts": it.get("ts") or int(time.time()),
                              "arrived_at": time.time(),
                              "preparation_error": str(e)[:200]})
-                preserved = True
+                if not preserved:
+                    preserved = _dead_letter(it, "fallback enqueue refused")
             except Exception as e2:
                 log(f"cf drain: fallback enqueue {mid} failed: {e2}")
                 preserved = _dead_letter(it, e2)
@@ -1507,7 +1693,7 @@ def main():
                 if "message" in upd:
                     try:
                         with HANDLE_LOCK:
-                            handle_message(upd["message"])
+                            handle_message(upd["message"], None, upd.get("update_id"))
                     except Exception as e:
                         fails[upd["update_id"]] = fails.get(upd["update_id"], 0) + 1
                         log(f"handle_message error (update "
@@ -1526,7 +1712,7 @@ def main():
                 log("409 conflict (webhook armed); reclaiming via "
                     "/webhook-off")
                 if reclaim_from_webhook():
-                    LAST_POLL_OK[0] = time.time()
+                    # Do NOT refresh poll-ok: no poll has succeeded yet.
                     time.sleep(2)
                     continue
                 log(f"reclaim failed; retry in {backoff}s")
