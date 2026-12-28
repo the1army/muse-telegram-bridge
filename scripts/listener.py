@@ -969,6 +969,7 @@ def queue_claimer():
 
 
 BUTTONS = json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"}],[{"text":"🪙 مصرف توکن ها"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)
+STATUS_CANCEL_MARKUP = json.dumps({"inline_keyboard":[[{"text":"🛑 لغو","callback_data":"__cancel__"}]]}, ensure_ascii=False)  # glass cancel under status (1.9.2); inline only, never reply keyboard, so deleting status cannot drop 2x2
 BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🪙 مصرف توکن ها":"/tokens","🪙 توکن‌ها":"/tokens","🛑 لغو":"/cancel"}
 
 _MONTHS_FA={"Jan":"ژانویه","Feb":"فوریه","Mar":"مارس","Apr":"آوریل","May":"مه","Jun":"ژوئن","Jul":"ژوئیه","Aug":"اوت","Sep":"سپتامبر","Oct":"اکتبر","Nov":"نوامبر","Dec":"دسامبر"}
@@ -1157,8 +1158,50 @@ def _command_seen(update_id):
     except Exception:
         return False
 
-def _ack_reaction(chat_id, message_id, emoji):
-    """Receipt reaction (1.9.0): 👀 awake / 😴 asleep, is_big=false.
+_ACK_POOLS=[
+    (("قربونت","قربان","عزیزم","دوستت دارم","عاشق","❤️","♥"),("❤️","🥰","😍","💘","😘")),
+    (("😂","🤣","خنده","خندید","😁"),("🤣","😁","🤪","😘")),
+    (("خسته","درد","غم","ناراحت","گریه","تنها","حالم بد","😢","😭"),("🤗","🙏","😢","❤️")),
+    (("عصبانی","حرص","کلافه","😡"),("🙈","🤨","🤗","😨")),
+    (("ممنون","مرسی","تشکر","دستت درد نکنه"),("🙏","❤️","👌","🫡")),
+    (("سلام","صبح بخیر","شب بخیر","چطوری","خوبی"),("🤗","😁","🫡","❤️")),
+    (("فیکس","کد","ریپو","باگ","تست","پیاده","چک کن","انجام بده","پل"),("👨‍💻","✍","🫡","👌","⚡")),
+    (("؟","?","چرا","چطور","چیه","کی ","کجا"),("🤔","👀","🤨","✍")),
+]
+_ACK_DEFAULT=("👀","👌","🫡","✍","🤗")
+_ACK_VOICE=("👀","✍","🫡","🤗")
+_ACK_MEDIA=("👀","🤩","👌","✍")
+def _last_ack_emoji():
+    try:
+        rows=[_loads(l) for l in open(os.path.join(_state_dir(),"ack-reactions.jsonl")) if l.strip()]
+        for r in reversed(rows):
+            if r.get("emoji"): return str(r["emoji"])
+    except Exception:
+        pass
+    return None
+def _reaction_choice(text="",attachment=None,message_id=0,avoid=None):
+    """Content-aware varied receipt (1.9.1): category pool by
+    text/caption/attachment, rotated by message_id, never the same
+    as the previous ack when the pool offers an alternative. Only
+    Telegram-allowed reaction emojis are used."""
+    t=str(text or "")
+    pool=None
+    for words,candidates in _ACK_POOLS:
+        if any(w in t for w in words):
+            pool=candidates; break
+    if pool is None:
+        pool=_ACK_VOICE if attachment in ("voice","audio") else _ACK_MEDIA if attachment else _ACK_DEFAULT
+    try: start=int(message_id or 0)%len(pool)
+    except Exception: start=0
+    avoid=avoid if avoid is not None else _last_ack_emoji()
+    for i in range(len(pool)):
+        cand=pool[(start+i)%len(pool)]
+        if cand!=avoid:
+            return cand
+    return pool[start]
+
+def _ack_reaction(chat_id, message_id, emoji, phase="initial"):
+    """Receipt reaction (1.9.1): content-aware varied awake ack, is_big=false.
 
     Dedupe is independent of queue/replied state and the mark is
     fsynced BEFORE the Telegram call: a redelivery or an API failure
@@ -1170,9 +1213,9 @@ def _ack_reaction(chat_id, message_id, emoji):
         chat_id=int(chat_id); message_id=int(message_id)
     except Exception:
         return False
-    if emoji not in ("👀","😴"):
+    if emoji not in ("👀","😴","🌚","🥱","❤️","🥰","😍","💘","😘","🤣","😁","🤪","🤗","🙏","😢","🙈","🤨","😨","👌","🫡","👨‍💻","✍","⚡","🤔","🤩"):
         return False
-    key=f"{chat_id}:{message_id}:{emoji}"
+    key=f"{chat_id}:{message_id}:{phase}:{emoji}"
     path=os.path.join(_state_dir(),"ack-reactions.jsonl")
     try:
         os.makedirs(_state_dir(),exist_ok=True)
@@ -1394,6 +1437,27 @@ def handle_callback(cb, st=None, update_id=None):
     data = str(cb.get("data") or "")
     if not data:
         return False
+    if data == "__cancel__":
+        # Glass cancel under status (1.9.2): fully local, no queue/
+        # typing/model. Tombstone covers the status target message.
+        target = None
+        try:
+            _st = json.load(open(STATUS_PATH))
+            if str(_st.get("for_message_id") or "").isdigit():
+                target = int(_st["for_message_id"])
+        except Exception:
+            pass
+        if target is None:
+            try: target = max(_known_message_ids()[0] or [0])
+            except Exception: target = 0
+        tombstone = set_cancel_before_message_id(target + 1)
+        try: _bridge_req("/cancel-tombstone", "POST", {"cancel_before_message_id": tombstone}, timeout=5)
+        except Exception: pass
+        ids = cancel_local_work(tombstone)
+        reply = (f"لغو شد؛ {len(ids)} پیام در صف/انجام کنار گذاشته شد. مدل بیدار نشد." if ids else "چیزی برای لغو نیست. مدل بیدار نشد.")
+        try: api("sendMessage", {"chat_id": chat.get("id"), "text": reply, "reply_markup": BUTTONS}, timeout=15)
+        except Exception: pass
+        return True
     reply_for = f"cb-{update_id}" if update_id is not None else f"cb-{cb.get('id')}"
     if _message_replied(reply_for):
         return False
@@ -1426,7 +1490,7 @@ def handle_callback(cb, st=None, update_id=None):
        # keyboard in clients until the next message. No markup leaves
        # the previous final's keyboard untouched; final restores it.
         out = api("sendMessage", {"chat_id": chat.get("id"),
-            "text": "⏳ پیامت رسید، دارم جواب می‌دم…"}, timeout=15)
+            "text": "⏳ پیامت رسید، دارم جواب می‌دم…", "reply_markup": STATUS_CANCEL_MARKUP}, timeout=15)
         sid = (out.get("result") or {}).get("message_id")
         if sid:
             parent = os.path.dirname(os.path.abspath(STATUS_PATH))
@@ -1468,7 +1532,8 @@ def handle_message(msg, st=None, update_id=None):
     # Receipt 👀 first after filters (1.9.0), before download,
     # transcription, queue, typing and status. Callback/reaction/
     # command/button/edit/empty never reach here.
-    _ack_reaction(msg["chat"]["id"], msg.get("message_id"), "👀")
+    _ack_emoji=_reaction_choice(msg.get("text") or msg.get("caption") or "", next((f for f in ("document","photo","video","audio","voice","animation","video_note","sticker") if f in msg), None), msg.get("message_id"))
+    _ack_reaction(msg["chat"]["id"], msg.get("message_id"), _ack_emoji)
     # Quiet clock starts at arrival: the 4s batching quiet overlaps
     # download/transcription instead of starting after them. The hook
     # waits for the pending marker to clear before claiming the batch.
@@ -1577,6 +1642,9 @@ def handle_message(msg, st=None, update_id=None):
                 if out.returncode == 0 and transcript:
                     item["transcript"] = transcript
                     item["transcript_engine"] = label
+                    _content_emoji=_reaction_choice(transcript,None,msg.get("message_id"),avoid=_ack_emoji)
+                    if _content_emoji!=_ack_emoji:
+                        _ack_reaction(msg["chat"]["id"],msg.get("message_id"),_content_emoji,phase="content")
                     elapsed = time.time() - t0
                     log(f"voice transcribed in {elapsed:.2f}s "
                         f"({len(transcript)} chars, {label})")
@@ -1654,7 +1722,7 @@ def handle_message(msg, st=None, update_id=None):
         # No reply keyboard on the status bubble (1.8.2, see callback path).
         out = api("sendMessage",
                   {"chat_id": msg["chat"]["id"],
-                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…"}, timeout=15)
+                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…", "reply_markup": STATUS_CANCEL_MARKUP}, timeout=15)
         sid = (out.get("result") or {}).get("message_id")
         if sid and _message_replied(msg.get("message_id")):
             # The final reply landed while the status was being
@@ -1831,7 +1899,7 @@ def drain_cf_queue():
                 continue
             if mid is not None and (int(mid) in known or int(mid) <= replied_through or int(mid) < cancel_before_message_id()):
                 if int(mid) >= cancel_before_message_id():
-                    _ack_reaction(it.get("chat_id"), mid, "👀")  # drain replaces 😴
+                    _ack_reaction(it.get("chat_id"), mid, _reaction_choice(it.get("text") or "",it.get("attachment"),mid))  # drain replaces sleep ack
                 # Already local/answered/tombstoned: ack AND drop the CF
                 # status bubble, else it stays in chat forever (1.5.4).
                 if it.get("status_message_id"):

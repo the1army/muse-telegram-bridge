@@ -196,7 +196,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.0";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.2";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -398,6 +398,7 @@ async function cleanupOldQueue(env) {
 
 
 const BUTTONS = { keyboard: [[{text:"🏓 پینگ"},{text:"📊 وضعیت"}],[{text:"🪙 مصرف توکن ها"},{text:"🛑 لغو"}]], resize_keyboard: true, is_persistent: true };
+const STATUS_CANCEL = { inline_keyboard: [[{ text: "🛑 لغو", callback_data: "__cancel__" }]] }; // glass cancel under status (1.9.2); inline only, never reply keyboard
 const BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🪙 مصرف توکن ها":"/tokens","🪙 توکن‌ها":"/tokens","🛑 لغو":"/cancel"};
 
 function isForwarded(msg) {
@@ -695,11 +696,38 @@ async function handleLocalCommand(env, msg, cmd) {
 }
 
 
-// Receipt reaction (1.9.0): 😴 in sleep after successful queue INSERT,
+// Receipt reaction (1.9.1): varied sleep ack after successful queue INSERT,
 // before typing/status/wake email. Dedupe is independent (ack_reactions
 // keyed by update_id) and the mark is inserted BEFORE the Telegram
 // call: redelivery or API failure never retries. is_big=false; each
 // burst message is separate; nothing removes it on reply/cancel.
+// Content-aware varied sleep receipt (1.9.1): strong content gets its
+// category emoji; otherwise sleep semantics rotate 😴/🌚/🥱. Rotated
+// by message_id and never the same as the previous ack when the pool
+// offers an alternative. Only Telegram-allowed reaction emojis.
+const ACK_POOLS=[
+  [["قربونت","قربان","عزیزم","دوستت دارم","عاشق","❤️","♥"],["❤️","🥰","😍","💘","😘"]],
+  [["😂","🤣","خنده","خندید","😁"],["🤣","😁","🤪","😘"]],
+  [["خسته","درد","غم","ناراحت","گریه","تنها","حالم بد","😢","😭"],["🤗","🙏","😢","❤️"]],
+  [["عصبانی","حرص","کلافه","😡"],["🙈","🤨","🤗","😨"]],
+  [["ممنون","مرسی","تشکر","دستت درد نکنه"],["🙏","❤️","👌","🫡"]],
+  [["سلام","صبح بخیر","شب بخیر","چطوری","خوبی"],["🤗","😁","🫡","❤️"]],
+  [["فیکس","کد","ریپو","باگ","تست","پیاده","چک کن","انجام بده","پل"],["👨‍💻","✍","🫡","👌","⚡"]],
+  [["؟","?","چرا","چطور","چیه","کی ","کجا"],["🤔","👀","🤨","✍"]],
+];
+async function reactionChoice(env,msg,attachment){
+  const t=String((msg&&(msg.text||msg.caption))||"");
+  let pool=null;
+  for(const [words,cands] of ACK_POOLS) if(words.some(w=>t.includes(w))){pool=cands;break;}
+  if(!pool) pool=["😴","🌚","🥱"];
+  let avoid=null;
+  try{const last=await env.DB.prepare(
+    "SELECT emoji FROM ack_reactions ORDER BY ts DESC, update_id DESC LIMIT 1").first();
+    if(last)avoid=last.emoji;}catch(e){}
+  const start=Math.abs(Number(msg&&msg.message_id)||0)%pool.length;
+  for(let i=0;i<pool.length;i++){const c=pool[(start+i)%pool.length];if(c!==avoid)return c;}
+  return pool[start];
+}
 async function ackReaction(env, upd, msg, emoji) {
   if (!Number.isInteger(upd && upd.update_id) || !msg || !msg.chat ||
       !Number.isInteger(msg.message_id)) return "skipped";
@@ -1007,6 +1035,19 @@ export default {
       if (!msg || !msg.from) return Response.json({ ok: true, ignored: "no-message" });
       if (!isPrivateOwner(msg, env))
         return Response.json({ ok: true, ignored: "not-private-owner" });
+      if (callback && callback.data === "__cancel__") {
+        // Glass cancel under status (1.9.2): fully local in sleep too;
+        // status message_id is newer than the queued user message, so
+        // the /cancel tombstone generation cancels exactly that work.
+        if (Number.isInteger(upd.update_id)) {
+          const seen = await env.DB.prepare(
+            "INSERT OR IGNORE INTO local_commands(update_id,ts) VALUES(?,?)")
+            .bind(upd.update_id, Math.floor(Date.now() / 1000)).run();
+          if (!seen.meta || !seen.meta.changes)
+            return Response.json({ ok: true, ignored: "duplicate-cancel" });
+        }
+        return await handleLocalCommand(env, msg, "/cancel");
+      }
       const cmd = localCommand(msg, env);
       if (cmd) {
         if (Number.isInteger(upd.update_id)) {
@@ -1061,10 +1102,10 @@ export default {
           "SELECT done,status_message_id FROM queue WHERE update_id=?")
           .bind(upd.update_id).first();
         if (row && !row.done) {
-          if (!callback) await ackReaction(env, upd, msg, "😴");
+          if (!callback) await ackReaction(env, upd, msg, await reactionChoice(env, msg, attachment));
           if (!row.status_message_id) {
             const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-              text: "⏳ پیامت رسید، دارم جواب می‌دم…" }); // no keyboard on status (1.8.2): deleting it must not drop the 2x2 keyboard
+              text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: STATUS_CANCEL }); // inline glass cancel only (1.9.2); no reply keyboard on status (1.8.2)
             const sid = st && st.result && st.result.message_id;
             if (sid) await env.DB.prepare(
               "UPDATE queue SET status_message_id=? WHERE update_id=? AND status_message_id IS NULL")
@@ -1082,7 +1123,7 @@ export default {
       // 😴 receipt after successful INSERT, before typing/status/
       // wake email (1.9.0). Callback/command/button/edit/empty and
       // cancelled-before never reach here.
-      if (!callback) await ackReaction(env, upd, msg, "😴");
+      if (!callback) await ackReaction(env, upd, msg, await reactionChoice(env, msg, attachment));
       // Instant live-status message (Telegram has no custom status text;
       // an editable message is the closest equivalent). The agent edits
       // it at milestones and deletes it when the reply is sent.
@@ -1107,7 +1148,7 @@ export default {
         // during a transition while Muse is already awake, so never claim
         // she was asleep.
         const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-          text: "⏳ پیامت رسید، دارم جواب می‌دم…" }); // no keyboard on status (1.8.2): deleting it must not drop the 2x2 keyboard
+          text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: STATUS_CANCEL }); // inline glass cancel only (1.9.2); no reply keyboard on status (1.8.2)
         const sid = st && st.result && st.result.message_id;
         if (sid) await env.DB.prepare(
           "UPDATE queue SET status_message_id=? WHERE update_id=?"
