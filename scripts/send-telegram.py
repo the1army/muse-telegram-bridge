@@ -361,7 +361,7 @@ def main():
         print(json.dumps({"ok":False,"error":"file over 50MB; nothing sent"})); sys.exit(2)
     disarm_typing()
     if kind == "text":
-        out = call("sendMessage", {"chat_id": chat_id, "text": args[0], "reply_markup": json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)})
+        out = call("sendMessage", {"chat_id": chat_id, "text": args[0], "reply_markup": json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"}],[{"text":"🪙 مصرف توکن ها"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)})
     elif kind == "file":
         path = args[0]
         caption = " ".join(args[1:])
