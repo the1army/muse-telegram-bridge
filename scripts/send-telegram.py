@@ -138,6 +138,58 @@ def ensure_refresher():
         pass
 
 
+def _for_replied(for_id):
+    """True when the final reply for this id is already recorded
+    (1.2.3): status/typing for a replied id must never resurrect."""
+    if for_id is None:
+        return False
+    done, through = _replied_done(REPLIED_PATH)
+    return _is_done(for_id, done, through)
+
+
+def _sweep_orphans(chat_id, through_id=None):
+    """Orphan sweep (1.2.3): delete typing/status indicators whose
+    message is replied or at/below through_id (the final reply just
+    sent/refused as duplicate). A newer message's indicators survive.
+    Returns the number of indicator files removed."""
+    through = None
+    if through_id is not None:
+        base = str(through_id).removesuffix("-file")
+        if base.isdigit():
+            through = int(base)
+    swept = 0
+    for path, key in ((TYPING_PATH, "message_id"),
+                      (STATUS_PATH, "for_message_id")):
+        try:
+            info = json.load(open(path))
+        except Exception:
+            continue
+        mid = info.get(key)
+        if mid is None:
+            if through_id is None:
+                continue
+        else:
+            base = str(mid).removesuffix("-file")
+            if not base.isdigit():
+                continue
+            if not (_for_replied(base) or (through is not None
+                                           and int(base) <= through)):
+                continue
+        if path == STATUS_PATH and info.get("status_message_id"):
+            try:
+                call("deleteMessage",
+                     {"chat_id": chat_id,
+                      "message_id": info["status_message_id"]})
+            except Exception:
+                pass
+        try:
+            os.unlink(path)
+            swept += 1
+        except OSError:
+            pass
+    return swept
+
+
 def renew_typing(chat_id, for_id, seconds=900):
     """Extend typing while work is provably ongoing.
 
@@ -152,6 +204,9 @@ def renew_typing(chat_id, for_id, seconds=900):
     shows "typing...". Expiry is a 15-minute backstop (matching the
     claimed-batch recovery window), not the normal stop: the reply
     deletes the flag the moment it lands."""
+    if _for_replied(for_id):
+        _sweep_orphans(chat_id, for_id)
+        return False
     try:
         try:
             info = json.load(open(TYPING_PATH))
@@ -170,8 +225,9 @@ def renew_typing(chat_id, for_id, seconds=900):
             json.dump(info, f)
         os.replace(tmp, TYPING_PATH)
     except Exception:
-        return
+        return False
     ensure_refresher()
+    return True
 
 
 def disarm_typing():
@@ -182,26 +238,10 @@ def disarm_typing():
 
 
 def clear_status(chat_id, for_id=None):
-    """Delete the live-status message recorded in STATUS_PATH, if any.
-
-    Only when it belongs to this reply: a newer incoming message's status
-    must survive an older reply landing after it."""
-    try:
-        info = json.load(open(STATUS_PATH))
-    except Exception:
-        return
-    if for_id is not None and str(info.get("for_message_id")) not in (
-            str(for_id), "None"):
-        return
-    try:
-        call("deleteMessage", {"chat_id": chat_id,
-                               "message_id": info["status_message_id"]})
-    except Exception:
-        pass
-    try:
-        os.unlink(STATUS_PATH)
-    except OSError:
-        pass
+    """Orphan sweep on the final reply (1.2.3): delete typing/status
+    for this or any older/replied message; a newer incoming message's
+    indicators must survive an older reply landing after it."""
+    _sweep_orphans(chat_id, for_id)
 
 
 
@@ -309,12 +349,21 @@ def main():
         sys.exit(__doc__)
     kind, chat_id = sys.argv[1], sys.argv[2]
     if kind == "typing":
-        seconds = min(900, int(sys.argv[3])) if len(sys.argv) > 3 else 900
+        targs = sys.argv[3:]
+        t_for = None
+        if len(targs) >= 2 and targs[0] == "--for":
+            t_for, targs = targs[1], targs[2:]
+        if _for_replied(t_for):
+            _sweep_orphans(chat_id, t_for)
+            print(json.dumps({"ok": True, "stale": True, "for": t_for}))
+            return
+        seconds = min(900, int(targs[0])) if targs else 900
         parent = os.path.dirname(os.path.abspath(TYPING_PATH))
         os.makedirs(parent, exist_ok=True)
         tmp = TYPING_PATH + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"chat_id": int(chat_id), "message_id": None,
+            json.dump({"chat_id": int(chat_id),
+                       "message_id": int(t_for) if str(t_for).isdigit() else None,
                        "expires": int(time.time()) + seconds}, f)
         os.replace(tmp, TYPING_PATH)
         ensure_refresher()
@@ -335,6 +384,18 @@ def main():
         s_for = None
         if len(sargs) >= 2 and sargs[0] == "--for":
             s_for, sargs = sargs[1], sargs[2:]
+        # Replied guard (1.2.3): a stale worker's status edit/recreate
+        # after the final reply must not resurrect status or typing.
+        _status_for = s_for
+        if _status_for is None:
+            try:
+                _status_for = json.load(open(STATUS_PATH)).get("for_message_id")
+            except Exception:
+                _status_for = None
+        if _for_replied(_status_for):
+            _sweep_orphans(chat_id, _status_for)
+            print(json.dumps({"ok": True, "stale": True, "for": _status_for}))
+            return
         try:
             try:
                 info = json.load(open(STATUS_PATH))
@@ -383,6 +444,10 @@ def main():
                        {"chat_id": chat_id,
                         "message_id": info["status_message_id"],
                         "text": " ".join(sargs)})
+            if out.get("ok") and _for_replied(s_for):
+                _sweep_orphans(chat_id, s_for)
+                print(json.dumps({"ok": True, "stale": True, "for": s_for}))
+                return
             if out.get("ok"):
                 # Still working => keep "typing..." alive too. The edit
                 # itself clears the chat action in the Telegram client
@@ -432,10 +497,12 @@ def main():
         sys.exit(2)
     done, through = _replied_done(REPLIED_PATH)
     if _is_done(for_id, done, through):
+        _sweep_orphans(chat_id, for_id)
         print(json.dumps({"ok": True, "duplicate": True, "for": for_id}))
         return
     _attempts=_read_attempts(REPLIED_PATH, for_id)
     if _attempts and _attempts[-1].get("state") in ("sending","ambiguous","failed-terminal"):
+        _sweep_orphans(chat_id, for_id)
         print(json.dumps({"ok": True, "duplicate": True, "locked_final": True, "for": for_id}))
         return
     if sum(1 for r in _attempts if r.get("state")=="failed") >= 3:
@@ -470,7 +537,16 @@ def main():
                               "fallback": "send text with same --for"}))
             sys.exit(2)
     _record_attempt(REPLIED_PATH, for_id, "sending")
-    disarm_typing()
+    try:
+        _tinfo = json.load(open(TYPING_PATH))
+        _tmid = _tinfo.get("message_id")
+        _fbase = str(for_id).removesuffix("-file")
+        if _tmid is None or str(_tmid) == _fbase or (
+                str(_tmid).isdigit() and _fbase.isdigit()
+                and int(_tmid) <= int(_fbase)):
+            disarm_typing()
+    except Exception:
+        pass
     try:
       if kind == "text":
         out = call("sendMessage", {"chat_id": chat_id, "text": args[0], "reply_markup": json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"}],[{"text":"🪙 مصرف توکن ها"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)})
@@ -488,6 +564,7 @@ def main():
         raise
     except Exception as e:
         _record_attempt(REPLIED_PATH, for_id, "ambiguous")
+        _sweep_orphans(chat_id, for_id)
         print(json.dumps({"ok": False, "ambiguous": True, "locked_final": True, "for": for_id, "error": str(e)[:120]}))
         return
     if out.get("ok"):
@@ -503,6 +580,8 @@ def main():
     if not out.get("ok"):
         _fails=sum(1 for r in _read_attempts(REPLIED_PATH, for_id) if r.get("state")=="failed")+1
         _record_attempt(REPLIED_PATH, for_id, "failed-terminal" if _fails>=3 else "failed")
+        if _fails>=3:
+            _sweep_orphans(chat_id, for_id)
     print(json.dumps({"ok": out.get("ok"),
                       "message_id": (out.get("result") or {}).get("message_id")}))
 
