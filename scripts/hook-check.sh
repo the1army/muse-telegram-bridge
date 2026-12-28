@@ -314,7 +314,7 @@ for path in glob.glob(os.path.join(os.path.dirname(os.environ['LOCAL_Q']), 'proc
         pass
 context = sorted({c['message_id']: c for c in context}.values(), key=lambda c: c.get('message_id') or 0)[-10:]
 print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, 'context_previous_10': context,
- 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>. Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now, never wait for the 900s lease; on a recovery wake re-read unanswered claimed-*.jsonl and answer promptly (the send --for guard prevents duplicates).'}, ensure_ascii=False))
+ 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>; if any item attachment is voice/audio or user explicitly asks voice, use voice command (send auto-converts text to Mana voice as backstop, text only on TTS failure). Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now, never wait for the 900s lease; on a recovery wake re-read unanswered claimed-*.jsonl and answer promptly (the send --for guard prevents duplicates).'}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       CLAIMED_OK=0
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
