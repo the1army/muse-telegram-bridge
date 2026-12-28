@@ -253,7 +253,7 @@ def enqueue(item):
         # Dedupe redelivery after a crash before offset save.
         raw_mid = item.get("message_id")
         mid = _item_key(item)
-        if item.get("kind") == "callback":
+        if item.get("kind") in ("callback", "reaction"):
             # A press queued before /cancel is cancelled; a fresh press
             # after /cancel is new intent even on an old bot message.
             tomb_ts = cancel_before_ts()
@@ -279,6 +279,11 @@ def enqueue(item):
                             return False
                 except Exception:
                     pass
+        _pend = _pop_pending_reactions()
+        if _pend:
+            _ctx = item.get("context") if isinstance(item.get("context"), dict) else {}
+            _ctx["pending_reactions"] = _pend
+            item["context"] = _ctx
         with open(QUEUE_PATH, "a") as f:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
             f.flush()
@@ -826,7 +831,7 @@ def cancel_local_work(tombstone=None):
                 rec=_loads(line); mid=rec.get("message_id"); key=_item_key(rec)
                 try: mid_int=int(mid) if mid is not None else None
                 except Exception: mid_int=None
-                if rec.get("kind")=="callback" or (mid_int is not None and mid_int<tombstone):
+                if rec.get("kind") in ("callback","reaction") or (mid_int is not None and mid_int<tombstone):
                     if key is not None: ids.append(key)
                     cancelled.append(line)
                 else: keep.append(line)
@@ -1219,6 +1224,92 @@ def handle_command(msg, update_id=None):
     return True
 
 
+# --- 1.8.0: reactions (awake event / asleep stored) ---
+def _pending_reactions_path():
+    return os.path.join(os.path.dirname(os.path.abspath(QUEUE_PATH)), "pending-reactions.jsonl")
+
+def _reaction_emojis(lst):
+    out=[]
+    for r in lst or []:
+        if isinstance(r,dict):
+            if r.get("type")=="emoji" and r.get("emoji"): out.append(str(r["emoji"]))
+            elif r.get("type")=="custom_emoji": out.append("[custom]")
+            elif r.get("type")=="paid": out.append("⭐")
+    return out
+
+def _reaction_item(rx, update_id=None):
+    """Small reaction event item; reply_for rx-<update_id> exactly-once."""
+    chat=rx.get("chat") or {}; user=rx.get("user") or {}
+    old=_reaction_emojis(rx.get("old_reaction")); new=_reaction_emojis(rx.get("new_reaction"))
+    mid=rx.get("message_id")
+    if new and not old: desc=" ".join(new)
+    elif old and not new: desc="برداشته شد ("+" ".join(old)+")"
+    else: desc=(" ".join(old) or "∅")+" ← "+(" ".join(new) or "∅")
+    text=f"[ری‌اکشن: {desc} روی پیام {mid}]"
+    arrived=time.time()
+    return {"kind":"reaction","message_id":mid,
+            "reply_for":f"rx-{update_id}" if update_id is not None else f"rx-{mid}-{int(arrived)}",
+            "chat_id":chat.get("id"),"user_id":user.get("id"),
+            "username":user.get("username"),"text":text,
+            "reaction_old":old,"reaction_new":new,"reaction_message_id":mid,
+            "context":{"reaction":{"old":old,"new":new,"message_id":mid}},
+            "ts":rx.get("date") or int(arrived),"arrived_at":arrived}
+
+def _store_pending_reactions(items):
+    """Asleep reactions drained from Worker: local store only, dedupe by
+    reply_for; attached to the next enqueued item, never wake alone."""
+    path=_pending_reactions_path(); os.makedirs(os.path.dirname(path),exist_ok=True)
+    with open(path+".lock","a+") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        seen=set()
+        try:
+            for line in open(path):
+                if line.strip(): seen.add(_item_key(_loads(line)))
+        except Exception: pass
+        added=0
+        with open(path,"a") as f:
+            for it in items or []:
+                if not isinstance(it,dict) or _item_key(it) in seen: continue
+                f.write(json.dumps(it,ensure_ascii=False)+"\n"); seen.add(_item_key(it)); added+=1
+            f.flush(); os.fsync(f.fileno())
+        return added
+
+def _pop_pending_reactions():
+    path=_pending_reactions_path()
+    try:
+        with open(path+".lock","a+") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            rows=[]
+            try:
+                for line in open(path):
+                    if line.strip():
+                        r=_loads(line)
+                        if r: rows.append({k:r.get(k) for k in
+                            ("reply_for","reaction_old","reaction_new","reaction_message_id","text","ts")})
+            except Exception: pass
+            if rows:
+                tmp=path+".tmp"
+                with open(tmp,"w") as f: f.flush(); os.fsync(f.fileno())
+                os.replace(tmp,path)
+            return rows[-20:]
+    except Exception:
+        return []
+
+def handle_reaction(rx, st=None, update_id=None):
+    """Awake reaction (1.8.0): queue a small event; model may react,
+    reply, or no-reply. No typing/status is armed for a reaction."""
+    if not isinstance(rx,dict): return False
+    user=rx.get("user") or {}; chat=rx.get("chat") or {}
+    allowed=None
+    if isinstance(st,dict) and st.get("allowed_user_id"): allowed=st.get("allowed_user_id")
+    if allowed is None or str(user.get("id"))!=str(allowed): return False
+    if str(chat.get("id"))!=str(user.get("id")) or chat.get("type") not in (None,"private"):
+        return False
+    item=_reaction_item(rx,update_id)
+    if _message_replied(item["reply_for"]): return False
+    return enqueue(item)
+
+
 def handle_callback(cb, st=None, update_id=None):
     """Inline-button press (1.7.0): answer promptly, queue only for the
     private owner, exactly-once key cb-<update_id>. Local commands stay
@@ -1590,6 +1681,19 @@ def drain_cf_queue():
     if health.get("cancel_before_message_id"):
         set_cancel_before_message_id(health.get("cancel_before_message_id"))
     check_cancel_requested(health)
+    # Asleep reactions (1.8.0): stored in Worker meta, never queued/woken
+    # there. Drain into local pending store; attached to next item.
+    if health.get("pending_reactions"):
+        try:
+            _rx = _bridge_req("/reactions")
+            _items = _rx.get("items") or []
+            if _items:
+                _store_pending_reactions(_items)
+                _bridge_req("/reactions/ack", "POST",
+                            {"ids": [i.get("reply_for") for i in _items]})
+                log(f"cf drain: {len(_items)} asleep reaction(s) stored locally")
+        except Exception as e:
+            log(f"cf drain: reactions fetch failed: {e}")
     if not health.get("pending"):
         # Webhook can stay armed with an empty cloud queue (local commands
         # are answered in the Worker and never queued). An awake listener
@@ -1979,7 +2083,7 @@ def main():
             # one poll cycle or a healthy idle listener looks dead.
             resp = api("getUpdates",
                        {"offset": offset, "timeout": 25,
-                        "allowed_updates": json.dumps(["message", "callback_query"])},
+                        "allowed_updates": json.dumps(["message", "callback_query", "message_reaction"])},
                        timeout=40)
             if not resp.get("ok"):
                 desc = str(resp.get("description") or "")
@@ -1995,7 +2099,14 @@ def main():
                 pass
             backoff = 2
             for upd in resp.get("result") or []:
-                if "callback_query" in upd:
+                if "message_reaction" in upd:
+                    try:
+                        with HANDLE_LOCK:
+                            handle_reaction(upd["message_reaction"], st, upd.get("update_id"))
+                    except Exception as e:
+                        log(f"handle_reaction error (update {upd.get('update_id')}): {e}")
+                        _dead_letter(upd.get("message_reaction") or upd, e)
+                elif "callback_query" in upd:
                     try:
                         with HANDLE_LOCK:
                             handle_callback(upd["callback_query"], st, upd.get("update_id"))

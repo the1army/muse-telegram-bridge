@@ -1102,6 +1102,19 @@ def _allowed_chat(chat_id):
 def _paths():
     return TYPING_PATH, STATUS_PATH, REPLIED_PATH
 
+def _record_replied(replied_path, for_id, kind):
+    """Record completion in replied.jsonl under the shared lock (1.8.0
+    reaction/no-reply completion; same file send.py final replies use)."""
+    parent = os.path.dirname(os.path.abspath(replied_path))
+    os.makedirs(parent, exist_ok=True)
+    with open(replied_path + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(replied_path, "a") as f:
+            f.write(json.dumps({"for": str(for_id), "ts": int(time.time()),
+                                "kind": kind}) + "\n")
+            f.flush(); os.fsync(f.fileno())
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--mana-synth":
         sys.stdout.buffer.write(_mana_wav(sys.stdin.read()))
@@ -1221,6 +1234,54 @@ def main():
             os.replace(tmp, status_path)
         _emit({"ok": bool(out.get("ok")), "recreated": True})
         return 0 if out.get("ok") else 1
+    if kind in ("react", "unreact", "no-reply"):
+        # Reactions (1.8.0): react/unreact set/remove the bot reaction on
+        # a message; with --for rx-<update_id> it also completes that
+        # reaction event exactly once. no-reply completes a reaction-only
+        # event with nothing sent (model chose neither react nor reply),
+        # so the batch never requeues/re-wakes. Neither sweeps
+        # typing/status of other work.
+        if for_id is not None and not str(for_id).startswith("rx-"):
+            _emit({"ok": False, "error": f"{kind} --for must be rx-<update_id>"})
+            return 2
+        if kind == "no-reply":
+            if for_id is None:
+                _emit({"ok": False, "error": "no-reply needs --for rx-<update_id>"})
+                return 2
+            _done, _through = _replied_done(replied_path)
+            if _is_done(for_id, _done, _through):
+                _emit({"ok": True, "stale": True, "for": for_id}); return 0
+            _record_replied(replied_path, for_id, "no-reply")
+            _emit({"ok": True, "no_reply": True, "for": for_id}); return 0
+        if not args or not str(args[0]).isdigit():
+            _emit({"ok": False, "error": f"{kind} needs a numeric message_id"})
+            return 2
+        emoji = args[1] if len(args) > 1 else ""
+        if kind == "react" and (not emoji or len(emoji) > 16):
+            _emit({"ok": False, "error": "react needs one emoji"})
+            return 2
+        if for_id is not None:
+            _done, _through = _replied_done(replied_path)
+            if _is_done(for_id, _done, _through):
+                _emit({"ok": True, "stale": True, "for": for_id}); return 0
+        reaction = ([{"type": "emoji", "emoji": emoji}]
+                    if kind == "react" else [])
+        try:
+            out = _tg("setMessageReaction",
+                      {"chat_id": chat_id, "message_id": args[0],
+                       "reaction": json.dumps(reaction, ensure_ascii=False)})
+        except Exception as e:
+            _emit({"ok": False, "error": _safe_error(e)}); return 1
+        if not out.get("ok"):
+            _emit({"ok": False,
+                   "error": _safe_error(out.get("description") or "react failed")})
+            return 1
+        if for_id is not None:
+            _record_replied(replied_path, for_id, kind)
+        _emit({"ok": True, "message_id": int(args[0]),
+               "reaction": emoji if kind == "react" else None,
+               "for": for_id})
+        return 0
     if kind in ("edit", "edit-caption", "remove-buttons"):
         # Edit a bot message / remove its inline buttons (1.7.0). Not a
         # final reply: never consumes --for, never sweeps typing/status.

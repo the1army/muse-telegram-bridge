@@ -194,7 +194,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.7.0";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.8.0";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -523,8 +523,8 @@ function expectedWebhookUrl(env, origin) {
 function webhookExact(info, env, origin) {
   const r = info && info.result;
   return !!(info && info.ok && r && r.url === expectedWebhookUrl(env, origin) &&
-    Array.isArray(r.allowed_updates) && r.allowed_updates.length === 2 &&
-    r.allowed_updates[0] === "message" && r.allowed_updates[1] === "callback_query");
+    Array.isArray(r.allowed_updates) && r.allowed_updates.length === 3 &&
+    r.allowed_updates[0] === "message" && r.allowed_updates[1] === "callback_query" && r.allowed_updates[2] === "message_reaction");
 }
 // Arm-always in sleep (1.1.1): getWebhookInfo cannot prove the secret
 // token, so every asleep cron tick re-sets the exact URL + secret +
@@ -572,7 +572,7 @@ async function armWebhookExact(env, origin, opts = {}) {
     const info = await tg(env, "getWebhookInfo", {});
     const r = info && info.result;
     if (!r || r.url !== want) drift.push("url");
-    if (!r || !Array.isArray(r.allowed_updates) || r.allowed_updates.length !== 2 || r.allowed_updates[0] !== "message" || r.allowed_updates[1] !== "callback_query") drift.push("allowed_updates");
+    if (!r || !Array.isArray(r.allowed_updates) || r.allowed_updates.length !== 3 || r.allowed_updates[0] !== "message" || r.allowed_updates[1] !== "callback_query" || r.allowed_updates[2] !== "message_reaction") drift.push("allowed_updates");
   } catch (e) { drift.push("info"); }
   if (!opts.force) {
     // Race guard: listener may have revived while we checked drift.
@@ -582,7 +582,7 @@ async function armWebhookExact(env, origin, opts = {}) {
   }
   const out = await tg(env, "setWebhook", {
     url: want, secret_token: env.WEBHOOK_SECRET,
-    allowed_updates: ["message", "callback_query"], drop_pending_updates: false,
+    allowed_updates: ["message", "callback_query", "message_reaction"], drop_pending_updates: false,
   });
   if (!out.ok) return `fail:${safeErr(out.description || "setWebhook", "setWebhook")}`;
   // Menu ensure is 5 extra Telegram calls; running it every asleep
@@ -690,6 +690,53 @@ async function handleLocalCommand(env, msg, cmd) {
   return Response.json({ ok: true, local_command: cmd, queued: false, wake: "none" });
 }
 
+
+// --- 1.8.0: reactions in sleep: store only, never queue/wake ---
+function reactionEmojis(lst) {
+  const out = [];
+  for (const r of Array.isArray(lst) ? lst : []) {
+    if (!r || typeof r !== "object") continue;
+    if (r.type === "emoji" && r.emoji) out.push(String(r.emoji));
+    else if (r.type === "custom_emoji") out.push("[custom]");
+    else if (r.type === "paid") out.push("⭐");
+  }
+  return out;
+}
+async function pendingReactions(env) {
+  try {
+    const v = JSON.parse((await getMeta(env, "pending_reactions")) || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch (e) { return []; }
+}
+async function storeReaction(env, upd) {
+  const rx = upd.message_reaction || {};
+  const chat = rx.chat || {}, user = rx.user || {};
+  if (String(chat.id) !== String(env.ALLOWED_USER_ID) ||
+      String(user.id) !== String(env.ALLOWED_USER_ID) ||
+      (chat.type && chat.type !== "private"))
+    return "not-private-owner";
+  const oldR = reactionEmojis(rx.old_reaction);
+  const newR = reactionEmojis(rx.new_reaction);
+  const mid = rx.message_id;
+  const desc = newR.length && !oldR.length ? newR.join(" ")
+    : oldR.length && !newR.length ? `برداشته شد (${oldR.join(" ")})`
+    : `${oldR.join(" ") || "∅"} ← ${newR.join(" ") || "∅"}`;
+  const item = { kind: "reaction", message_id: mid,
+    reply_for: `rx-${upd.update_id}`, chat_id: chat.id, user_id: user.id,
+    username: user.username || null,
+    text: `[ری‌اکشن: ${desc} روی پیام ${mid}]`,
+    reaction_old: oldR, reaction_new: newR, reaction_message_id: mid,
+    context: { reaction: { old: oldR, new: newR, message_id: mid } },
+    ts: rx.date || Math.floor(Date.now() / 1000),
+    arrived_at: Math.floor(Date.now() / 1000) };
+  const rows = await pendingReactions(env);
+  if (rows.some((r) => r && r.reply_for === item.reply_for)) return "duplicate";
+  rows.push(item);
+  await setMeta(env, "pending_reactions",
+    JSON.stringify(rows.slice(-20)));
+  return "stored";
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -728,7 +775,7 @@ export default {
           pending_update_count: r.pending_update_count || 0,
           last_error_date: r.last_error_date || null };
       } catch (e) { webhookInfo = { ok: false }; }
-      return Response.json({ ok: true, version: BRIDGE_VERSION, pending: n.c,
+      return Response.json({ ok: true, version: BRIDGE_VERSION, pending: n.c, pending_reactions: (await pendingReactions(env)).length,
         oldest_pending_age_secs: n.oldest ? now - Number(n.oldest) : null,
         unanswered_claimed: eff.claimed,
         unanswered_claimed_raw: Number(await getMeta(env, "unanswered_claimed")) || 0,
@@ -904,6 +951,13 @@ export default {
       if (!(await hasValidWebhookSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const upd = await req.json().catch(() => null);
+      if (upd && upd.message_reaction) {
+        // Sleep reaction (1.8.0): store only. No queue row, no typing,
+        // no status, no wake email, no model token. The awake listener
+        // drains it into pending-reactions and attaches to next item.
+        const stored = await storeReaction(env, upd);
+        return Response.json({ ok: true, reaction: stored, wake: "none" });
+      }
       let msg = upd && upd.message;
       let callback = null;
       if (!msg && upd && upd.callback_query) {
@@ -1071,6 +1125,21 @@ export default {
         has_more: (results || []).length > limit });
     }
 
+    if (url.pathname === "/reactions" && req.method === "GET") {
+      if (!(await hasValidQueueSecret(req, env)))
+        return new Response("forbidden", { status: 403 });
+      return Response.json({ ok: true, items: await pendingReactions(env) });
+    }
+    if (url.pathname === "/reactions/ack" && req.method === "POST") {
+      if (!(await hasValidQueueSecret(req, env)))
+        return new Response("forbidden", { status: 403 });
+      const body = await req.json().catch(() => ({}));
+      const ids = new Set(Array.isArray(body && body.ids) ? body.ids : []);
+      const rows = (await pendingReactions(env))
+        .filter((r) => !ids.has(r && r.reply_for));
+      await setMeta(env, "pending_reactions", JSON.stringify(rows));
+      return Response.json({ ok: true, remaining: rows.length });
+    }
     if (url.pathname === "/queue/ack" && req.method === "POST") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
