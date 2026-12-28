@@ -226,8 +226,8 @@ def _sweep_orphans(chat_id, through_id=None):
     sent/refused as duplicate). A newer message's indicators survive.
     Returns the number of indicator files removed."""
     through = None
-    if through_id is not None:
-        base = str(through_id).removesuffix("-file")
+    if through_id is not None and not str(through_id).endswith("-file"):
+        base = str(through_id)
         if base.isdigit():
             through = int(base)
     swept = 0
