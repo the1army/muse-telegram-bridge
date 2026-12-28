@@ -25,3 +25,14 @@ database_id = "PASTE-D1-UUID-HERE"
 #   wrangler secret put GMAIL_APP_PASSWORD
 #   wrangler secret put WEBHOOK_SECRET
 #   wrangler secret put QUEUE_SECRET
+
+# 1.9.4 exact sleep watchdog: alarm fires exactly 60s after the last
+# heartbeat (cron above stays as fallback). Without this binding the
+# bridge still works on the per-minute cron, with the 60-120s window.
+[[durable_objects.bindings]]
+name = "WATCHDOG"
+class_name = "WatchdogAlarm"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WatchdogAlarm"]
