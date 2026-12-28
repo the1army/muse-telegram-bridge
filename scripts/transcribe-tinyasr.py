@@ -14,8 +14,19 @@ Modes:
                    to stdout, timing to stderr. Auto-starts the service
                    (detached) if the socket is dead, waiting for load.
 
-Install: pip install tinyasr==0.2.0 in .venv-stt (GPL-3.0-or-later;
-personal bridge use). Model name via BRIDGE_TINYASR_MODEL (default
+Install beside listener.py:
+  python3 -m venv .venv-stt
+  .venv-stt/bin/pip install tinyasr==0.2.0
+(pulls av>=19.0.2,<20 and platformdirs>=4,<5; ffmpeg on PATH is needed
+for the Cloudflare/faster-whisper fallbacks). GPL-3.0-or-later.
+The en-fa model (30,111,631 bytes, sha256
+026ec5da9f9eede7619f2c18e1fe2766a389dd6368f998572d2edc7cb9e36411) and
+Silero VAD (1,936,861 bytes) auto-download on first run, SHA-256
+verified, into ~/.cache/tinyasr/ from:
+  https://raw.githubusercontent.com/dkaraush/tinyasr/b96f6cd1c8d98f86b74098f58cad70a89b64b7c6/models/en-fa.tzf.gz
+  https://raw.githubusercontent.com/dkaraush/tinyasr/b96f6cd1c8d98f86b74098f58cad70a89b64b7c6/models/silero_vad.onnx.gz
+Mirror: https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-fa.tzf.gz
+Warm/test: .venv-stt/bin/python scripts/transcribe-tinyasr.py --ping Model name via BRIDGE_TINYASR_MODEL (default
 en-fa, the fastest/most accurate on the owner's colloquial voices in
 the 2026-12-28 paired test: 12.1x faster than Cloudflare).
 """
