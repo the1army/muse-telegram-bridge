@@ -228,7 +228,10 @@ async function cleanupOldQueue(env) {
   if (row && now - Number(row.v) < CLEANUP_EVERY) return;
   try {
     await env.DB.prepare(
-      "DELETE FROM queue WHERE done=1 AND acked_at IS NOT NULL AND acked_at < ?"
+      "DELETE FROM queue WHERE done=1 AND ((acked_at IS NOT NULL AND acked_at < ?) OR (acked_at IS NULL AND ts < ?))"
+    ).bind(now - CLEANUP_AFTER, now - CLEANUP_AFTER).run();
+    await env.DB.prepare(
+      "DELETE FROM meta WHERE k='cancel_requested' AND CAST(v AS INTEGER) < ?"
     ).bind(now - CLEANUP_AFTER).run();
     await env.DB.prepare(
       "INSERT INTO meta(k,v) VALUES('last_cleanup',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
@@ -254,6 +257,52 @@ async function cancelRequested(env) {
     return !!(r && Number(r.v) > 0);
   } catch (e) { return false; }
 }
+
+async function cancelBeforeMessageId(env) {
+  try {
+    const r = await env.DB.prepare("SELECT v FROM meta WHERE k='cancel_before_message_id'").first();
+    return r ? Number(r.v) || 0 : 0;
+  } catch (e) { return 0; }
+}
+async function setCancelBeforeMessageId(env, value) {
+  const next = Math.max(await cancelBeforeMessageId(env), Number(value) || 0);
+  if (next > 0) await env.DB.prepare(
+    "INSERT INTO meta(k,v) VALUES('cancel_before_message_id',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+  ).bind(String(next)).run();
+  return next;
+}
+function expectedWebhookUrl(env, origin) {
+  const base = env.WORKER_URL ? env.WORKER_URL.replace(/\/$/, "") : origin;
+  return base ? `${base}/webhook` : "";
+}
+function webhookExact(info, env, origin) {
+  const r = info && info.result;
+  return !!(info && info.ok && r && r.url === expectedWebhookUrl(env, origin) &&
+    Array.isArray(r.allowed_updates) && r.allowed_updates.length === 1 &&
+    r.allowed_updates[0] === "message");
+}
+// Arm-always in sleep (1.1.1): getWebhookInfo cannot prove the secret
+// token, so every asleep cron tick re-sets the exact URL + secret +
+// allowed_updates instead of trusting a merely non-empty URL. This
+// repairs URL/allowed_updates drift and refreshes the secret each tick;
+// pending updates are kept (drop_pending_updates:false).
+async function armWebhookExact(env, origin) {
+  const want = expectedWebhookUrl(env, origin);
+  if (!want) return "fail:no-worker-url";
+  let drift = [];
+  try {
+    const info = await tg(env, "getWebhookInfo", {});
+    const r = info && info.result;
+    if (!r || r.url !== want) drift.push("url");
+    if (!r || !Array.isArray(r.allowed_updates) || r.allowed_updates.length !== 1 || r.allowed_updates[0] !== "message") drift.push("allowed_updates");
+  } catch (e) { drift.push("info"); }
+  const out = await tg(env, "setWebhook", {
+    url: want, secret_token: env.WEBHOOK_SECRET,
+    allowed_updates: ["message"], drop_pending_updates: false,
+  });
+  if (!out.ok) return `fail:${String(out.description || "setWebhook").slice(0, 120)}`;
+  return drift.length ? `repaired:${drift.join("+")}+secret` : "armed-always:exact+secret-refreshed";
+}
 async function handleLocalCommand(env, msg, cmd) {
   const now = Math.floor(Date.now() / 1000);
   const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
@@ -268,7 +317,7 @@ async function handleLocalCommand(env, msg, cmd) {
     let webhookText = "نامشخص";
     try {
       const info = await tg(env, "getWebhookInfo", {});
-      if (info && info.ok) webhookText = info.result && info.result.url ? "True" : "False";
+      if (info && info.ok) webhookText = webhookExact(info, env) ? "True" : "False";
     } catch (e) {}
     reply = "📊 وضعیت پل\n" +
       `شنونده: ${awake ? "فعال" : "خواب"} (آخرین ضربان ${ageText} پیش)\n` +
@@ -303,8 +352,9 @@ async function handleLocalCommand(env, msg, cmd) {
       if (r.status_message_id)
         await tg(env, "deleteMessage", { chat_id: msg.chat.id, message_id: r.status_message_id }).catch(() => {});
     }
+    const tombstone = await setCancelBeforeMessageId(env, msg.message_id);
     if (pending.length)
-      await env.DB.prepare("UPDATE queue SET done=1 WHERE done=0 AND chat_id=?").bind(msg.chat.id).run();
+      await env.DB.prepare("UPDATE queue SET done=1, acked_at=? WHERE done=0 AND chat_id=? AND (message_id IS NULL OR message_id < ?)").bind(now, msg.chat.id, tombstone).run();
     await env.DB.prepare(
       "INSERT INTO meta(k,v) VALUES('cancel_requested',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
     ).bind(String(now)).run();
@@ -332,7 +382,7 @@ export default {
           "SELECT k,v FROM meta WHERE k IN ('cron_last_tick','cron_heartbeat_age','cron_arm')").all();
         for (const r of rows.results || []) cronMeta[r.k] = r.v;
       } catch (e) {}
-      return Response.json({ ok: true, pending: n.c, unanswered_claimed: claimedMeta ? Number(claimedMeta.v) || 0 : 0, cancel_requested: await cancelRequested(env), cron: cronMeta,
+      return Response.json({ ok: true, pending: n.c, unanswered_claimed: claimedMeta ? Number(claimedMeta.v) || 0 : 0, cancel_requested: await cancelRequested(env), cancel_before_message_id: await cancelBeforeMessageId(env), cron: cronMeta,
         last_poll_age_secs: poll ? now - Number(poll.v) : null,
         awake: !!(poll && now - Number(poll.v) < AWAKE_WINDOW),
         has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
@@ -354,7 +404,10 @@ export default {
         await env.DB.prepare(
           "INSERT INTO meta(k,v) VALUES('unanswered_claimed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
         ).bind(String(unanswered)).run();
-      return Response.json({ ok: true, awake: true, unanswered_claimed: unanswered, cancel_requested: await cancelRequested(env) });
+      const tombstone = body && Number.isInteger(body.cancel_before_message_id)
+        ? await setCancelBeforeMessageId(env, body.cancel_before_message_id)
+        : await cancelBeforeMessageId(env);
+      return Response.json({ ok: true, awake: true, unanswered_claimed: unanswered, cancel_requested: await cancelRequested(env), cancel_before_message_id: tombstone });
     }
 
     if (url.pathname === "/cancel-ack" && req.method === "POST") {
@@ -364,7 +417,15 @@ export default {
         env.DB.prepare("DELETE FROM meta WHERE k='cancel_requested'"),
         env.DB.prepare("INSERT INTO meta(k,v) VALUES('unanswered_claimed','0') ON CONFLICT(k) DO UPDATE SET v='0'"),
       ]);
-      return Response.json({ ok: true, cancel_requested: false, unanswered_claimed: 0 });
+      return Response.json({ ok: true, cancel_requested: false, unanswered_claimed: 0, cancel_before_message_id: await cancelBeforeMessageId(env) });
+    }
+
+    if (url.pathname === "/cancel-tombstone" && req.method === "POST") {
+      if (!(await hasValidQueueSecret(req, env)))
+        return new Response("forbidden", { status: 403 });
+      const body = await req.json().catch(() => null);
+      const tombstone = await setCancelBeforeMessageId(env, body && body.cancel_before_message_id);
+      return Response.json({ ok: true, cancel_before_message_id: tombstone });
     }
 
     if (url.pathname === "/usage-cache" && req.method === "POST") {
@@ -400,18 +461,16 @@ export default {
       const out = await tg(env, "getWebhookInfo", {});
       const r = out.result || {};
       return Response.json({ ok: out.ok, url: r.url || "",
+        allowed_updates: r.allowed_updates || [],
+        exact: webhookExact(out, env, url.origin),
         pending_update_count: r.pending_update_count || 0 });
     }
 
     if (url.pathname === "/setup" && req.method === "POST") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
-      const hook = `${url.origin}/webhook`;
-      const out = await tg(env, "setWebhook", {
-        url: hook, secret_token: env.WEBHOOK_SECRET,
-        allowed_updates: ["message"], drop_pending_updates: false,
-      });
-      return Response.json({ setWebhook: out.ok, description: out.description || null });
+      const arm = await armWebhookExact(env, url.origin);
+      return Response.json({ setWebhook: !arm.startsWith("fail:"), arm, description: arm.startsWith("fail:") ? arm.slice(5) : null });
     }
 
     if (url.pathname === "/webhook" && req.method === "POST") {
@@ -424,6 +483,8 @@ export default {
         return Response.json({ ok: true, ignored: "not-allowlisted" });
       const cmd = localCommand(msg);
       if (cmd) return handleLocalCommand(env, msg, cmd);
+      if (msg.message_id && msg.message_id < await cancelBeforeMessageId(env))
+        return Response.json({ ok: true, ignored: "cancelled-before" });
       let attachment = null, fileId = null, fileName = null, fileSize = null;
       for (const f of ["document", "photo", "video", "audio", "voice", "animation", "video_note"]) {
         if (msg[f]) {
