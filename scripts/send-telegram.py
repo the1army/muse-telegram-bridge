@@ -280,21 +280,186 @@ def _record_attempt(replied_path, for_id, state):
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-def synthesize_voice(text):
-    """Persian TTS -> ogg/opus: Edge fa-IR-FaridNeural colloquial (-5% rate, -2Hz pitch) primary, Piper Ganji offline fallback; female: BRIDGE_TTS_VOICE=fa-IR-DilaraNeural.
-    Model: $BRIDGE_TTS_MODEL or state/tts/fa_IR-ganji-medium.onnx
-    next to this script (repo layout: ../state/tts/). Raises on failure;
-    caller must then fall back to a text reply (nothing sent yet)."""
+def _mana_dir():
+    cands = [os.environ.get("BRIDGE_TTS_MANA_DIR"),
+             os.path.join(HERE, "state", "tts", "tiny-ava"),
+             os.path.join(HERE, "..", "state", "tts", "tiny-ava")]
+    for c in cands:
+        if c and os.path.isfile(os.path.join(c, "tiny-ava-v2.onnx")):
+            return c
+    return None
 
-    # Edge neural first (Iranian fa-IR), Piper fallback below. Text goes to
-    # Microsoft's unofficial Edge endpoint; BRIDGE_TTS_ENGINE=piper forces local.
+def _mana_wav(text):
+    """Mana (tiny-ava v2 voice 2, real studio FA female, CC BY 4.0,
+    Powered by tiny-ava (Mehdi Allahyari / OncillaAI)) local synthesis.
+    Persian G2P (persian-g2p-tiny, MIT) + tiny-ava ONNX, fully offline.
+    Returns wav bytes (24kHz mono). Raises on failure."""
+    import re as _re
+    base = _mana_dir()
+    if not base:
+        raise RuntimeError("mana model not found (state/tts/tiny-ava)")
+    try:
+        import numpy as _np, onnxruntime as _ort
+    except ImportError:
+        # Re-exec this file under .venv-tts (has onnxruntime) in hidden mode.
+        for cand in (os.path.join(HERE, ".venv-tts", "bin", "python"),
+                     os.path.join(HERE, "..", ".venv-tts", "bin", "python")):
+            if os.path.isfile(cand):
+                r = subprocess.run([cand, os.path.abspath(__file__), "--mana-synth"],
+                                   input=text.encode(), capture_output=True, timeout=180)
+                if r.returncode == 0 and len(r.stdout) > 44:
+                    return r.stdout
+                raise RuntimeError("mana synth failed: " + r.stderr.decode()[-200:])
+        raise RuntimeError("onnxruntime not available (.venv-tts)")
+    meta = json.load(open(os.path.join(base, "tiny-ava-v2.json")))
+    sym = {s: i for i, s in enumerate(meta["symbols"])}
+    phones = set(meta["symbols"][17:]); vowels = set(meta["symbols"][46:])
+    char_map = {"ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه", "ۀ": "ه", "أ": "ا",
+                "إ": "ا", "ٱ": "ا", "ـ": "", "​": "", "‍": "", "﻿": "",
+                " ": " ", "،": ",", "؟": "?", "؛": ";", "«": '"', "»": '"'}
+    s = "".join(char_map.get(c, c) for c in text)
+    s = _re.sub(r"[ً-ٍْ-ٰٟ]", "", s)
+    s = _re.sub(r"\s+", " ", s).strip()
+    if s and s[-1] not in ".!?…,;:":
+        s += "."
+    enc = _ort.InferenceSession(os.path.join(base, "g2p", "g2p_encoder.onnx"),
+                                providers=["CPUExecutionProvider"])
+    dec = _ort.InferenceSession(os.path.join(base, "g2p", "g2p_decoder.onnx"),
+                                providers=["CPUExecutionProvider"])
+    repr1 = {"a": "a", "A": "ɑ", "e": "e", "o": "o", "i": "i", "u": "u",
+             "p": "p", "b": "b", "t": "t", "d": "d", "k": "k", "g": "ɡ",
+             "q": "q", "?": "ʔ", "f": "f", "v": "v", "s": "s", "z": "z",
+             "S": "ʃ", "Z": "ʒ", ";": "ʒ", "x": "x", "h": "h", "C": "tʃ",
+             "j": "dʒ", "m": "m", "n": "n", "l": "l", "r": "r", "y": "j"}
+    def g2p(clause):
+        ids = _np.array([[b + 3 for b in clause.encode()] + [1]], dtype=_np.int64)
+        attn = _np.ones_like(ids)
+        hidden = enc.run(None, {"input_ids": ids, "attention_mask": attn})[0]
+        dec_ids = [0]
+        for _ in range(256):
+            logits = dec.run(None, {
+                "decoder_input_ids": _np.array([dec_ids], dtype=_np.int64),
+                "encoder_hidden_states": hidden,
+                "encoder_attention_mask": attn})[0]
+            best = int(_np.argmax(logits[0, -1]))
+            if best == 1:
+                break
+            dec_ids.append(best)
+        return bytes(i - 3 for i in dec_ids[1:] if 3 <= i <= 258).decode("utf-8", "ignore").strip()
+    def words_of(repr_text):
+        out = []
+        for raw in repr_text.split():
+            m = _re.match(r"^(.*?)-(ye|e)$", raw)
+            stem = (m.group(1) if m and m.group(1) else raw).replace("-", "")
+            ez = m.group(2) if m and m.group(1) else ""
+            if len(stem) >= 2 and stem[0] == "?" and stem[1] in "aAeoiu":
+                stem = stem[1:]
+            ph, i = [], 0
+            while i < len(stem):
+                if stem[i:i+2] == "zh":
+                    ph.append(["ʒ", 0]); i += 2; continue
+                ipa = repr1.get(stem[i])
+                if ipa:
+                    ph.append([ipa, 0])
+                i += 1
+            for j in range(len(ph) - 1, -1, -1):
+                if ph[j][0] in vowels:
+                    ph[j][1] = 1; break
+            for ch in ez:
+                ipa = repr1.get(ch)
+                if ipa:
+                    ph.append([ipa, 2 if ipa in vowels else 0])
+            if ph:
+                out.append(ph)
+        return out
+    # Split long text into clauses so G2P/TTS stay in range.
+    clauses = [c.strip() for c in _re.split(r"(?<=[.!?…])\s+", s) if c.strip()] or [s]
+    chunks = []
+    for clause in clauses:
+        while len(clause) > 160:
+            cut = clause.rfind("،", 0, 160)
+            if cut < 40:
+                cut = clause.rfind(" ", 0, 160)
+            if cut < 40:
+                break
+            chunks.append(clause[:cut + 1]); clause = clause[cut + 1:].strip()
+        if clause:
+            chunks.append(clause)
+    tts = _ort.InferenceSession(os.path.join(base, "tiny-ava-v2.onnx"),
+                                providers=["CPUExecutionProvider"])
+    audios = []
+    for clause in chunks:
+        toks, stress = [sym["<bos>"]], [0]
+        for piece in _re.split(r"([,.!?;:…])", clause):
+            piece = piece.strip()
+            if not piece:
+                continue
+            if piece in ",.!?;:…" and piece in sym:
+                if toks[-1] != sym[piece]:
+                    toks.append(sym[piece]); stress.append(0)
+                continue
+            fa = "".join(c for c in piece if "؀" <= c <= "ۿ" or c in " ‌")
+            if not fa.strip():
+                continue
+            for w in words_of(g2p(fa.strip())):
+                if meta["symbols"][toks[-1]] in phones:
+                    toks.append(sym["<sp>"]); stress.append(0)
+                for ph, lvl in w:
+                    toks.append(sym.get(ph, sym["<unk>"]))
+                    stress.append(lvl if ph in phones else 0)
+        toks.append(sym["<eos>"]); stress.append(0)
+        if not any(meta["symbols"][t] in phones for t in toks):
+            continue
+        audio = tts.run(None, {
+            "tokens": _np.array([toks], dtype=_np.int64),
+            "stress": _np.array([stress], dtype=_np.int64),
+            "voice": _np.array([2], dtype=_np.int64),
+            "speed": _np.array([1.0], dtype=_np.float32),
+            "pitch_shift": _np.array([0.0], dtype=_np.float32),
+            "pitch_range": _np.array([1.05], dtype=_np.float32)})[0]
+        audios.append(_np.asarray(audio).reshape(-1).astype(_np.float32))
+        audios.append(_np.zeros(2400, dtype=_np.float32))
+    if not audios:
+        raise RuntimeError("mana produced no audio")
+    wav = _np.concatenate(audios)
+    peak = float(_np.max(_np.abs(wav))) or 1.0
+    if peak > 0.99:
+        wav = wav / peak * 0.99
+    import io, wave as _wave
+    buf = io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+        w.writeframes((wav * 32767).astype(_np.int16).tobytes())
+    return buf.getvalue()
+
+def synthesize_voice(text):
+    """Persian TTS -> ogg/opus. Default: Mana female (tiny-ava, local/free).
+    Male option: BRIDGE_TTS_ENGINE=edge (fa-IR-FaridNeural colloquial
+    -5%/-2Hz; BRIDGE_TTS_VOICE overrides). Offline fallback: Piper Ganji
+    (BRIDGE_TTS_ENGINE=piper forces it). Raises on total failure; caller
+    then falls back to a text reply (nothing sent yet)."""
     import shutil as _sh, tempfile as _tf
+    engine = os.environ.get("BRIDGE_TTS_ENGINE", "mana")
+    if engine == "mana":
+        try:
+            wav_bytes = _mana_wav(text)
+            if _sh.which("ffmpeg"):
+                with _tf.TemporaryDirectory() as _td:
+                    _wav = os.path.join(_td, "v.wav"); _ogg = os.path.join(_td, "v.ogg")
+                    open(_wav, "wb").write(wav_bytes)
+                    _r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", _wav,
+                        "-codec:a", "libopus", "-b:a", "32k", _ogg],
+                        capture_output=True, timeout=60)
+                    if _r.returncode == 0 and os.path.isfile(_ogg):
+                        return open(_ogg, "rb").read()
+        except Exception:
+            pass  # fall through to Piper Ganji offline fallback
     _py = None
     for _c in (os.path.join(HERE, ".venv-tts", "bin", "python"),
                os.path.join(HERE, "..", ".venv-tts", "bin", "python")):
         if os.path.isfile(_c):
             _py = _c; break
-    if _py and _sh.which("ffmpeg") and os.environ.get("BRIDGE_TTS_ENGINE", "edge") != "piper":
+    if engine == "edge" and _py and _sh.which("ffmpeg"):
         try:
             with _tf.TemporaryDirectory() as _td:
                 _mp3 = os.path.join(_td, "v.mp3"); _ogg = os.path.join(_td, "v.ogg")
@@ -312,7 +477,7 @@ def synthesize_voice(text):
                         return open(_ogg, "rb").read()
         except Exception:
             pass
-    import glob, shutil, tempfile
+    import shutil, tempfile
     model = os.environ.get("BRIDGE_TTS_MODEL")
     if not model:
         for cand in (os.path.join(HERE, "state", "tts", "fa_IR-ganji-medium.onnx"),
@@ -321,12 +486,7 @@ def synthesize_voice(text):
                 model = cand; break
     if not model or not os.path.isfile(model):
         raise RuntimeError("TTS model not found (BRIDGE_TTS_MODEL / state/tts)")
-    piper_py = None
-    for cand in (os.path.join(HERE, ".venv-tts", "bin", "python"),
-                 os.path.join(HERE, "..", ".venv-tts", "bin", "python")):
-        if os.path.isfile(cand):
-            piper_py = cand; break
-    piper_py = piper_py or sys.executable
+    piper_py = _py or sys.executable
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg required for ogg/opus voice")
     with tempfile.TemporaryDirectory() as td:
@@ -345,6 +505,9 @@ def synthesize_voice(text):
 MEDIA_METHODS={".jpg":("sendPhoto","photo"),".jpeg":("sendPhoto","photo"),".png":("sendPhoto","photo"),".webp":("sendPhoto","photo"),".mp4":("sendVideo","video"),".mov":("sendVideo","video"),".mkv":("sendVideo","video"),".mp3":("sendAudio","audio"),".m4a":("sendAudio","audio"),".wav":("sendAudio","audio"),".flac":("sendAudio","audio"),".ogg":("sendVoice","voice"),".oga":("sendVoice","voice"),".gif":("sendAnimation","animation")}
 MAX_SEND=50*1024*1024
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--mana-synth":
+        sys.stdout.buffer.write(_mana_wav(sys.stdin.read()))
+        return
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     kind, chat_id = sys.argv[1], sys.argv[2]
