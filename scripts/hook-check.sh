@@ -54,7 +54,7 @@ try:
             r=_loads(line); last[str(r.get('for'))]=r.get('state')
 except Exception: pass
 terminal={k for k,v in last.items() if v in ('sending','ambiguous','failed-terminal')}
-count=0
+count=0; best=0
 for path in glob.glob(os.path.join(os.path.dirname(q),'claimed-*.jsonl')):
     ids=[]
     try:
@@ -64,12 +64,18 @@ for path in glob.glob(os.path.join(os.path.dirname(q),'claimed-*.jsonl')):
     except Exception: continue
     if not ids: continue
     newest=str(max(ids))
-    if newest not in replied and newest+'-file' not in replied and int(newest)>through and newest not in terminal:
-        count+=1
-print(count)
+    superseded=(newest+'-file' in replied and (through>int(newest) or any(k.isdigit() and int(k)>int(newest) for k in replied)))
+    if newest not in replied and int(newest)>through and newest not in terminal and not superseded:
+        count+=1; best=max(best,int(newest))
+print(str(count)+' '+str(best))
 " 2>/dev/null || echo 0)"
+  local hb_count="${count%% *}" hb_max="${count##* }"
+  [[ "$hb_count" =~ ^[0-9]+$ ]] || hb_count=0
+  [[ "$hb_max" =~ ^[0-9]+$ ]] || hb_max=0
+  local tomb=0
+  tomb="$(python3 -c "import json,os;q=os.environ.get('QUEUE_PATH') or os.path.join(os.environ['BRIDGE_DIR'],'state','queue.jsonl');print(int(json.load(open(os.path.join(os.path.dirname(q),'cancel-tombstone.json'))).get('cancel_before_message_id') or 0))" 2>/dev/null || echo 0)"
   curl -s -m 3 -X POST -H "Authorization: Bearer $QS" -H "Content-Type: application/json" \
-    --data "{\"unanswered_claimed\": ${count:-0}}" "$BRIDGE_URL/heartbeat" >/dev/null 2>&1 || true
+    --data "{\"unanswered_claimed\": $hb_count, \"unanswered_claimed_max_id\": $hb_max, \"cancel_before_message_id\": ${tomb:-0}}" "$BRIDGE_URL/heartbeat" >/dev/null 2>&1 || true
 }
 
 STATE_DIR="$HATCH_HOOK_STATE_DIR"
@@ -195,7 +201,10 @@ for path in glob.glob(os.path.join(state, 'claimed-*.jsonl')):
     if start is None:
         m = re.match(r'claimed-(\d+)-', os.path.basename(path))
         start = float(m.group(1)) if m else None
-    if start is None or now - start < 900:
+    if start is None:
+        try: start = os.path.getmtime(path)  # legacy lease expiry
+        except Exception: start = now
+    if now - start < 900:
         sys.exit(0)  # fresh unanswered claimed batch: gate closed
 sys.exit(1)
 " 2>/dev/null
@@ -297,7 +306,7 @@ try:
 except Exception:
     print(0)
 " 2>/dev/null || echo 0)"
-  if python3 -c "import sys; sys.exit(0 if $NOW - float('$MTIME') >= 4 else 1)"; then
+  if python3 -c "import sys,time; sys.exit(0 if time.time()-float('$MTIME')>=4 else 1)"; then
     exec 9>"$LOCAL_Q.lock"; flock 9
     # Recheck quiet under lock: a message/pending marker may have landed
     # between the unlocked check and flock; never claim a split batch.
@@ -316,12 +325,41 @@ try:
 except Exception:
     print(0)
 " 2>/dev/null || echo 0)"
-    if python3 -c "import sys; sys.exit(0 if $NOW - float('$MTIME2') < 4 else 1)"; then
+    if python3 -c "import sys,time; sys.exit(0 if time.time()-float('$MTIME2')<4 else 1)"; then
       silent "telegram quiet recheck under lock" '{}'; exit 0
+    fi
     if single_claim_gate_closed; then
       silent "telegram single-claim gate recheck under lock" '{}'; exit 0
     fi
-    fi
+    if python3 -c "
+import glob,json,os,sys,time
+q=os.environ.get('QUEUE_PATH') or os.path.join(os.environ['BRIDGE_DIR'],'state','queue.jsonl')
+now=time.time()
+for path in glob.glob(os.path.join(os.path.dirname(q),'pending-*.json')):
+    try:
+        if now-float(json.load(open(path)).get('arrived_at') or 0)<150: sys.exit(0)
+    except Exception: pass
+sys.exit(1)
+"; then silent "telegram voice pending recheck under lock" '{}'; exit 0; fi
+    # Poison/id-less rows: dead-letter, never wake empty. Paired kept.
+    LOCAL_Q="$LOCAL_Q" python3 -c "
+import json,os,time
+q=os.environ['LOCAL_Q']; keep=[]; dead=[]
+for line in open(q):
+    if not line.strip(): continue
+    try: d=json.loads(line)
+    except Exception: d=None
+    if isinstance(d,dict) and (d.get('message_id') is not None or d.get('kind')=='paired'):
+        keep.append(line if line.endswith(chr(10)) else line+chr(10))
+    else: dead.append(line)
+if dead:
+    with open(os.path.join(os.path.dirname(q),'dead-letter.jsonl'),'a') as f:
+        for line in dead: f.write(json.dumps({'record':line.strip(),'error':'poison/id-less queue row','ts':int(time.time())})+chr(10))
+    tmp=q+'.tmp'
+    with open(tmp,'w') as f: f.writelines(keep)
+    os.replace(tmp,q)
+" 2>/dev/null || true
+    if [[ ! -s "$LOCAL_Q" ]]; then silent "telegram poison queue dead-lettered" '{}'; exit 0; fi
     SIG="$(sha256sum "$LOCAL_Q" 2>/dev/null | cut -c1-16 || true)"
     LAST="$(cat "$STATE_DIR/last_local_sig" 2>/dev/null || true)"
     LAST_TS="$(cat "$STATE_DIR/last_local_wake_ts" 2>/dev/null || echo 0)"
@@ -343,15 +381,32 @@ try:
             items.append({k: d.get(k) for k in ('message_id','chat_id','text','transcript','attachment','file_path','file_error','ts')})
 except Exception:
     pass
-current = {i.get('message_id') for i in items}
+current = {i.get('message_id') for i in items if i.get('message_id') is not None}
+cur_min = min([int(x) for x in current], default=None)
+cancelled_ids=set(); tomb_ctx=0
+try:
+    for _line in open(os.path.join(os.path.dirname(os.environ.get('LOCAL_Q') or '$LOCAL_Q'),'replied.jsonl')):
+        _r=_loads(_line)
+        if _r.get('cancelled') and str(_r.get('for')).isdigit(): cancelled_ids.add(int(_r['for']))
+except Exception: pass
+try:
+    tomb_ctx=int(json.load(open(os.path.join(os.path.dirname(os.environ.get('LOCAL_Q') or '$LOCAL_Q'),'cancel-tombstone.json'))).get('cancel_before_message_id') or 0)
+except Exception: pass
 context = []
-for path in glob.glob(os.path.join(os.path.dirname(os.environ['LOCAL_Q']), 'processing-*.jsonl')):
+_state_ctx = os.path.dirname(os.environ.get('LOCAL_Q') or '$LOCAL_Q')
+for path in glob.glob(os.path.join(_state_ctx, 'processing-*.jsonl')) + glob.glob(os.path.join(_state_ctx, 'claimed-*.jsonl')):
     try:
         for line in open(path):
             if line.strip():
-                d = _loads(line)
-                if d.get('message_id') not in current and (d.get('text') or d.get('transcript')):
-                    context.append({k: d.get(k) for k in ('message_id','text','transcript','ts')})
+                d = _loads(line); mid=d.get('message_id')
+                if mid is None: continue
+                try: mid=int(mid)
+                except Exception: continue
+                if cur_min is not None and mid>=cur_min: continue
+                if mid in cancelled_ids or (tomb_ctx and mid<tomb_ctx): continue
+                txt=d.get('text') or d.get('caption') or d.get('transcript') or (('[پیوست '+str(d.get('attachment'))+']') if d.get('attachment') else '')
+                if txt:
+                    context.append({'message_id':mid,'text':txt,'transcript':d.get('transcript'),'attachment':d.get('attachment'),'ts':d.get('ts')})
     except Exception:
         pass
 context = sorted({c['message_id']: c for c in context}.values(), key=lambda c: c.get('message_id') or 0)[-10:]
@@ -359,23 +414,23 @@ print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, '
  'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>; if any item attachment is voice/audio or user explicitly asks voice, use voice command (send auto-converts text to Mana voice as backstop, text only on TTS failure). Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now, never wait for the 900s lease; on a recovery wake re-read unanswered claimed-*.jsonl and answer promptly (the send --for guard prevents duplicates).'}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       CLAIMED_OK=0
-      if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
-        printf '%s' "$SIG" > "$STATE_DIR/last_local_sig"
-        printf '%s' "$NOW" > "$STATE_DIR/last_local_wake_ts"
+      if [[ "${HATCH_HOOK_DRY_RUN:-0}" == "1" ]]; then
+        CLAIMED_OK=1
+      else
         CLAIMED="$(dirname "$LOCAL_Q")/claimed-$NOW-$SIG.jsonl"
         if mv "$LOCAL_Q" "$CLAIMED" 2>/dev/null; then
-          # Lease starts at claim time, never arrival/mtime: mv preserves
-          # the queue mtime, so touch + explicit sidecar (2026-12-28).
           touch "$CLAIMED"
           printf '{"claimed_at":%s,"lease_secs":900}' "$NOW" > "$CLAIMED.lease"
+          printf '%s' "$SIG" > "$STATE_DIR/last_local_sig"
+          printf '%s' "$NOW" > "$STATE_DIR/last_local_wake_ts"
           CLAIMED_OK=1
+        else
+          exec 9>&-
+          silent "telegram claim mv failed; no wake" '{}'; exit 0
         fi
       fi
-      exec 9>&-  # release intake lock before wake
-      # Freeze-before-heartbeat: tell the Worker NOW that a claimed
-      # batch is unanswered, before wake; if the environment freezes
-      # next, the watchdog still re-wakes for it.
-      if [[ "$CLAIMED_OK" == "1" ]]; then post_heartbeat; fi
+      exec 9>&-
+      if [[ "$CLAIMED_OK" == "1" && "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then post_heartbeat; fi
       wake "telegram local queue" "$PAYLOAD"
       exit 0
     fi
