@@ -391,6 +391,38 @@ function webhookExact(info, env, origin) {
 // allowed_updates instead of trusting a merely non-empty URL. This
 // repairs URL/allowed_updates drift and refreshes the secret each tick;
 // pending updates are kept (drop_pending_updates:false).
+
+const BOT_COMMANDS = [
+  { command: "ping", description: "زنده بودن پل" },
+  { command: "status", description: "وضعیت پل" },
+  { command: "tokens", description: "مصرف توکن میوز" },
+  { command: "cancel", description: "لغو پیام در صف" },
+];
+// Command menu must exist even if the listener never started cleanly
+// (1.3.1): set both scopes, menu button for the owner chat, verify.
+async function ensureBotMenu(env) {
+  try {
+    if (env.ALLOWED_USER_ID)
+      await tg(env, "deleteMyCommands",
+        { scope: { type: "chat", chat_id: Number(env.ALLOWED_USER_ID) } })
+        .catch(() => {});
+    for (const scope of [{ type: "default" }, { type: "all_private_chats" }]) {
+      const out = await tg(env, "setMyCommands",
+        { commands: BOT_COMMANDS, scope });
+      if (!out.ok) return `fail:${String(out.description || "setMyCommands").slice(0, 100)}`;
+    }
+    if (env.ALLOWED_USER_ID)
+      await tg(env, "setChatMenuButton",
+        { chat_id: Number(env.ALLOWED_USER_ID),
+          menu_button: { type: "commands" } }).catch(() => {});
+    const got = await tg(env, "getMyCommands",
+      { scope: { type: "all_private_chats" } });
+    const names = ((got && got.result) || []).map((c) => c.command);
+    return names.join(",") === "ping,status,tokens,cancel"
+      ? `ok:${names.join(",")}` : `fail:verify:${names.join(",")}`;
+  } catch (e) { return `fail:${String(e).slice(0, 100)}`; }
+}
+
 async function armWebhookExact(env, origin) {
   const want = expectedWebhookUrl(env, origin);
   if (!want) return "fail:no-worker-url";
@@ -407,7 +439,8 @@ async function armWebhookExact(env, origin) {
     allowed_updates: ["message"], drop_pending_updates: false,
   });
   if (!out.ok) return `fail:${String(out.description || "setWebhook").slice(0, 120)}`;
-  return drift.length ? `repaired:${drift.join("+")}+secret` : "armed-always:exact+secret-refreshed";
+  const menu = await ensureBotMenu(env);
+  return (drift.length ? `repaired:${drift.join("+")}+secret` : "armed-always:exact+secret-refreshed") + `;menu=${menu}`;
 }
 async function handleLocalCommand(env, msg, cmd) {
   const now = Math.floor(Date.now() / 1000);
@@ -507,6 +540,11 @@ export default {
         cancel_requested: await cancelRequested(env), cancel_before_message_id: await cancelBeforeMessageId(env), cron: cronMeta,
         cron_arm: cronMeta.cron_arm || null, cron_wake: cronMeta.cron_wake || null,
         last_poll_age_secs: heartbeatAge,
+        commands: await (async () => { try {
+          const g = await tg(env, "getMyCommands",
+            { scope: { type: "all_private_chats" } });
+          return ((g && g.result) || []).map((c) => c.command);
+        } catch (e) { return null; } })(),
         awake: !!(poll && heartbeatAge < AWAKE_WINDOW),
         asleep: heartbeatAge === null || heartbeatAge >= SLEEP_AFTER,
         has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
