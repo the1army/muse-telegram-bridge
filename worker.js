@@ -237,17 +237,17 @@ async function cleanupOldQueue(env) {
 }
 
 
-const BUTTONS = { keyboard: [[{text:"🏓 پینگ"},{text:"📊 وضعیت"},{text:"🛑 لغو"}]], resize_keyboard: true, is_persistent: true };
-const BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🛑 لغو":"/cancel"};
+const BUTTONS = { keyboard: [[{text:"🏓 پینگ"},{text:"📊 وضعیت"}],[{text:"🪙 مصرف توکن ها"},{text:"🛑 لغو"}]], resize_keyboard: true, is_persistent: true };
+const BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🪙 مصرف توکن ها":"/tokens","🪙 توکن‌ها":"/tokens","🛑 لغو":"/cancel"};
 function localCommand(msg) {
   const raw = String(msg.text || "").trim();
   const first = raw ? raw.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
   const cmd = BUTTON_CMDS[raw] || first;
-  return ["/ping","/status","/cancel"].includes(cmd) ? cmd : null;
+  return ["/ping","/status","/cancel","/tokens"].includes(cmd) ? cmd : null;
 }
 // Local commands are handled by the bridge itself in BOTH modes. They must
 // never enter the D1/local queue, show typing/status, or send a wake email:
-// pressing ping/status/cancel is a bridge health check, not a model turn.
+// pressing ping/status/tokens/cancel is a bridge health check, not a model turn.
 async function handleLocalCommand(env, msg, cmd) {
   const now = Math.floor(Date.now() / 1000);
   const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
@@ -269,6 +269,26 @@ async function handleLocalCommand(env, msg, cmd) {
       "صف محلی: نامشخص | claimed: نامشخص | تایپینگ: نامشخص\n" +
       `pending ابری: ${n.c} | وب‌هوک مسلح: ${webhookText} | سن ضربان: ${ageText}\n` +
       "برای امنیت، فقط پیام‌های همین گفت‌وگو پردازش می‌شوند.";
+  } else if (cmd === "/tokens") {
+    let snap = null;
+    try {
+      const row = await env.DB.prepare("SELECT v FROM meta WHERE k='usage_snapshot'").first();
+      if (row) snap = JSON.parse(row.v);
+    } catch (e) {}
+    if (snap && snap.weekly_used_pct !== undefined) {
+      const used = snap.weekly_used_pct;
+      const mins = Math.max(0, Math.floor((now - Number(snap.ts || now)) / 60));
+      reply = "🪙 مصرف میوز\n" +
+        `مصرف هفتگی رایگان: ${used}٪ (مانده: ${100 - used}٪)\n` +
+        (snap.reset_text ? `بازنشانی سقف هفتگی: ${snap.reset_text}\n` : "") +
+        (snap.extra_used_pct !== undefined
+          ? `مصرف اضافه: ${snap.extra_used_pct}٪ استفاده شده` +
+            (snap.extra_remaining_billions !== undefined ? `، ${snap.extra_remaining_billions} میلیارد توکن مانده` : "") + "\n"
+          : "") +
+        `خوابم؛ این آخرین مقدار ذخیره‌شده است (${mins} دقیقه پیش). مدل بیدار نشد.`;
+    } else {
+      reply = "🪙 مصرف میوز\nهنوز مقدار ذخیره‌شده‌ای ندارم؛ مدل بیدار نشد.";
+    }
   } else {
     const rows = await env.DB.prepare(
       "SELECT id,status_message_id FROM queue WHERE done=0 AND chat_id=?").bind(msg.chat.id).all();
@@ -318,6 +338,24 @@ export default {
           "INSERT INTO meta(k,v) VALUES('last_poll',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
         ).bind(String(now)).run();
       return Response.json({ ok: true, awake: true });
+    }
+
+    if (url.pathname === "/usage-cache" && req.method === "POST") {
+      if (!(await hasValidQueueSecret(req, env)))
+        return new Response("forbidden", { status: 403 });
+      const body = await req.json().catch(() => null);
+      const num = (v) => (typeof v === "number" && isFinite(v) ? v : undefined);
+      const snap = { ts: Math.floor(Date.now() / 1000),
+        weekly_used_pct: num(body && body.weekly_used_pct),
+        reset_text: typeof (body && body.reset_text) === "string" ? body.reset_text.slice(0, 80) : undefined,
+        extra_used_pct: num(body && body.extra_used_pct),
+        extra_remaining_billions: num(body && body.extra_remaining_billions) };
+      if (snap.weekly_used_pct === undefined)
+        return Response.json({ ok: false, error: "bad snapshot" }, { status: 400 });
+      await env.DB.prepare(
+        "INSERT INTO meta(k,v) VALUES('usage_snapshot',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+      ).bind(JSON.stringify(snap)).run();
+      return Response.json({ ok: true, cached: true, ts: snap.ts });
     }
 
     if (url.pathname === "/webhook-off" && req.method === "POST") {
