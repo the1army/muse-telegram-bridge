@@ -50,6 +50,7 @@ import fcntl
 import glob
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -410,8 +411,65 @@ def queue_claimer():
         time.sleep(2)
 
 
-BUTTONS = json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)
-BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🛑 لغو":"/cancel"}
+BUTTONS = json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"}],[{"text":"🪙 مصرف توکن ها"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)
+BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🪙 مصرف توکن ها":"/tokens","🪙 توکن‌ها":"/tokens","🛑 لغو":"/cancel"}
+
+_MONTHS_FA={"Jan":"ژانویه","Feb":"فوریه","Mar":"مارس","Apr":"آوریل","May":"مه","Jun":"ژوئن","Jul":"ژوئیه","Aug":"اوت","Sep":"سپتامبر","Oct":"اکتبر","Nov":"نوامبر","Dec":"دسامبر"}
+def fetch_usage():
+    """Live Muse usage via subscription-status (script only, no model)."""
+    try:
+        out=subprocess.run(["subscription-status","status"],capture_output=True,text=True,timeout=15)
+        text=out.stdout or ""
+    except Exception:
+        return None
+    snap={"ts":int(time.time())}
+    m=re.search(r"Usage:\s*(\d+(?:\.\d+)?)%",text)
+    if m: snap["weekly_used_pct"]=float(m.group(1))
+    m=re.search(r"resets\s+(\w{3})\s+(\d+)\s+at\s+([0-9:]+\s*[AP]M)\s*(\S+)?",text)
+    if m:
+        snap["reset_text"]=f"{m.group(2)} {_MONTHS_FA.get(m.group(1),m.group(1))} ساعت {m.group(3)}"
+    m=re.search(r"已使用\s*(\d+(?:\.\d+)?)%.*?剩余\s*([\d.]+)\s*亿",text)
+    if m:
+        snap["extra_used_pct"]=float(m.group(1))
+        snap["extra_remaining_billions"]=float(m.group(2))/10.0
+    return snap if "weekly_used_pct" in snap else None
+
+def usage_reply(snap, cached_age_secs=None):
+    lines=["🪙 مصرف میوز"]
+    if snap and snap.get("weekly_used_pct") is not None:
+        used=snap["weekly_used_pct"]; used=int(used) if used==int(used) else used
+        lines.append(f"مصرف هفتگی رایگان: {used}٪ (مانده: {100-used}٪)")
+    if snap and snap.get("reset_text"):
+        lines.append(f"بازنشانی سقف هفتگی: {snap['reset_text']}")
+    if snap and snap.get("extra_used_pct") is not None:
+        eu=snap["extra_used_pct"]; eu=int(eu) if eu==int(eu) else eu
+        rem=snap.get("extra_remaining_billions")
+        rem_text=f"، {rem:g} میلیارد توکن مانده" if rem is not None else ""
+        lines.append(f"مصرف اضافه: {eu}٪ استفاده شده{rem_text}")
+    if cached_age_secs is None:
+        lines.append("زنده خوانده شد؛ مدل بیدار نشد.")
+    else:
+        mins=max(0,int(cached_age_secs//60))
+        lines.append(f"خوابم؛ این آخرین مقدار ذخیره‌شده است ({mins} دقیقه پیش). مدل بیدار نشد.")
+    return "\n".join(lines)
+
+def push_usage_cache(snap):
+    try:
+        _bridge_req("/usage-cache","POST",snap,timeout=10)
+        return True
+    except Exception:
+        return False
+
+def usage_watcher():
+    """Push usage snapshot to Worker every 5 min for sleep-mode button."""
+    while True:
+        try:
+            snap=fetch_usage()
+            if snap: push_usage_cache(snap)
+        except Exception:
+            pass
+        time.sleep(300)
+
 
 def _seconds_text(value):
     return "نامشخص" if value is None else f"{int(value)} ثانیه"
@@ -427,9 +485,13 @@ def _bridge_snapshot():
 
 def handle_command(msg):
     raw=(msg.get("text") or "").strip(); text=BUTTON_CMDS.get(raw, raw.split()[0].split("@")[0].lower() if raw else "")
-    if text not in ("/ping","/status","/cancel"): return False
+    if text not in ("/ping","/status","/cancel","/tokens"): return False
     chat=msg["chat"]["id"]
-    if text in ("/ping","/status"):
+    if text=="/tokens":
+        snap=fetch_usage()
+        if snap: push_usage_cache(snap)
+        reply=usage_reply(snap) if snap else "🪙 مصرف میوز\nالان نتوانستم مقدار مصرف را بخوانم؛ مدل بیدار نشد."
+    elif text in ("/ping","/status"):
         poll_age=int(time.time()-LAST_POLL_OK[0]) if LAST_POLL_OK[0] else None
         snap=_bridge_snapshot(); health=snap.get("health") or {}; webhook=snap.get("webhook") or {}
         heartbeat_age=health.get("last_poll_age_secs")
@@ -803,12 +865,13 @@ def main():
     threading.Thread(target=typing_watcher, daemon=True).start()
     threading.Thread(target=heartbeat_watcher, daemon=True).start()
     threading.Thread(target=queue_claimer, daemon=True).start()
+    threading.Thread(target=usage_watcher, daemon=True).start()
     # Startup = awake declaration: converge sleep-buffer items first.
     drain_cf_queue()
     threading.Thread(target=cf_drain_watcher, daemon=True).start()
     offset = load_offset()
     fails = {}
-    try: api("setMyCommands",{"commands":json.dumps([{"command":"ping","description":"زنده بودن پل"},{"command":"status","description":"وضعیت پل"},{"command":"cancel","description":"لغو پیام در صف"}])},timeout=15)
+    try: api("setMyCommands",{"commands":json.dumps([{"command":"ping","description":"زنده بودن پل"},{"command":"status","description":"وضعیت پل"},{"command":"tokens","description":"مصرف توکن میوز"},{"command":"cancel","description":"لغو پیام در صف"}])},timeout=15)
     except Exception: pass
     log(f"listener up, offset={offset}")
     backoff = 2
