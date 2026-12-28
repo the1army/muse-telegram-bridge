@@ -238,6 +238,43 @@ def _record_attempt(replied_path, for_id, state):
         f.write(json.dumps({"for":for_id,"ts":int(time.time()),"state":state})+"\n")
         f.flush(); os.fsync(f.fileno())
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+def synthesize_voice(text):
+    """Local Persian TTS (Piper, offline) -> ogg/opus bytes for sendVoice.
+    Model: $BRIDGE_TTS_MODEL or state/tts/fa_IR-magnoliasis-medium.onnx
+    next to this script (repo layout: ../state/tts/). Raises on failure;
+    caller must then fall back to a text reply (nothing sent yet)."""
+    import glob, shutil, tempfile
+    model = os.environ.get("BRIDGE_TTS_MODEL")
+    if not model:
+        for cand in (os.path.join(HERE, "state", "tts", "fa_IR-magnoliasis-medium.onnx"),
+                     os.path.join(HERE, "..", "state", "tts", "fa_IR-magnoliasis-medium.onnx")):
+            if os.path.isfile(cand):
+                model = cand; break
+    if not model or not os.path.isfile(model):
+        raise RuntimeError("TTS model not found (BRIDGE_TTS_MODEL / state/tts)")
+    piper_py = None
+    for cand in (os.path.join(HERE, ".venv-tts", "bin", "python"),
+                 os.path.join(HERE, "..", ".venv-tts", "bin", "python")):
+        if os.path.isfile(cand):
+            piper_py = cand; break
+    piper_py = piper_py or sys.executable
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg required for ogg/opus voice")
+    with tempfile.TemporaryDirectory() as td:
+        wav = os.path.join(td, "voice.wav"); ogg = os.path.join(td, "voice.ogg")
+        r = subprocess.run([piper_py, "-m", "piper", "-m", model, "-f", wav],
+                           input=text.encode(), capture_output=True, timeout=120)
+        if r.returncode != 0 or not os.path.isfile(wav):
+            raise RuntimeError("piper failed: " + r.stderr.decode()[-200:])
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", wav,
+                            "-codec:a", "libopus", "-b:a", "32k", ogg],
+                           capture_output=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError("ffmpeg failed: " + r.stderr.decode()[-200:])
+        return open(ogg, "rb").read()
+
 MEDIA_METHODS={".jpg":("sendPhoto","photo"),".jpeg":("sendPhoto","photo"),".png":("sendPhoto","photo"),".webp":("sendPhoto","photo"),".mp4":("sendVideo","video"),".mov":("sendVideo","video"),".mkv":("sendVideo","video"),".mp3":("sendAudio","audio"),".m4a":("sendAudio","audio"),".wav":("sendAudio","audio"),".flac":("sendAudio","audio"),".ogg":("sendVoice","voice"),".oga":("sendVoice","voice"),".gif":("sendAnimation","animation")}
 MAX_SEND=50*1024*1024
 def main():
@@ -343,7 +380,7 @@ def main():
                                      "message_id": sys.argv[3]})
         print(json.dumps({"ok": out.get("ok")}))
         return
-    if kind in ("photo","video","audio","voice","animation","document"): kind="file"
+    if kind in ("photo","video","audio","animation","document"): kind="file"
     args = sys.argv[3:]
     for_id = None
     if len(args) >= 2 and args[0] == "--for":
@@ -394,6 +431,17 @@ def main():
     # after a successful send (below), only if it belongs to this reply.
     if kind == "file" and os.path.getsize(args[0]) > MAX_SEND:
         print(json.dumps({"ok":False,"error":"file over 50MB; nothing sent"})); sys.exit(2)
+    voice_path = None
+    if kind == "voice":
+        try:
+            import tempfile
+            fd, voice_path = tempfile.mkstemp(suffix=".ogg"); os.close(fd)
+            open(voice_path, "wb").write(synthesize_voice(" ".join(args)))
+        except Exception as e:
+            print(json.dumps({"ok": False, "voice_failed": True,
+                              "error": str(e)[:200],
+                              "fallback": "send text with same --for"}))
+            sys.exit(2)
     _record_attempt(REPLIED_PATH, for_id, "sending")
     disarm_typing()
     try:
@@ -405,8 +453,10 @@ def main():
         ext = os.path.splitext(path)[1].lower()
         method, field = MEDIA_METHODS.get(ext, ("sendDocument", "document"))
         out = call(method, {"chat_id": chat_id, "caption": caption}, {field: path})
+      elif kind == "voice":
+        out = call("sendVoice", {"chat_id": chat_id}, {"voice": voice_path})
       else:
-        sys.exit("kind must be text, file, typing, typing-stop, status or delete")
+        sys.exit("kind must be text, file, voice, typing, typing-stop, status or delete")
     except SystemExit:
         raise
     except Exception as e:
