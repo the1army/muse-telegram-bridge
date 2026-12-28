@@ -245,6 +245,33 @@ def clear_status(chat_id, for_id=None):
 
 
 
+def _reply_wants_voice(for_id):
+    """1.2.5: incoming voice/audio or explicit voice ask => voice reply.
+    Scans claimed/queue/processing batch containing for_id (max id), so a
+    text command from the model is auto-converted; TTS failure falls back
+    to text with same --for (exactly once)."""
+    base=str(for_id).removesuffix("-file")
+    if not base.isdigit(): return False
+    target=int(base); state=os.path.join(HERE,"state")
+    import glob as _g, re as _re
+    pats=[os.path.join(state,"claimed-*.jsonl"),os.path.join(state,"queue.jsonl"),os.path.join(state,"processing-*.jsonl")]
+    files=[]
+    for p in pats: files+=_g.glob(p)
+    files=sorted(files,key=lambda p:os.path.getmtime(p),reverse=True)[:80]
+    ask=_re.compile(r"(با صدا|صوتی جواب|ویس بده|ویس بفرست|صداتو بفرست|reply (?:with )?voice|voice reply)",_re.I)
+    for path in files:
+        try: rows=[json.loads(l) for l in open(path) if l.strip()]
+        except Exception: continue
+        ids=[r.get("message_id") for r in rows if isinstance(r.get("message_id"),int)]
+        if target not in ids: continue
+        # only batch whose max is target, or single; older processing ignored if newer batch contains? claimed first
+        if ids and max(ids)!=target and "claimed-" not in path and "queue" not in path: continue
+        for r in rows:
+            if r.get("attachment") in ("voice","audio"): return True
+            if ask.search((r.get("text") or "")+" "+(r.get("transcript") or "")): return True
+        return False
+    return False
+
 def _replied_done(path):
     """Done ids plus compaction sentinel (1.1.1): numeric ids at or
     below __compacted_through__ are already answered/cancelled."""
@@ -689,16 +716,22 @@ def main():
     if kind == "file" and os.path.getsize(args[0]) > MAX_SEND:
         print(json.dumps({"ok":False,"error":"file over 50MB; nothing sent"})); sys.exit(2)
     voice_path = None
+    _auto_voice = (kind == "text" and _reply_wants_voice(for_id))
+    if _auto_voice:
+        kind = "voice"
     if kind == "voice":
         try:
             import tempfile
             fd, voice_path = tempfile.mkstemp(suffix=".ogg"); os.close(fd)
             open(voice_path, "wb").write(synthesize_voice(" ".join(args)))
         except Exception as e:
-            print(json.dumps({"ok": False, "voice_failed": True,
-                              "error": str(e)[:200],
-                              "fallback": "send text with same --for"}))
-            sys.exit(2)
+            if _auto_voice:
+                kind = "text"
+            else:
+                print(json.dumps({"ok": False, "voice_failed": True,
+                                  "error": str(e)[:200],
+                                  "fallback": "send text with same --for"}))
+                sys.exit(2)
     _record_attempt(REPLIED_PATH, for_id, "sending")
     try:
         _tinfo = json.load(open(TYPING_PATH))
