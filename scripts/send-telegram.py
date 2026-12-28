@@ -1104,7 +1104,11 @@ def main():
             _emit({"ok": False, "error": "file path missing; nothing sent, --for not consumed"})
             return 2
         caption = " ".join(args[1:]).strip()
-        if not caption:
+        _ext0 = os.path.splitext(_safe_filename(args[0]))[1].lower()
+        _is_voice_file = MEDIA_METHODS.get(_ext0, (None, None))[0] == "sendVoice"
+        if _is_voice_file:
+            caption = ""  # voice never carries text under it (1.5.2)
+        elif not caption:
             _emit({"ok": False, "error": "file requires a caption (one answer bubble); nothing sent, --for not consumed"})
             return 2
         if len(caption) > MAX_CAPTION_LEN:
@@ -1207,8 +1211,10 @@ def main():
             out = _tg("sendMessage", {"chat_id": chat_id, "text": text,
                                       "reply_markup": KEYBOARD_MARKUP})
         elif kind == "file":
-            out = _tg_file(file_method,
-                           {"chat_id": chat_id, "caption": caption},
+            _fields = {"chat_id": chat_id}
+            if file_method != "sendVoice":
+                _fields["caption"] = caption
+            out = _tg_file(file_method, _fields,
                            file_field, file_name, file_ctype, file_payload)
         else:
             out = _tg_file("sendVoice", {"chat_id": chat_id}, "voice",
