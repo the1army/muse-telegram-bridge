@@ -187,6 +187,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
+const BRIDGE_VERSION = "1.5.4";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -512,7 +513,17 @@ async function armWebhookExact(env, origin, opts = {}) {
     allowed_updates: ["message"], drop_pending_updates: false,
   });
   if (!out.ok) return `fail:${safeErr(out.description || "setWebhook", "setWebhook")}`;
-  const menu = await ensureBotMenu(env);
+  // Menu ensure is 5 extra Telegram calls; running it every asleep
+  // cron tick (~10k calls/day) is needless rate-limit exposure.
+  // Ensure only on webhook drift, forced /setup, or hourly (1.5.4);
+  // the webhook itself is still re-armed every tick (arm-always).
+  let menu = "skip:hourly";
+  const menuAt = Number(await getMeta(env, "menu_ensured_at")) || 0;
+  if (drift.length || opts.force || Math.floor(Date.now() / 1000) - menuAt >= 3600) {
+    menu = await ensureBotMenu(env);
+    if (menu.startsWith("ok:"))
+      await setMeta(env, "menu_ensured_at", Math.floor(Date.now() / 1000)).catch(() => {});
+  }
   return (drift.length ? `repaired:${drift.join("+")}+secret` : "armed-always:exact+secret-refreshed") + `;menu=${menu}`;
 }
 async function handleLocalCommand(env, msg, cmd) {
@@ -645,7 +656,7 @@ export default {
           pending_update_count: r.pending_update_count || 0,
           last_error_date: r.last_error_date || null };
       } catch (e) { webhookInfo = { ok: false }; }
-      return Response.json({ ok: true, version: "1.5.0", pending: n.c,
+      return Response.json({ ok: true, version: BRIDGE_VERSION, pending: n.c,
         oldest_pending_age_secs: n.oldest ? now - Number(n.oldest) : null,
         unanswered_claimed: eff.claimed,
         unanswered_claimed_raw: Number(await getMeta(env, "unanswered_claimed")) || 0,
@@ -929,7 +940,7 @@ export default {
       // Keep "typing…" alive through the wake gap (see typingLoop). Start
       // before the wake email so pulses continue during SMTP too.
       if (ctx && ctx.waitUntil)
-        ctx.waitUntil(typingLoop(env, msg.chat.id, upd.update_id, 55));
+        ctx.waitUntil(typingLoop(env, msg.chat.id, upd.update_id, 60));
       let pendingNow = 1, claimedNow = 0;
       try {
         const pc = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
@@ -1113,7 +1124,7 @@ export default {
     try { await setMeta(env, "cron_wake", cronWake); } catch (e) {}
     // Typing keeper: while a sleep-mode message is unacked and recent,
     // pulse typing for most of this minute (the webhook's waitUntil loop
-    // covers the first ~55s; this covers every minute after, until ack or
+    // covers the first ~60s; this covers every minute after, until ack or
     // the 15-minute cap). Runs even if heartbeats resumed — duplicate pulses
     // with the local refresher are harmless, and ack (right after the
     // reply) stops both. Runs via waitUntil so it never delays the watchdog;
@@ -1127,7 +1138,7 @@ export default {
         const age = pending ? now0 - Number(pending.ts) : 900;
         if (pending && age < 900)
           await typingLoop(env, pending.chat_id, pending.update_id,
-                           Math.min(55, 900 - age));
+                           Math.min(60, 900 - age));
       } catch (e) {}
     })();
     // Lightweight queue cleanup (at most once an hour, see cleanupOldQueue).

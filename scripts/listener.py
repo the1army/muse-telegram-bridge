@@ -971,27 +971,32 @@ def push_usage_cache(snap):
         return False
 
 _USAGE_LOCK=threading.Lock(); _USAGE_WAITERS={}; _USAGE_RUNNING=[False]
-_USAGE_INFLIGHT=[None]; _USAGE_RESULT=[None]
+_USAGE_INFLIGHT=[None]  # [event, result] holder of the in-flight fetch
 def fetch_usage_singleflight():
-    """Coalesce concurrent fetches: waiters share the in-flight result
-    instead of queueing a second subscription-status run."""
+    """Coalesce concurrent fetches (button press AND the 5-min watcher
+    share this one path): waiters share the in-flight result instead of
+    queueing a second subscription-status run. A waiter that times out
+    gets None, never the previous fetch's stale snapshot (1.5.4)."""
     with _USAGE_LOCK:
-        ev=_USAGE_INFLIGHT[0]
-        if ev is None:
-            ev=threading.Event(); _USAGE_INFLIGHT[0]=ev; owner=True
+        holder=_USAGE_INFLIGHT[0]
+        if holder is None:
+            holder=[threading.Event(), None]; _USAGE_INFLIGHT[0]=holder
+            owner=True
         else:
             owner=False
     if not owner:
-        ev.wait(timeout=20)
-        return _USAGE_RESULT[0]
+        if not holder[0].wait(timeout=20):
+            return None  # timed out: no stale snapshot
+        return holder[1]
     try:
         snap=fetch_usage()
         if snap: push_usage_cache(snap)
-        _USAGE_RESULT[0]=snap
+        holder[1]=snap
         return snap
     finally:
-        with _USAGE_LOCK: _USAGE_INFLIGHT[0]=None
-        ev.set()
+        with _USAGE_LOCK:
+            if _USAGE_INFLIGHT[0] is holder: _USAGE_INFLIGHT[0]=None
+        holder[0].set()
 def request_tokens_reply(chat):
     """Async /tokens: never block the poll loop on subscription-status.
     Presses during one fetch coalesce to one reply per chat."""
@@ -1451,7 +1456,16 @@ def drain_cf_queue():
                     ack_ids.append(it["id"])
                 continue
             if mid is not None and (int(mid) in known or int(mid) <= replied_through or int(mid) < cancel_before_message_id()):
-                ack_ids.append(it["id"])  # already local/answered: just ack
+                # Already local/answered/tombstoned: ack AND drop the CF
+                # status bubble, else it stays in chat forever (1.5.4).
+                if it.get("status_message_id"):
+                    try:
+                        api("deleteMessage",
+                            {"chat_id": it["chat_id"],
+                             "message_id": it["status_message_id"]}, timeout=10)
+                    except Exception:
+                        pass
+                ack_ids.append(it["id"])
                 continue
             # Drop the CF status bubble; handle_message creates the local one.
             if it.get("status_message_id"):
@@ -1513,9 +1527,11 @@ def drain_cf_queue():
                         pass
             # else: leave unacked for the next drain; no typing/status
             # was armed for it, so the retry cannot resurrect indicators.
-    if ack_ids:
+    # Worker caps /queue/ack at 200 ids; one drain can gather up to
+    # 20x50=1000 rows, so ack in chunks of 200 (1.5.4).
+    for _i in range(0, len(ack_ids), 200):
         try:
-            _bridge_req("/queue/ack", "POST", {"ids": ack_ids})
+            _bridge_req("/queue/ack", "POST", {"ids": ack_ids[_i:_i+200]})
         except Exception as e:
             log(f"cf drain: ack failed: {e}")
     reclaim_from_webhook()

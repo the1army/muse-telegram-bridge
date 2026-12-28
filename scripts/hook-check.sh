@@ -202,8 +202,11 @@ for path in glob.glob(os.path.join(state, 'claimed-*.jsonl')):
         m = re.match(r'claimed-(\d+)-', os.path.basename(path))
         start = float(m.group(1)) if m else None
     if start is None:
-        try: start = os.path.getmtime(path)  # legacy lease expiry
-        except Exception: start = now
+        # No .lease and no filename epoch: lease time is unprovable.
+        # NEVER fall back to file mtime (an old queue mtime would expire
+        # a fresh claim instantly); gate stays closed and the listener
+        # stamps a real .lease for legacy files (1.5.4).
+        sys.exit(0)
     if now - start < 900:
         sys.exit(0)  # fresh unanswered claimed batch: gate closed
 sys.exit(1)
@@ -411,7 +414,7 @@ for path in glob.glob(os.path.join(_state_ctx, 'processing-*.jsonl')) + glob.glo
         pass
 context = sorted({c['message_id']: c for c in context}.values(), key=lambda c: c.get('message_id') or 0)[-10:]
 print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, 'context_previous_10': context,
- 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id>; if any item attachment is voice/audio or user explicitly asks voice, use voice command (send auto-converts text to Mana voice as backstop, text only on TTS failure). Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now, never wait for the 900s lease; on a recovery wake re-read unanswered claimed-*.jsonl and answer promptly (the send --for guard prevents duplicates).'}, ensure_ascii=False))
+ 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id> (file-only final MUST use numeric --for <id>; <id>-file is companion partial only, never the final); if any item attachment is voice/audio or user explicitly asks voice, use voice command (send auto-converts text to Mana voice as backstop, text only on TTS failure). Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now, never wait for the 900s lease; on a recovery wake re-read unanswered claimed-*.jsonl and answer promptly (the send --for guard prevents duplicates).'}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       CLAIMED_OK=0
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" == "1" ]]; then

@@ -7,8 +7,12 @@ Usage:
 
 Exactly-once: the final reply to an incoming message MUST carry
 --for <that message_id> (one final bubble; interim progress only via
-`status` edits; max id for a batch, <id>-file for an attachment sent
-alongside, a unique token for proactive messages). A second send with
+`status` edits; max id for a batch, a unique token for proactive
+messages). CONTRACT (1.5.4): a file-only final answer MUST use the
+numeric --for <id>; "<id>-file" is ONLY a companion/partial send
+alongside a final text that is still owed — a lone "<id>-file" never
+counts as the final reply (batch stays unanswered, requeues after the
+900s lease, and a later numeric final is not blocked as duplicate). A second send with
 the same --for — e.g. a duplicate worker wake answering the same
 message — is refused under a file lock held across check+send+record
 (REPLIED_PATH, default ./telegram-replied.jsonl). Text/file WITHOUT
@@ -21,9 +25,12 @@ newer message's status. If no live status exists (e.g. a file was sent
 first and work continues), `status --for <id>` recreates a fresh status
 for that id — unless the final reply for that id already went out or a
 newer message was already answered (a stale worker then no-ops instead
-of leaving a stray bubble). A file send REQUIRES a caption: the
-file+caption is the one final answer bubble, and a captionless file is
-refused outright, because it would force a second text bubble after it.
+newer message's status. A NON-VOICE file send REQUIRES a caption and
+a captionless non-voice file is refused outright; with the numeric
+--for <id> that file+caption is the one final answer bubble, while
+--for <id>-file is only a companion partial (see contract above).
+Voice files (.ogg/.oga/.opus) never carry a caption: any caption is
+stripped and captionless voice is accepted.
 
 Token stays in Muse Secure Vault; this script only uses its surrogate
 URL segment via TELEGRAM_CRED. Raw token never in env, code or chat.
@@ -1102,7 +1109,7 @@ def main():
         _emit({"ok": False, "error": f"unknown kind {kind!r}; nothing sent, --for not consumed"})
         return 2
     if for_id is None:
-        _emit({"ok": False, "error": "missing --for <incoming message_id> (max id for a batch, <id>-file for an attachment, unique token for proactive); nothing sent"})
+        _emit({"ok": False, "error": "missing --for <incoming message_id> (max id for a batch; file-only final MUST be numeric <id>, <id>-file is companion partial only; unique token for proactive); nothing sent"})
         return 2
     text = " ".join(args).strip() if kind in ("text", "voice") else ""
     file_payload = None; file_name = None; file_method = None
