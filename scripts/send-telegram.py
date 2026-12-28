@@ -529,6 +529,78 @@ def synthesize_voice(text):
             raise RuntimeError("ffmpeg failed: " + r.stderr.decode()[-200:])
         return open(ogg, "rb").read()
 
+
+def _edit_live_status(chat_id, for_id, text):
+    """Edit (or recreate) this message's live-status bubble (1.2.6).
+    Never resurrects a replied id and never overwrites a newer
+    message's bubble. Returns True when Telegram accepted it."""
+    if _for_replied(for_id):
+        _sweep_orphans(chat_id, for_id)
+        return False
+    try:
+        info = json.load(open(STATUS_PATH))
+    except Exception:
+        info = None
+    try:
+        if info is not None:
+            if str(info.get("for_message_id")) != str(for_id):
+                return False
+            out = call("editMessageText",
+                       {"chat_id": chat_id,
+                        "message_id": info["status_message_id"],
+                        "text": text})
+        else:
+            done, through = _replied_done(REPLIED_PATH)
+            if _is_done(for_id, done, through) or (
+                    str(for_id).isdigit() and (through > int(for_id) or any(
+                        d.isdigit() and int(d) > int(for_id) for d in done))):
+                return False
+            out = call("sendMessage", {"chat_id": chat_id, "text": text})
+            if out.get("ok"):
+                parent = os.path.dirname(os.path.abspath(STATUS_PATH))
+                os.makedirs(parent, exist_ok=True)
+                tmp = STATUS_PATH + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(
+                        {"chat_id": int(chat_id),
+                         "status_message_id":
+                             (out.get("result") or {}).get("message_id"),
+                         "for_message_id":
+                             int(for_id) if str(for_id).isdigit()
+                             else for_id}, f)
+                os.replace(tmp, STATUS_PATH)
+        if out.get("ok"):
+            if _for_replied(for_id):
+                _sweep_orphans(chat_id, for_id)
+                return False
+            renew_typing(chat_id, for_id)
+            try:
+                call("sendChatAction",
+                     {"chat_id": chat_id, "action": "typing"})
+            except Exception:
+                pass
+            return True
+    except Exception:
+        return False
+    return False
+
+VOICE_RETRY_STATUS = "⏳ ساخت صدا شکست خورد؛ در حال ساخت مجددم…"
+
+def synthesize_voice_with_retry(text, synth=None, on_first_failure=None):
+    """1.2.6: exactly two synthesis attempts. After the first failure,
+    notify (status-bubble edit) before retrying once; raise only when
+    the second attempt also fails, so text fallback is never quick."""
+    synth = synth or synthesize_voice
+    try:
+        return synth(text)
+    except Exception:
+        if on_first_failure is not None:
+            try:
+                on_first_failure()
+            except Exception:
+                pass  # status edit failure must not block the retry
+        return synth(text)
+
 MEDIA_METHODS={".jpg":("sendPhoto","photo"),".jpeg":("sendPhoto","photo"),".png":("sendPhoto","photo"),".webp":("sendPhoto","photo"),".mp4":("sendVideo","video"),".mov":("sendVideo","video"),".mkv":("sendVideo","video"),".mp3":("sendAudio","audio"),".m4a":("sendAudio","audio"),".wav":("sendAudio","audio"),".flac":("sendAudio","audio"),".ogg":("sendVoice","voice"),".oga":("sendVoice","voice"),".gif":("sendAnimation","animation")}
 MAX_SEND=50*1024*1024
 def main():
@@ -723,15 +795,15 @@ def main():
         try:
             import tempfile
             fd, voice_path = tempfile.mkstemp(suffix=".ogg"); os.close(fd)
-            open(voice_path, "wb").write(synthesize_voice(" ".join(args)))
-        except Exception as e:
-            if _auto_voice:
-                kind = "text"
-            else:
-                print(json.dumps({"ok": False, "voice_failed": True,
-                                  "error": str(e)[:200],
-                                  "fallback": "send text with same --for"}))
-                sys.exit(2)
+            open(voice_path, "wb").write(synthesize_voice_with_retry(
+                " ".join(args),
+                on_first_failure=lambda: _edit_live_status(
+                    chat_id, for_id, VOICE_RETRY_STATUS)))
+        except Exception:
+            # Second synthesis failure only: text fallback, same --for,
+            # exactly once; keep the full text as one bubble.
+            kind = "text"
+            args = [" ".join(args)]
     _record_attempt(REPLIED_PATH, for_id, "sending")
     try:
         _tinfo = json.load(open(TYPING_PATH))
