@@ -241,15 +241,42 @@ def _record_attempt(replied_path, for_id, state):
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 def synthesize_voice(text):
-    """Local Persian TTS (Piper, offline) -> ogg/opus bytes for sendVoice.
-    Model: $BRIDGE_TTS_MODEL or state/tts/fa_IR-magnoliasis-medium.onnx
+    """Persian TTS -> ogg/opus: Edge fa-IR-FaridNeural colloquial (-5% rate, -2Hz pitch) primary, Piper Ganji offline fallback; female: BRIDGE_TTS_VOICE=fa-IR-DilaraNeural.
+    Model: $BRIDGE_TTS_MODEL or state/tts/fa_IR-ganji-medium.onnx
     next to this script (repo layout: ../state/tts/). Raises on failure;
     caller must then fall back to a text reply (nothing sent yet)."""
+
+    # Edge neural first (Iranian fa-IR), Piper fallback below. Text goes to
+    # Microsoft's unofficial Edge endpoint; BRIDGE_TTS_ENGINE=piper forces local.
+    import shutil as _sh, tempfile as _tf
+    _py = None
+    for _c in (os.path.join(HERE, ".venv-tts", "bin", "python"),
+               os.path.join(HERE, "..", ".venv-tts", "bin", "python")):
+        if os.path.isfile(_c):
+            _py = _c; break
+    if _py and _sh.which("ffmpeg") and os.environ.get("BRIDGE_TTS_ENGINE", "edge") != "piper":
+        try:
+            with _tf.TemporaryDirectory() as _td:
+                _mp3 = os.path.join(_td, "v.mp3"); _ogg = os.path.join(_td, "v.ogg")
+                _r = subprocess.run([_py, "-m", "edge_tts", "--voice",
+                    os.environ.get("BRIDGE_TTS_VOICE", "fa-IR-FaridNeural"),
+                    "--rate="+os.environ.get("BRIDGE_TTS_RATE", "-5%"),
+                    "--pitch="+os.environ.get("BRIDGE_TTS_PITCH", "-2Hz"),
+                    "--text", text, "--write-media", _mp3],
+                    capture_output=True, timeout=90)
+                if _r.returncode == 0 and os.path.isfile(_mp3) and os.path.getsize(_mp3) > 0:
+                    _r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", _mp3,
+                        "-codec:a", "libopus", "-b:a", "32k", _ogg],
+                        capture_output=True, timeout=60)
+                    if _r.returncode == 0 and os.path.isfile(_ogg):
+                        return open(_ogg, "rb").read()
+        except Exception:
+            pass
     import glob, shutil, tempfile
     model = os.environ.get("BRIDGE_TTS_MODEL")
     if not model:
-        for cand in (os.path.join(HERE, "state", "tts", "fa_IR-magnoliasis-medium.onnx"),
-                     os.path.join(HERE, "..", "state", "tts", "fa_IR-magnoliasis-medium.onnx")):
+        for cand in (os.path.join(HERE, "state", "tts", "fa_IR-ganji-medium.onnx"),
+                     os.path.join(HERE, "..", "state", "tts", "fa_IR-ganji-medium.onnx")):
             if os.path.isfile(cand):
                 model = cand; break
     if not model or not os.path.isfile(model):
