@@ -118,12 +118,6 @@ MAX_TEXT_LEN = 4096
 MAX_CAPTION_LEN = 1024
 VOICE_MAX_CHARS = 300
 VOICE_MAX_SENTENCES = 3
-VOICE_TARGET_CHARS = 180
-VOICE_TARGET_SENTENCES = 2
-GEMINI_HEDGE_OFFSETS = (0, 12, 24)
-GEMINI_TOTAL_TIMEOUT = 60
-GEMINI_PER_KEY_TIMEOUT = 45
-VOICE_STATUS_TIMES = (15, 30)
 VOICE_QUOTA_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_NEUTRAL_STATUS = "⏳ صدای جمینی الان در دسترس نیست؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_GANJI_STATUS = "⏳ صدای پشتیبان مانا هم نشد؛ با صدای پشتیبان گنجی جواب می‌دهم…"
@@ -165,14 +159,14 @@ def _voice_length_error(text):
     if bad:
         return ("voice_unspeakable",
                 f"voice text contains {bad}; resend plain spoken text "
-                f"(target {VOICE_TARGET_CHARS} chars / {VOICE_TARGET_SENTENCES} "
-                f"sentences, hard max {VOICE_MAX_CHARS}/{VOICE_MAX_SENTENCES}) or use --force-text with the same --for")
+                f"(max {VOICE_MAX_CHARS} chars / {VOICE_MAX_SENTENCES} "
+                "sentences) or use --force-text with the same --for")
     sentences = [s for s in re.split(r"[.!?؟…]+", t) if s.strip()]
     if len(t) > VOICE_MAX_CHARS or len(sentences) > VOICE_MAX_SENTENCES:
         return ("voice_too_long",
                 f"voice is {len(t)} chars / {len(sentences)} sentences; "
-                f"target {VOICE_TARGET_CHARS} chars / {VOICE_TARGET_SENTENCES} "
-                f"sentences, hard max {VOICE_MAX_CHARS}/{VOICE_MAX_SENTENCES}. Resend shorter with the same --for, or "
+                f"max {VOICE_MAX_CHARS} chars / {VOICE_MAX_SENTENCES} "
+                "sentences. Resend shorter with the same --for, or "
                 "--force-text for a long written answer")
     return None
 
@@ -693,7 +687,7 @@ def _gemini_mark_exhausted(conn, reason="quota"):
     except Exception:
         pass
 
-def _gemini_wav(text, conn, timeout=45):
+def _gemini_wav(text, conn):
     """Gemini Aoede female (1.3.0) via a Secure-Vault connector surrogate.
     The key never appears in code/env/log; dynamic_credentials attaches an
     hsurr: surrogate swapped only for generativelanguage.googleapis.com."""
@@ -714,7 +708,7 @@ def _gemini_wav(text, conn, timeout=45):
         def redirect_request(self, *a):
             raise RuntimeError("redirect refused")
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as r:
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=45) as r:
             data = read_json_response(r)
     except urllib.error.HTTPError as e:
         if e.code == 429:
@@ -755,96 +749,7 @@ def _wav_to_ogg(wav_bytes):
             return open(_ogg, "rb").read()
     raise RuntimeError("ffmpeg ogg conversion failed")
 
-
-def _gemini_hedged(text, conns, on_status=None, synth_fn=None,
-                   offsets=GEMINI_HEDGE_OFFSETS,
-                   total_timeout=GEMINI_TOTAL_TIMEOUT,
-                   per_key_timeout=GEMINI_PER_KEY_TIMEOUT,
-                   status_times=VOICE_STATUS_TIMES):
-    """Hedged Gemini synthesis (1.6.0): key1 at 0s, key2 at 12s,
-    key3 at 24s; a quota/auth/timeout failure starts the next key
-    immediately. First success wins and the rest are cancelled
-    (ignored if already running). Total cap 60s, per-key cap 45s.
-    Status callback at 15s/30s on the same bubble. Returns
-    (wav_or_None, failures, started_count)."""
-    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-    synth_fn = synth_fn or _gemini_wav
-    failures = []
-    usable = []
-    for conn in conns:
-        if _gemini_exhausted(conn):
-            failures.append("quota")
-        else:
-            usable.append(conn)
-    if not usable:
-        return None, failures, 0
-    start = time.monotonic()
-    deadline = start + total_timeout
-    executor = ThreadPoolExecutor(max_workers=min(3, len(usable)))
-    running = {}
-    next_idx = 0
-    started = 0
-    status_done = set()
-    immediate_starts = 0
-    def _status(msg):
-        if on_status is not None:
-            try: on_status(msg)
-            except Exception: pass
-    _status("⏳ دارم ویس رو آماده می‌کنم…")
-    try:
-        while True:
-            now = time.monotonic(); elapsed = now - start
-            for t in status_times:
-                if elapsed >= t and t not in status_done:
-                    status_done.add(t)
-                    _status(f"⏳ هنوز دارم ویس رو آماده می‌کنم… ({int(t)} ثانیه گذشته)")
-            # Start due keys; immediate next key after a failure.
-            while next_idx < len(usable):
-                offset = offsets[next_idx] if next_idx < len(offsets) else offsets[-1]
-                if elapsed >= offset or immediate_starts > 0:
-                    if elapsed < offset:
-                        immediate_starts -= 1
-                    conn = usable[next_idx]; next_idx += 1; started += 1
-                    remaining = max(0.1, deadline - time.monotonic())
-                    fut = executor.submit(synth_fn, text, conn, min(per_key_timeout, remaining))
-                    running[fut] = conn
-                else:
-                    break
-            if not running:
-                break
-            if time.monotonic() >= deadline:
-                failures.extend(["timeout"] * len(running))
-                break
-            # Wake at next hedge/status/deadline or first completion.
-            wakes = [deadline]
-            if next_idx < len(usable):
-                wakes.append(start + (offsets[next_idx] if next_idx < len(offsets) else offsets[-1]))
-            for t in status_times:
-                if t not in status_done: wakes.append(start + t)
-            timeout = max(0.01, min(wakes) - time.monotonic())
-            done, _ = wait(list(running), timeout=timeout, return_when=FIRST_COMPLETED)
-            for fut in done:
-                conn = running.pop(fut)
-                try:
-                    wav = fut.result()
-                    if wav:
-                        return wav, failures, started
-                    failures.append("error"); immediate_starts += 1
-                except _GeminiError as e:
-                    failures.append("quota" if e.is_quota else "bad_key" if e.is_bad_key else "error")
-                    immediate_starts += 1
-                except Exception:
-                    failures.append("error")
-                    immediate_starts += 1
-            if next_idx >= len(usable) and not running:
-                break
-    finally:
-        for fut in list(running):
-            fut.cancel()
-        executor.shutdown(wait=False, cancel_futures=True)
-    return None, failures, started
-
-def synthesize_voice(text, on_fallback_notice=None, notice_state=None, on_status=None):
+def synthesize_voice(text, on_fallback_notice=None, notice_state=None):
     """Persian TTS -> ogg/opus (1.3.1). Default: Gemini female
     (BRIDGE_GEMINI_VOICE, default Aoede; Leda = younger female),
     rotating deduped Secure-Vault keys; 429/bad-key marks that key
@@ -876,7 +781,22 @@ def synthesize_voice(text, on_fallback_notice=None, notice_state=None, on_status
     engine = os.environ.get("BRIDGE_TTS_ENGINE", "gemini")
     if engine == "gemini":
         conns = _gemini_connectors()
-        wav, failures, _started = _gemini_hedged(text, conns, on_status=on_status)
+        failures = []
+        wav = None
+        for conn in conns:
+            if _gemini_exhausted(conn):
+                failures.append("quota")
+                continue
+            try:
+                wav = _gemini_wav(text, conn)
+                break
+            except _GeminiError as e:
+                failures.append("quota" if e.is_quota else
+                                "bad_key" if e.is_bad_key else "error")
+                continue
+            except Exception:
+                failures.append("error")
+                continue
         if wav is not None:
             return _wav_to_ogg(wav)  # outside loop: no key burn
         if conns and failures and all(f == "quota" for f in failures):
@@ -1254,17 +1174,20 @@ def main():
     if kind == "voice":
         notice_state = {}
         try:
-            voice_bytes = synthesize_voice(
+            voice_bytes = synthesize_voice_with_retry(
                 text,
-                on_fallback_notice=lambda msg: _edit_live_status(
-                    chat_id, for_id, msg),
-                on_status=lambda msg: _edit_live_status(
-                    chat_id, for_id, msg),
+                synth=lambda _t, notice_state=None: synthesize_voice(
+                    _t,
+                    on_fallback_notice=lambda msg: _edit_live_status(
+                        chat_id, for_id, msg),
+                    notice_state=notice_state),
+                on_first_failure=lambda: _edit_live_status(
+                    chat_id, for_id, VOICE_RETRY_STATUS),
                 notice_state=notice_state)
             if not voice_bytes:
                 raise RuntimeError("empty voice audio")
         except Exception:
-            kind = "text"  # hedged+fallback total failure; same --for, once
+            kind = "text"  # second failure only; same --for, once
             voice_bytes = None
     # Reserve only now: request fully built/validated above.
     _record_attempt(replied_path, for_id, "sending")
