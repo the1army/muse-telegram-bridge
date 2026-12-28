@@ -1157,6 +1157,62 @@ def _command_seen(update_id):
     except Exception:
         return False
 
+def _ack_reaction(chat_id, message_id, emoji):
+    """Receipt reaction (1.9.0): 👀 awake / 😴 asleep, is_big=false.
+
+    Dedupe is independent of queue/replied state and the mark is
+    fsynced BEFORE the Telegram call: a redelivery or an API failure
+    never retries (at-most-once receipt, never a reaction storm).
+    Key includes emoji, so drain 👀 can replace sleep 😴 exactly once;
+    each burst message has its own message_id and gets its own ack.
+    Nothing removes it on reply/cancel (model react may overwrite)."""
+    try:
+        chat_id=int(chat_id); message_id=int(message_id)
+    except Exception:
+        return False
+    if emoji not in ("👀","😴"):
+        return False
+    key=f"{chat_id}:{message_id}:{emoji}"
+    path=os.path.join(_state_dir(),"ack-reactions.jsonl")
+    try:
+        os.makedirs(_state_dir(),exist_ok=True)
+        with open(path+".lock","a+") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            rows=[]; seen=set(); cutoff=time.time()-30*86400
+            try:
+                for line in open(path):
+                    rec=_loads(line)
+                    if rec.get("key") and float(rec.get("ts") or 0)>cutoff:
+                        rows.append(rec); seen.add(str(rec["key"]))
+            except Exception:
+                pass
+            if key in seen:
+                return False
+            rows.append({"key":key,"chat_id":chat_id,
+                         "message_id":message_id,"emoji":emoji,
+                         "ts":int(time.time())})
+            tmp=path+".tmp"
+            with open(tmp,"w") as f:
+                for r in rows:
+                    f.write(json.dumps(r,ensure_ascii=False)+"\n")
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp,path)
+    except Exception as e:
+        log(f"ack reaction mark failed for {message_id}: {e}")
+        return False
+    try:
+        out=api("setMessageReaction",
+                {"chat_id":chat_id,"message_id":message_id,
+                 "reaction":json.dumps([{"type":"emoji","emoji":emoji}],
+                                       ensure_ascii=False),
+                 "is_big":"false"},timeout=10)
+        if not out.get("ok"):
+            log(f"ack reaction {emoji} rejected for {message_id}: "
+                f"{str(out.get('description') or '')[:120]}")
+    except Exception as e:
+        log(f"ack reaction {emoji} failed for {message_id}: {e}; no retry")
+    return True
+
 def handle_command(msg, update_id=None):
     if _is_forwarded(msg): return False  # forwarded /status is content, not a command (1.7.0)
     raw=(msg.get("text") or "").strip()
@@ -1392,7 +1448,8 @@ def handle_message(msg, st=None, update_id=None):
     chat_obj=msg.get("chat") or {}
     if str(chat_obj.get("id")) != str(sender.get("id")) or chat_obj.get("type") not in (None,"private"):
         return False
-    if handle_command(msg, update_id): return False
+    if msg.get("edit_date"): return False  # edited message: no ack/queue (1.9.0)
+    if handle_command(msg, update_id): return False  # commands/buttons: no ack
     if msg.get("message_id") and int(msg["message_id"]) < cancel_before_message_id(): return False
     if not (msg.get("text") or msg.get("caption")) and not any(f in msg for f in ("document","photo","video","audio","voice","animation","video_note","sticker")): return False
     # Replied/known guard (1.2.3): a redelivery of an answered or
@@ -1408,6 +1465,10 @@ def handle_message(msg, st=None, update_id=None):
                 return False
         except Exception:
             pass
+    # Receipt 👀 first after filters (1.9.0), before download,
+    # transcription, queue, typing and status. Callback/reaction/
+    # command/button/edit/empty never reach here.
+    _ack_reaction(msg["chat"]["id"], msg.get("message_id"), "👀")
     # Quiet clock starts at arrival: the 4s batching quiet overlaps
     # download/transcription instead of starting after them. The hook
     # waits for the pending marker to clear before claiming the batch.
@@ -1733,7 +1794,7 @@ def drain_cf_queue():
         mid = None
         try:
             mid = it.get("message_id")
-            if it.get("kind") == "callback" or it.get("reply_for"):
+            if it.get("callback_data") or str(it.get("reply_for") or "").startswith("cb-"):
                 # Sleep callback row: preserve exact reply_for/context.
                 try:
                     _ctx = json.loads(it.get("context") or "null")
@@ -1769,6 +1830,8 @@ def drain_cf_queue():
                     ack_ids.append(it["id"])
                 continue
             if mid is not None and (int(mid) in known or int(mid) <= replied_through or int(mid) < cancel_before_message_id()):
+                if int(mid) >= cancel_before_message_id():
+                    _ack_reaction(it.get("chat_id"), mid, "👀")  # drain replaces 😴
                 # Already local/answered/tombstoned: ack AND drop the CF
                 # status bubble, else it stays in chat forever (1.5.4).
                 if it.get("status_message_id"):

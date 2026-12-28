@@ -70,6 +70,8 @@ function ensureSchema(env) {
       }
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS local_commands(update_id INTEGER PRIMARY KEY, ts INTEGER)`).run();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS ack_reactions(update_id INTEGER PRIMARY KEY, chat_id INTEGER, message_id INTEGER, emoji TEXT, ts INTEGER)`).run();
     })().catch((e) => {
       schemaPromise = null;
       throw e;
@@ -194,7 +196,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.8.2";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.0";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -384,6 +386,8 @@ async function cleanupOldQueue(env) {
     if (tombAt && tombAt < now - CLEANUP_AFTER)
       await deleteMeta(env, ["cancel_before_message_id", "cancel_before_at",
                              "cancel_requested", "cancel_requested_at"]);
+    await env.DB.prepare("DELETE FROM ack_reactions WHERE ts < ?")
+      .bind(now - CLEANUP_AFTER).run();
     await env.DB.prepare("DELETE FROM local_commands WHERE ts < ?")
       .bind(now - 7 * 86400).run();
     await env.DB.prepare(
@@ -690,6 +694,30 @@ async function handleLocalCommand(env, msg, cmd) {
   return Response.json({ ok: true, local_command: cmd, queued: false, wake: "none" });
 }
 
+
+// Receipt reaction (1.9.0): 😴 in sleep after successful queue INSERT,
+// before typing/status/wake email. Dedupe is independent (ack_reactions
+// keyed by update_id) and the mark is inserted BEFORE the Telegram
+// call: redelivery or API failure never retries. is_big=false; each
+// burst message is separate; nothing removes it on reply/cancel.
+async function ackReaction(env, upd, msg, emoji) {
+  if (!Number.isInteger(upd && upd.update_id) || !msg || !msg.chat ||
+      !Number.isInteger(msg.message_id)) return "skipped";
+  let marked;
+  try {
+    marked = await env.DB.prepare(
+      "INSERT OR IGNORE INTO ack_reactions(update_id,chat_id,message_id,emoji,ts) VALUES(?,?,?,?,?)")
+      .bind(upd.update_id, msg.chat.id, msg.message_id, emoji,
+            Math.floor(Date.now() / 1000)).run();
+  } catch (e) { return "mark-failed"; }
+  if (!marked.meta || !marked.meta.changes) return "duplicate";
+  try {
+    const out = await tg(env, "setMessageReaction", {
+      chat_id: msg.chat.id, message_id: msg.message_id,
+      reaction: [{ type: "emoji", emoji }], is_big: false });
+    return out && out.ok ? "sent" : "rejected-no-retry";
+  } catch (e) { return "failed-no-retry"; }
+}
 
 // --- 1.8.0: reactions in sleep: store only, never queue/wake ---
 function reactionEmojis(lst) {
@@ -1033,6 +1061,7 @@ export default {
           "SELECT done,status_message_id FROM queue WHERE update_id=?")
           .bind(upd.update_id).first();
         if (row && !row.done) {
+          if (!callback) await ackReaction(env, upd, msg, "😴");
           if (!row.status_message_id) {
             const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
               text: "⏳ پیامت رسید، دارم جواب می‌دم…" }); // no keyboard on status (1.8.2): deleting it must not drop the 2x2 keyboard
@@ -1050,6 +1079,10 @@ export default {
         }
         return Response.json({ ok: true, ignored: "duplicate" });
       }
+      // 😴 receipt after successful INSERT, before typing/status/
+      // wake email (1.9.0). Callback/command/button/edit/empty and
+      // cancelled-before never reach here.
+      if (!callback) await ackReaction(env, upd, msg, "😴");
       // Instant live-status message (Telegram has no custom status text;
       // an editable message is the closest equivalent). The agent edits
       // it at milestones and deletes it when the reply is sent.
