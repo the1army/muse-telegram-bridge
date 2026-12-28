@@ -158,7 +158,56 @@ async function smtpSend(env, subject, bodyText) {
 // next message retries immediately.
 let wakeInFlight = false;
 
-async function wakeEmail(env, force = false) {
+// Claimed-work wake state (Nila P0/P1, verified 2026-12-28): the count
+// alone had no timestamp, no TTL and only a 30s debounce, so a stale
+// unanswered_claimed woke the model every cron tick forever (61 emails
+// in 61 ticks reproduced with mocks). Now: heartbeat stamps
+// unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
+// last report, and cron wake retries back off 1,2,4,8,15 min with a
+// rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
+const CLAIMED_TTL = 6 * 3600;
+const WAKE_BACKOFF = [60, 120, 240, 480, 900];
+const WAKE_MAX_PER_HOUR = 6;
+async function getMeta(env, k) {
+  try {
+    const r = await env.DB.prepare(`SELECT v FROM meta WHERE k='${k}'`).first();
+    return r ? r.v : null;
+  } catch (e) { return null; }
+}
+async function setMeta(env, k, v) {
+  await env.DB.prepare(
+    "INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+  ).bind(k, String(v)).run();
+}
+async function deleteMeta(env, keys) {
+  if (keys.length) await env.DB.batch(keys.map((k) =>
+    env.DB.prepare("DELETE FROM meta WHERE k=?").bind(k)));
+}
+async function readWakeState(env) {
+  const raw = await getMeta(env, "wake_backoff_state");
+  if (!raw) return null;
+  try {
+    const s = JSON.parse(raw);
+    return {
+      attempts: Number(s.attempts) || 0,
+      last_at: Number(s.last_at) || 0,
+      next_at: Number(s.next_at) || 0,
+      reason: s.reason || null,
+      window: Array.isArray(s.window) ? s.window.map(Number).filter(Boolean) : [],
+    };
+  } catch (e) { return null; }
+}
+async function writeWakeState(env, s) {
+  await setMeta(env, "wake_backoff_state", JSON.stringify(s));
+}
+async function resetWakeBackoff(env) {
+  if (await getMeta(env, "wake_backoff_state") !== null)
+    await deleteMeta(env, ["wake_backoff_state"]);
+}
+
+async function wakeEmail(env, opts = {}) {
+  if (typeof opts === "boolean") opts = { force: opts };
+  const force = !!opts.force;
   if (!env.GMAIL_APP_PASSWORD) return "no-gmail-password";
   const now = Math.floor(Date.now() / 1000);
   if (!force) {
@@ -170,15 +219,71 @@ async function wakeEmail(env, force = false) {
   try {
     const last = await env.DB.prepare("SELECT v FROM meta WHERE k='last_wake'").first();
     if (last && now - Number(last.v) < 30) return "debounced";
-    const out = await smtpSend(env, "پیام تازه در تلگرام — بیدار شو",
-      "کاربر در ربات تلگرام پیام داد. صف را از پل کلودفلر بردار و جواب را فقط در تلگرام بده.");
+    // Distinguish cloud pending from claimed-but-unanswered work: with
+    // pending=0 the old generic "take the cloud queue" email let the
+    // woken agent conclude there was nothing to do (reproduced).
+    const pending = Number.isInteger(opts.pending) ? opts.pending : null;
+    const claimed = Number.isInteger(opts.unansweredClaimed) ? opts.unansweredClaimed : 0;
+    const reason = opts.reason ||
+      (pending > 0 && claimed > 0 ? "pending+claimed" : claimed > 0 ? "claimed" : "pending");
+    let subject, lines;
+    if (reason === "claimed") {
+      subject = "دسته claimشده بی‌جواب در تلگرام — بیدار شو";
+      lines = [
+        "کاربر در ربات تلگرام پیام داد.",
+        `unanswered_claimed: ${claimed} | pending ابری: ${pending === null ? 0 : pending}`,
+        "اگر pending ابری صفر است، «هیچ کاری نکن» نتیجه درست نیست: دسته‌ای قبلاً claim شده و جوابش ثبت نشده است.",
+        "فایل‌های claimed-*.jsonl در state/ را بررسی کن، با replied.jsonl و lease تطبیق بده و دسته بی‌جواب را بازیابی کن؛ جواب نهایی دقیقاً یک بار و فقط در تلگرام.",
+      ];
+    } else if (reason === "pending+claimed") {
+      subject = "پیام تازه و دسته claimشده بی‌جواب در تلگرام — بیدار شو";
+      lines = [
+        "کاربر در ربات تلگرام پیام داد.",
+        `pending ابری: ${pending} | unanswered_claimed: ${claimed}`,
+        "هم صف را از پل کلودفلر بردار و هم فایل‌های claimed-*.jsonl در state/ را با replied.jsonl و lease تطبیق بده تا دسته بی‌جواب گم یا تکراری نشود؛ جواب را فقط در تلگرام بده.",
+      ];
+    } else {
+      subject = "پیام تازه در تلگرام — بیدار شو";
+      lines = [
+        "کاربر در ربات تلگرام پیام داد.",
+        `pending ابری: ${pending === null ? "نامشخص" : pending} | unanswered_claimed: ${claimed}`,
+        "صف را از پل کلودفلر بردار و جواب را فقط در تلگرام بده.",
+      ];
+    }
+    let out;
+    try {
+      out = await smtpSend(env, subject, lines.join("\n"));
+    } catch (e) {
+      // Failed send: retry no sooner than the first backoff step, but
+      // do not count it as a wake attempt/email.
+      try {
+        const s = (await readWakeState(env)) ||
+          { attempts: 0, last_at: 0, next_at: 0, reason, window: [] };
+        s.next_at = Math.max(s.next_at || 0, now + WAKE_BACKOFF[0]);
+        s.reason = reason;
+        await writeWakeState(env, s);
+      } catch (e2) {}
+      throw e;
+    }
     // Stamp last_wake only AFTER a successful send: a transient SMTP failure
     // must not suppress retries for 30 seconds.
     try {
       const sentAt = Math.floor(Date.now() / 1000);
-      await env.DB.prepare(
-        "INSERT INTO meta(k,v) VALUES('last_wake',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
-      ).bind(String(sentAt)).run();
+      await setMeta(env, "last_wake", sentAt);
+      if (!force) {
+        const s = (await readWakeState(env)) ||
+          { attempts: 0, last_at: 0, next_at: 0, reason, window: [] };
+        s.attempts = (Number(s.attempts) || 0) + 1;
+        s.last_at = sentAt;
+        s.reason = reason;
+        s.window = (s.window || []).filter((t) => t > sentAt - 3600);
+        s.window.push(sentAt);
+        const gap = WAKE_BACKOFF[Math.min(s.attempts - 1, WAKE_BACKOFF.length - 1)];
+        s.next_at = sentAt + gap;
+        if (s.window.length >= WAKE_MAX_PER_HOUR)
+          s.next_at = Math.max(s.next_at, s.window[0] + 3600);
+        await writeWakeState(env, s);
+      }
     } catch (e) { /* best-effort stamp; the email is already sent */ }
     return out;
   } catch (e) {
@@ -272,7 +377,7 @@ async function setCancelBeforeMessageId(env, value) {
   return next;
 }
 function expectedWebhookUrl(env, origin) {
-  const base = env.WORKER_URL ? env.WORKER_URL.replace(/\/$/, "") : origin;
+  const base = env.WORKER_URL ? env.WORKER_URL.replace(/\/+$/, "") : origin;
   return base ? `${base}/webhook` : "";
 }
 function webhookExact(info, env, origin) {
@@ -289,6 +394,7 @@ function webhookExact(info, env, origin) {
 async function armWebhookExact(env, origin) {
   const want = expectedWebhookUrl(env, origin);
   if (!want) return "fail:no-worker-url";
+  if (!env.WEBHOOK_SECRET) return "fail:no-webhook-secret";
   let drift = [];
   try {
     const info = await tg(env, "getWebhookInfo", {});
@@ -358,6 +464,7 @@ async function handleLocalCommand(env, msg, cmd) {
     await env.DB.prepare(
       "INSERT INTO meta(k,v) VALUES('cancel_requested',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
     ).bind(String(now)).run();
+    await resetWakeBackoff(env);
     reply = pending.length
       ? `لغو شد؛ ${pending.length} پیام صف خواب کنار گذاشته شد و لغو کار محلی هم ثبت شد. مدل بیدار نشد.`
       : "درخواست لغو ثبت شد؛ اگر کاری در صف محلی باشد کنار گذاشته می‌شود. مدل بیدار نشد.";
@@ -379,12 +486,29 @@ export default {
       const cronMeta = {};
       try {
         const rows = await env.DB.prepare(
-          "SELECT k,v FROM meta WHERE k IN ('cron_last_tick','cron_heartbeat_age','cron_arm')").all();
+          "SELECT k,v FROM meta WHERE k IN ('cron_last_tick','cron_heartbeat_age','cron_arm','cron_wake','unanswered_claimed_at')").all();
         for (const r of rows.results || []) cronMeta[r.k] = r.v;
       } catch (e) {}
-      return Response.json({ ok: true, pending: n.c, unanswered_claimed: claimedMeta ? Number(claimedMeta.v) || 0 : 0, cancel_requested: await cancelRequested(env), cancel_before_message_id: await cancelBeforeMessageId(env), cron: cronMeta,
-        last_poll_age_secs: poll ? now - Number(poll.v) : null,
-        awake: !!(poll && now - Number(poll.v) < AWAKE_WINDOW),
+      const claimedAt = Number(cronMeta.unanswered_claimed_at) || 0;
+      const wakeState = await readWakeState(env);
+      const heartbeatAge = poll ? now - Number(poll.v) : null;
+      return Response.json({ ok: true, pending: n.c, unanswered_claimed: claimedMeta ? Number(claimedMeta.v) || 0 : 0,
+        unanswered_claimed_at: claimedAt || null,
+        unanswered_claimed_age_secs: claimedAt ? now - claimedAt : null,
+        unanswered_claimed_ttl_secs: CLAIMED_TTL,
+        unanswered_claimed_expires_at: claimedAt ? claimedAt + CLAIMED_TTL : null,
+        claimed_wake: wakeState ? {
+          attempts: wakeState.attempts, last_at: wakeState.last_at || null,
+          next_at: wakeState.next_at || null, reason: wakeState.reason,
+          window_count: wakeState.window.filter((x) => x > now - 3600).length,
+          max_per_hour: WAKE_MAX_PER_HOUR, backoff_secs: WAKE_BACKOFF,
+        } : { attempts: 0, last_at: null, next_at: null, reason: null,
+              window_count: 0, max_per_hour: WAKE_MAX_PER_HOUR, backoff_secs: WAKE_BACKOFF },
+        cancel_requested: await cancelRequested(env), cancel_before_message_id: await cancelBeforeMessageId(env), cron: cronMeta,
+        cron_arm: cronMeta.cron_arm || null, cron_wake: cronMeta.cron_wake || null,
+        last_poll_age_secs: heartbeatAge,
+        awake: !!(poll && heartbeatAge < AWAKE_WINDOW),
+        asleep: heartbeatAge === null || heartbeatAge >= SLEEP_AFTER,
         has_bot_token: !!env.BOT_TOKEN, has_gmail: !!env.GMAIL_APP_PASSWORD });
     }
 
@@ -400,10 +524,21 @@ export default {
         await env.DB.prepare(
           "INSERT INTO meta(k,v) VALUES('last_poll',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
         ).bind(String(now)).run();
-      if (unanswered !== null)
-        await env.DB.prepare(
-          "INSERT INTO meta(k,v) VALUES('unanswered_claimed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
-        ).bind(String(unanswered)).run();
+      if (unanswered !== null) {
+        await setMeta(env, "unanswered_claimed", unanswered);
+        if (unanswered > 0) {
+          const prevAt = Number(await getMeta(env, "unanswered_claimed_at")) || 0;
+          if (!prevAt || now - prevAt >= 60)
+            await setMeta(env, "unanswered_claimed_at", now);
+          // Listener is alive again: a later sleep is a new episode, so
+          // restart the gap schedule (rolling hourly cap is kept).
+          const ws = await readWakeState(env);
+          if (ws && ws.attempts > 0)
+            await writeWakeState(env, { ...ws, attempts: 0, next_at: 0 });
+        } else if (await getMeta(env, "unanswered_claimed_at") !== null) {
+          await deleteMeta(env, ["unanswered_claimed_at"]);
+        }
+      }
       const tombstone = body && Number.isInteger(body.cancel_before_message_id)
         ? await setCancelBeforeMessageId(env, body.cancel_before_message_id)
         : await cancelBeforeMessageId(env);
@@ -416,6 +551,8 @@ export default {
       await env.DB.batch([
         env.DB.prepare("DELETE FROM meta WHERE k='cancel_requested'"),
         env.DB.prepare("INSERT INTO meta(k,v) VALUES('unanswered_claimed','0') ON CONFLICT(k) DO UPDATE SET v='0'"),
+        env.DB.prepare("DELETE FROM meta WHERE k='unanswered_claimed_at'"),
+        env.DB.prepare("DELETE FROM meta WHERE k='wake_backoff_state'"),
       ]);
       return Response.json({ ok: true, cancel_requested: false, unanswered_claimed: 0, cancel_before_message_id: await cancelBeforeMessageId(env) });
     }
@@ -541,7 +678,16 @@ export default {
       // before the wake email so pulses continue during SMTP too.
       if (ctx && ctx.waitUntil)
         ctx.waitUntil(typingLoop(env, msg.chat.id, upd.update_id, 55));
-      const wake = await wakeEmail(env);
+      let pendingNow = 1, claimedNow = 0;
+      try {
+        const pc = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
+        if (pc) pendingNow = Number(pc.c) || 1;
+        claimedNow = Number(await getMeta(env, "unanswered_claimed")) || 0;
+      } catch (e) {}
+      const wake = await wakeEmail(env, {
+        reason: claimedNow > 0 ? "pending+claimed" : "pending",
+        pending: pendingNow, unansweredClaimed: claimedNow,
+      });
       return Response.json({ ok: true, queued: true, wake });
     }
 
@@ -593,24 +739,9 @@ export default {
     const heartbeatAge = poll ? now - Number(poll.v) : null;
     const asleep = heartbeatAge === null || heartbeatAge >= SLEEP_AFTER;
     let arm = asleep ? "pending" : "awake-no-arm";
-    if (asleep && !env.WORKER_URL) arm = "fail:no-worker-url";
-    if (asleep && env.WORKER_URL) {
-      try {
-        const info = await tg(env, "getWebhookInfo", {});
-        const want = `${env.WORKER_URL.replace(/\/$/, "")}/webhook`;
-        if (info.result && info.result.url === want) {
-          arm = "already-armed";
-        } else {
-          const out = await tg(env, "setWebhook", {
-            url: want,
-            secret_token: env.WEBHOOK_SECRET,
-            allowed_updates: ["message"], drop_pending_updates: false,
-          });
-          arm = out.ok ? "armed" : `fail:${String(out.description || "setWebhook").slice(0, 120)}`;
-        }
-      } catch (e) {
-        arm = `fail:${String(e && e.message || e).slice(0, 120)}`;
-      }
+    if (asleep) {
+      try { arm = await armWebhookExact(env); }
+      catch (e) { arm = `fail:${String(e && e.message || e).slice(0, 120)}`; }
     }
     // Record every tick so a silent cron/arm failure is diagnosable
     // from /health instead of invisible (live incident: no queue row,
@@ -627,19 +758,64 @@ export default {
     // Claimed-but-unanswered wake (Ava pattern, 2026-12-28): a batch
     // can be claimed locally, then the environment sleeps before the
     // reply lands; cloud pending is 0, so nobody woke the model again.
-    // The listener reports unanswered_claimed in every heartbeat; if
-    // asleep with pending or unanswered claimed work, wake by email
-    // (existing 30s anti-spam inside wakeEmail). A recorded reply
-    // drops the count on the next heartbeat; exactly-once final reply
-    // and the 15-minute claim lease are unchanged.
+    // The listener reports unanswered_claimed (+timestamp) in every
+    // heartbeat. Verified defects fixed here: identical pending/claimed
+    // email text, no TTL, and a wake email every tick (only the 30s
+    // debounce). Now the reason/counts go in the email, claimed work
+    // expires CLAIMED_TTL after its last heartbeat report, and cron
+    // wake retries back off 1,2,4,8,15 min, max 6/hour rolling.
+    // Reset on zero work and on cancel; pending rows never expire.
+    let cronWake = asleep ? "none" : "awake-no-wake";
     if (asleep) {
       try {
         const n = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
-        const claimedMeta = await env.DB.prepare("SELECT v FROM meta WHERE k='unanswered_claimed'").first();
-        const unanswered = claimedMeta ? Number(claimedMeta.v) || 0 : 0;
-        if ((n && n.c > 0) || (unanswered > 0 && !(await cancelRequested(env)))) await wakeEmail(env);
-      } catch (e) {}
+        const pending = n ? Number(n.c) || 0 : 0;
+        let claimed = Number(await getMeta(env, "unanswered_claimed")) || 0;
+        let claimedAt = Number(await getMeta(env, "unanswered_claimed_at")) || 0;
+        const cancelled = await cancelRequested(env);
+        if (claimed > 0 && !claimedAt) {
+          // Legacy count with no timestamp: it was reported at or
+          // before the last heartbeat, so that is its TTL origin.
+          claimedAt = poll ? Number(poll.v) || now : now;
+          await setMeta(env, "unanswered_claimed_at", claimedAt);
+        }
+        if (claimed > 0 && now - claimedAt > CLAIMED_TTL) {
+          claimed = 0;
+          cronWake = "expired-claimed";
+          await setMeta(env, "unanswered_claimed", 0);
+          await deleteMeta(env, ["unanswered_claimed_at"]);
+          if (!pending) await resetWakeBackoff(env);
+        }
+        const claimedWork = claimed > 0 && !cancelled;
+        if (cancelled && !pending) {
+          if (claimed > 0) cronWake = "cancelled-claimed";
+          await resetWakeBackoff(env);
+        } else if (pending > 0 || claimedWork) {
+          const state = await readWakeState(env);
+          const window = state
+            ? state.window.filter((t) => t > now - 3600) : [];
+          if (state && now < state.next_at) {
+            cronWake = `backoff-until:${state.next_at}`;
+          } else if (window.length >= WAKE_MAX_PER_HOUR) {
+            const nextAt = window[0] + 3600;
+            await writeWakeState(env, { ...state, window, next_at: nextAt });
+            cronWake = `backoff-until:${nextAt}`;
+          } else {
+            const reason = pending > 0 && claimedWork
+              ? "pending+claimed" : claimedWork ? "claimed" : "pending";
+            const out = await wakeEmail(env, {
+              reason, pending, unansweredClaimed: claimedWork ? claimed : 0,
+            });
+            cronWake = `${reason}:${out}`;
+          }
+        } else if (!pending && !claimed) {
+          await resetWakeBackoff(env);
+        }
+      } catch (e) {
+        cronWake = `fail:${String(e && e.message || e).slice(0, 120)}`;
+      }
     }
+    try { await setMeta(env, "cron_wake", cronWake); } catch (e) {}
     // Typing keeper: while a sleep-mode message is unacked and recent,
     // pulse typing for most of this minute (the webhook's waitUntil loop
     // covers the first ~55s; this covers every minute after, until ack or
