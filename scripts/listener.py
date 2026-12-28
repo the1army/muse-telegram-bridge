@@ -324,7 +324,7 @@ def unanswered_claimed_count():
             newest = ids[-1]
         superseded = (f"{newest}-file" in replied and
                       any(k.isdigit() and int(k) > int(newest) for k in replied))
-        if newest not in replied and not superseded:
+        if newest not in replied and not superseded and newest not in _terminal_attempt_ids(state_dir):
             count += 1
     return count
 
@@ -412,6 +412,55 @@ def _drop_lease(path):
         pass
 
 
+
+def _terminal_attempt_ids(state_dir):
+    """Locked-final send attempts (sending/ambiguous/failed-terminal):
+    never requeue, never count unanswered, never resend."""
+    last={}
+    try:
+        for line in open(os.path.join(state_dir,"send-attempts.jsonl")):
+            if line.strip():
+                rec=json.loads(line); last[str(rec.get("for"))]=rec.get("state")
+    except Exception:
+        pass
+    return {k for k,v in last.items() if v in ("sending","ambiguous","failed-terminal")}
+
+def cancel_local_work():
+    """Cancel local queue+claimed (sleep /cancel via Worker flag, or awake)."""
+    qdir=os.path.dirname(os.path.abspath(QUEUE_PATH)); ids=[]
+    for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
+        if not os.path.exists(path): continue
+        try:
+            for line in open(path):
+                if line.strip():
+                    mid=json.loads(line).get("message_id")
+                    if mid is not None: ids.append(str(mid))
+        except Exception: pass
+        _drop_lease(path)
+        os.replace(path, os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{os.path.basename(path)}"))
+    if ids:
+        with open(REPLIED_PATH,"a") as f:
+            for mid in ids: f.write(json.dumps({"for":mid,"ts":int(time.time()),"cancelled":True})+"\n")
+    for path in (TYPING_PATH,STATUS_PATH):
+        try: os.unlink(path)
+        except OSError: pass
+    return ids
+
+def check_cancel_requested(health=None):
+    """If Worker flagged sleep /cancel, cancel local work and ack."""
+    try:
+        flagged = (health or {}).get("cancel_requested")
+        if flagged is None:
+            flagged = _bridge_req("/health",timeout=5).get("cancel_requested")
+        if flagged:
+            ids=cancel_local_work()
+            _bridge_req("/cancel-ack","POST",{},timeout=10)
+            log(f"sleep cancel applied locally: {len(ids)} message(s)")
+            return True
+    except Exception as e:
+        log(f"cancel check failed: {e}")
+    return False
+
 def queue_claimer():
     """Archive/recover claimed batches (the hook claims the queue itself
     when it wakes an agent). A claimed batch whose newest message has a
@@ -463,7 +512,7 @@ def queue_claimer():
                     and f"{newest}-file" in replied
                     and any(k.isdigit() and int(k) > int(newest)
                             for k in replied))
-                if newest is not None and (newest in replied or superseded):
+                if newest is not None and (newest in replied or superseded or newest in _terminal_attempt_ids(queue_dir)):
                     _drop_lease(path)
                     os.replace(path, os.path.join(
                         queue_dir,
@@ -488,9 +537,11 @@ def queue_claimer():
                     if newest is not None:
                         base = max(base, replied.get(f"{newest}-file", 0))
                     if now - base >= 900:  # claim lease expired
-                        with open(path) as src, open(QUEUE_PATH, "a") as dst:
-                            dst.write(src.read())
-                        os.unlink(path)
+                        with open(QUEUE_PATH + ".lock", "a+") as _lock:
+                            fcntl.flock(_lock, fcntl.LOCK_EX)
+                            with open(path) as src, open(QUEUE_PATH, "a") as dst:
+                                dst.write(src.read())
+                            os.unlink(path)
                         _drop_lease(path)
                         os.utime(QUEUE_PATH, None)
         except Exception:
@@ -661,6 +712,7 @@ def handle_message(msg):
     if sender.get("id") != ALLOWED:
         return  # allowlist: ignore everyone else completely
     if handle_command(msg): return
+    if not (msg.get("text") or msg.get("caption")) and not any(f in msg for f in ("document","photo","video","audio","voice","animation","video_note")): return
     # Quiet clock starts at arrival: the 4s batching quiet overlaps
     # download/transcription instead of starting after them. The hook
     # waits for the pending marker to clear before claiming the batch.
@@ -854,6 +906,7 @@ def drain_cf_queue():
         health = _bridge_req("/health")
     except Exception:
         return
+    check_cancel_requested(health)
     if not health.get("pending"):
         # Webhook can stay armed with an empty cloud queue (local commands
         # are answered in the Worker and never queued). An awake listener
@@ -893,6 +946,8 @@ def drain_cf_queue():
                "from": {"id": it["user_id"], "username": it.get("username")},
                "text": it.get("text") or ""}
         att = it.get("attachment")
+        if att and not it.get("file_id"):
+            msg["text"] = (msg["text"] + f" [پیوست {att} بدون file_id رسید و دانلود نشد]").strip()
         if att and it.get("file_id"):
             entry = {"file_id": it["file_id"],
                      "file_name": it.get("file_name"),
