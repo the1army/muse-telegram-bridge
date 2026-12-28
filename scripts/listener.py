@@ -286,6 +286,49 @@ def bridge_secret():
     return ""
 
 
+def unanswered_claimed_count():
+    """Claimed batches whose newest message has no recorded reply.
+
+    Reported in every heartbeat so the Worker watchdog can wake the
+    model again if the environment sleeps after a batch was claimed
+    but before its reply landed (Ava pattern, 2026-12-28). A recorded
+    reply (or superseded partial answer) removes the batch from the
+    count on the next heartbeat; send.py still guarantees exactly one
+    final reply, and the 15-minute claim lease is unchanged.
+    """
+    state_dir = os.path.join(HERE, "state") if False else os.path.dirname(os.path.abspath(QUEUE_PATH))
+    replied_path = os.path.join(state_dir, "replied.jsonl") if False else REPLIED_PATH
+    replied = set()
+    try:
+        for line in open(replied_path):
+            if line.strip():
+                replied.add(str(json.loads(line).get("for")))
+    except Exception:
+        pass
+    count = 0
+    for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
+        ids = []
+        try:
+            for line in open(path):
+                if line.strip():
+                    mid = json.loads(line).get("message_id")
+                    if mid is not None:
+                        ids.append(str(mid))
+        except Exception:
+            continue
+        if not ids:
+            continue
+        try:
+            newest = str(max(int(i) for i in ids))
+        except ValueError:
+            newest = ids[-1]
+        superseded = (f"{newest}-file" in replied and
+                      any(k.isdigit() and int(k) > int(newest) for k in replied))
+        if newest not in replied and not superseded:
+            count += 1
+    return count
+
+
 def heartbeat_watcher():
     """Prove to the bridge Worker that Muse is awake, from the listener
     itself every 20s. Do NOT rely only on a periodic hook/cron heartbeat:
@@ -308,8 +351,11 @@ def heartbeat_watcher():
             # never looks dead.
             if time.time() - LAST_POLL_OK[0] < 45:
                 req = urllib.request.Request(
-                    bridge + "/heartbeat", data=b"", method="POST",
+                    bridge + "/heartbeat",
+                    data=json.dumps({"unanswered_claimed": unanswered_claimed_count()}).encode(),
+                    method="POST",
                     headers={"Authorization": f"Bearer {secret}",
+                             "Content-Type": "application/json",
                              "User-Agent": "Mozilla/5.0"})
                 urllib.request.urlopen(req, timeout=10).read()
         except Exception:
