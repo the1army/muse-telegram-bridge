@@ -205,6 +205,21 @@ def clear_status(chat_id, for_id=None):
 
 
 
+def _replied_done(path):
+    """Done ids plus compaction sentinel (1.1.1): numeric ids at or
+    below __compacted_through__ are already answered/cancelled."""
+    done=set(); through=0
+    try:
+        for line in open(path):
+            if not line.strip(): continue
+            rec=json.loads(line); key=str(rec.get("for"))
+            if key=="__compacted_through__": through=max(through,int(rec.get("through") or 0))
+            else: done.add(key)
+    except Exception: pass
+    return done,through
+def _is_done(for_id,done,through):
+    key=str(for_id); base=key[:-5] if key.endswith("-file") else key
+    return key in done or (base.isdigit() and int(base)<=through)
 def _attempts_path(replied_path):
     return os.path.join(os.path.dirname(os.path.abspath(replied_path)), "send-attempts.jsonl")
 def _read_attempts(replied_path, for_id):
@@ -267,13 +282,8 @@ def main():
                 # the final reply for that id already went out or a
                 # newer message was already answered (stale worker).
                 if s_for is not None:
-                    try:
-                        done = {str(json.loads(line).get("for"))
-                                for line in open(REPLIED_PATH)
-                                if line.strip()}
-                    except Exception:
-                        done = set()
-                    if str(s_for) in done or (
+                    done, through = _replied_done(REPLIED_PATH)
+                    if _is_done(s_for, done, through) or through > (int(s_for) if str(s_for).isdigit() else 0) or (
                             str(s_for).isdigit() and any(
                                 d.isdigit() and int(d) > int(s_for)
                                 for d in done)):
@@ -356,13 +366,10 @@ def main():
                      "attachment, unique token for proactive messages). "
                      "Nothing was sent."}))
         sys.exit(2)
-    try:
-        done = {str(json.loads(line).get("for"))
-                for line in open(REPLIED_PATH) if line.strip()}
-    except Exception:
-        done = set()
-    if str(for_id) in done:
+    done, through = _replied_done(REPLIED_PATH)
+    if _is_done(for_id, done, through):
         print(json.dumps({"ok": True, "duplicate": True, "for": for_id}))
+        return
     _attempts=_read_attempts(REPLIED_PATH, for_id)
     if _attempts and _attempts[-1].get("state") in ("sending","ambiguous","failed-terminal"):
         print(json.dumps({"ok": True, "duplicate": True, "locked_final": True, "for": for_id}))
