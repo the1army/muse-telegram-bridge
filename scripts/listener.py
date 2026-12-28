@@ -1226,11 +1226,15 @@ def handle_message(msg, st=None, update_id=None):
         budget = 60  # total transcription budget, all attempts + fallback
         here = os.path.dirname(os.path.abspath(__file__))
         cf_script = os.path.join(here, "transcribe-cf.py")
+        tiny_script = os.path.join(here, "transcribe-tinyasr.py")
         local_script = os.path.join(here, "transcribe-voice.py")
         venv_py = os.path.join(here, ".venv-stt", "bin", "python")
         attempts = [
-            ("cf-1", sys.executable, cf_script, 15),
-            ("cf-2", sys.executable, cf_script, 15),
+            ("tinyasr",
+             venv_py if os.path.exists(venv_py) else sys.executable,
+             tiny_script, 25),
+            ("cf-fallback", sys.executable, cf_script, 15),
+            ("cf-fallback-2", sys.executable, cf_script, 15),
             # Local fallback: hard 20s cap (also enforced inside the
             # script); it must never block enqueueing the message.
             ("local-fallback",
@@ -1250,8 +1254,13 @@ def handle_message(msg, st=None, update_id=None):
                 transcript = (out.stdout or "").strip()
                 if out.returncode == 0 and transcript:
                     item["transcript"] = transcript
-                    log(f"voice transcribed in {time.time()-t0:.1f}s "
+                    item["transcript_engine"] = label
+                    elapsed = time.time() - t0
+                    log(f"voice transcribed in {elapsed:.2f}s "
                         f"({len(transcript)} chars, {label})")
+                    if label == "tinyasr":
+                        stt_shadow(item["file_path"], transcript, elapsed,
+                                   msg.get("message_id"))
                     break
                 log(f"voice transcribe {label} failed "
                     f"rc={out.returncode} stdout_len={len(out.stdout or '')} "
@@ -1545,6 +1554,84 @@ def cf_drain_watcher():
             pass
         time.sleep(15)
 
+def tinyasr_watcher():
+    """Keep the resident TinyASR STT service alive (1.6.0): spawn it if
+    the socket is dead, restart seconds after any exit. The service
+    itself flock-guards single instance; this watcher is its supervisor
+    inside the listener child, so a listener restart also revives STT."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = None
+    for name in ("transcribe_tinyasr.py", "transcribe-tinyasr.py"):
+        cand = os.path.join(here, name)
+        if os.path.exists(cand):
+            script = cand; break
+    if not script:
+        return
+    venv_py = os.path.join(here, ".venv-stt", "bin", "python")
+    python = venv_py if os.path.exists(venv_py) else sys.executable
+    while True:
+        try:
+            out = subprocess.run([python, script, "--ping"],
+                                 capture_output=True, text=True, timeout=25)
+            if out.returncode != 0:
+                log(f"tinyasr service not up rc={out.returncode} "
+                    f"{(out.stderr or '')[-120:]!r}; retry in 10s")
+                time.sleep(10); continue
+        except Exception as e:
+            log(f"tinyasr watcher error: {e}; retry in 10s")
+            time.sleep(10); continue
+        time.sleep(30)
+
+
+def stt_shadow(audio_path, tiny_text, tiny_s, message_id):
+    """Shadow accuracy log (1.6.0): after TinyASR wins, run Cloudflare
+    in a daemon thread (never blocks enqueue/reply) and append timing +
+    pseudo-WER/CER vs TinyASR to state/stt-shadow.jsonl (mode 600).
+    Disable with BRIDGE_STT_SHADOW=0."""
+    if os.environ.get("BRIDGE_STT_SHADOW", "1") == "0":
+        return
+    def run():
+        try:
+            import difflib
+            here = os.path.dirname(os.path.abspath(__file__))
+            cf = None
+            for name in ("transcribe_cf.py", "transcribe-cf.py"):
+                cand = os.path.join(here, name)
+                if os.path.exists(cand):
+                    cf = cand; break
+            if not cf:
+                return
+            t0 = time.time()
+            out = subprocess.run([sys.executable, cf, audio_path],
+                                 capture_output=True, text=True, timeout=45)
+            cf_s = time.time() - t0
+            cf_text = (out.stdout or "").strip()
+            rec = {"ts": int(time.time()), "message_id": message_id,
+                   "tiny_s": round(tiny_s, 3), "cf_s": round(cf_s, 3),
+                   "tiny_chars": len(tiny_text), "cf_chars": len(cf_text),
+                   "cf_ok": bool(out.returncode == 0 and cf_text)}
+            if rec["cf_ok"]:
+                tw, cw = tiny_text.split(), cf_text.split()
+                rec["word_diff_ratio"] = round(
+                    1 - difflib.SequenceMatcher(None, tw, cw).ratio(), 4)
+                rec["char_diff_ratio"] = round(
+                    1 - difflib.SequenceMatcher(None, tiny_text, cf_text).ratio(), 4)
+                rec["exact"] = tiny_text == cf_text
+                rec["tiny_text"] = tiny_text
+                rec["cf_text"] = cf_text
+            state_dir = os.path.join(here, "state")
+            os.makedirs(state_dir, exist_ok=True)
+            path = os.path.join(state_dir, "stt-shadow.jsonl")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            log(f"stt shadow mid={message_id} tiny={tiny_s:.2f}s cf={cf_s:.2f}s "
+                f"word_diff={rec.get('word_diff_ratio')}")
+        except Exception as e:
+            log(f"stt shadow error: {e}")
+    threading.Thread(target=run, daemon=True).start()
+
+
 def supervise():
     """Keep the listener child alive: restart it seconds after any exit.
 
@@ -1671,6 +1758,7 @@ def main():
     # the standalone typing_refresher.py backup; resumes from
     # TYPING_PATH immediately after any restart.
     threading.Thread(target=typing_watcher, daemon=True).start()
+    threading.Thread(target=tinyasr_watcher, daemon=True).start()
     threading.Thread(target=heartbeat_watcher, daemon=True).start()
     threading.Thread(target=queue_claimer, daemon=True).start()
     threading.Thread(target=usage_watcher, daemon=True).start()
