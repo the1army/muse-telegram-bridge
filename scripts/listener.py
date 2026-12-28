@@ -147,20 +147,21 @@ def enqueue(item):
         # Dedupe redelivery after a crash before offset save.
         mid = str(item.get("message_id"))
         if mid.isdigit() and int(mid) < cancel_before_message_id():
-            log(f"cancelled-before message {mid} ignored"); return
+            log(f"cancelled-before message {mid} ignored"); return False
         qdir = os.path.dirname(os.path.abspath(QUEUE_PATH))
         for path in [QUEUE_PATH] + glob.glob(os.path.join(qdir, "claimed-*.jsonl")):
             try:
                 for line in open(path):
                     if line.strip() and str(json.loads(line).get("message_id")) == mid:
                         log(f"duplicate message {mid} ignored")
-                        return
+                        return False
             except Exception:
                 pass
         with open(QUEUE_PATH, "a") as f:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
+        return True
 
 
 def download_file(file_id, name_hint):
@@ -218,11 +219,104 @@ def ensure_typing_process():
         pass
 
 
+def _message_replied(message_id):
+    """True when a final reply/cancel for this id is already recorded
+    (1.2.3): indicators for a replied id must never (re)appear."""
+    if message_id is None:
+        return False
+    try:
+        replied, through = _read_replied(REPLIED_PATH)
+    except Exception:
+        return False
+    return _is_replied(str(message_id), replied, through)
+
+
+def _sweep_orphan_indicators(chat_id=None, through_id=None):
+    """Delete typing/status indicators whose message is already replied
+    (or at/below through_id, the final reply just sent). Indicators for
+    a newer, still-unanswered message are never touched. Returns the
+    number of indicator files removed."""
+    through = None
+    if through_id is not None:
+        base = str(through_id).removesuffix("-file")
+        if base.isdigit():
+            through = int(base)
+    swept = 0
+    for path, key in ((TYPING_PATH, "message_id"),
+                      (STATUS_PATH, "for_message_id")):
+        try:
+            info = json.load(open(path))
+        except Exception:
+            continue
+        mid = info.get(key)
+        if mid is None:
+            continue
+        base = str(mid).removesuffix("-file")
+        if not base.isdigit():
+            continue
+        if _message_replied(base) or (through is not None
+                                      and int(base) <= through):
+            if path == STATUS_PATH and info.get("status_message_id"):
+                try:
+                    api("deleteMessage",
+                        {"chat_id": info.get("chat_id") or chat_id,
+                         "message_id": info["status_message_id"]},
+                        timeout=10)
+                except Exception:
+                    pass
+            try:
+                os.unlink(path)
+                swept += 1
+            except OSError:
+                pass
+    return swept
+
+
+def _indicator_newer_than(message_id):
+    """True when typing/status already belong to a newer message: an
+    older (re)delivery must not overwrite the newer indicators."""
+    if message_id is None or not str(message_id).isdigit():
+        return False
+    for path, key in ((TYPING_PATH, "message_id"),
+                      (STATUS_PATH, "for_message_id")):
+        try:
+            mid = json.load(open(path)).get(key)
+        except Exception:
+            continue
+        if mid is not None and str(mid).removesuffix("-file").isdigit() \
+                and int(str(mid).removesuffix("-file")) > int(message_id):
+            return True
+    return False
+
+
+def _dead_letter(record, error):
+    """Last-resort preservation (1.2.3): append the raw cloud row to
+    dead-letter.jsonl beside the queue, fsynced, so the drain may ack
+    a poison row only after the message is preserved somewhere local."""
+    try:
+        path = os.path.join(_state_dir(), "dead-letter.jsonl")
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps({"record": record, "error": str(error)[:300],
+                                "ts": int(time.time())},
+                               ensure_ascii=False, default=str) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return True
+    except Exception:
+        return False
+
+
+
 def arm_typing(chat_id, message_id, seconds=900):
     """Typing stays on until the reply is sent (send-telegram.py deletes
     TYPING_PATH) or the expiry passes. Only ever armed for an allowlisted
     message, never when idle. Refresh is done by typing_watcher below
-    plus the separate typing_refresher.py process."""
+    plus the separate typing_refresher.py process. A replied id is
+    never re-armed (1.2.3); its orphan indicators are swept instead."""
+    if _message_replied(message_id) or _indicator_newer_than(message_id):
+        _sweep_orphan_indicators(chat_id)
+        return False
     try:
         parent = os.path.dirname(os.path.abspath(TYPING_PATH))
         os.makedirs(parent, exist_ok=True)
@@ -251,6 +345,7 @@ def typing_watcher():
     last_key = None
     while True:
         try:
+            _sweep_orphan_indicators()
             info = json.load(open(TYPING_PATH))
             if time.time() < float(info.get("expires") or 0):
                 chat_id = info.get("chat_id")
@@ -867,10 +962,23 @@ def handle_command(msg):
 def handle_message(msg):
     sender = msg.get("from") or {}
     if sender.get("id") != ALLOWED:
-        return  # allowlist: ignore everyone else completely
-    if handle_command(msg): return
-    if msg.get("message_id") and int(msg["message_id"]) < cancel_before_message_id(): return
-    if not (msg.get("text") or msg.get("caption")) and not any(f in msg for f in ("document","photo","video","audio","voice","animation","video_note")): return
+        return False  # allowlist: ignore everyone else completely
+    if handle_command(msg): return False
+    if msg.get("message_id") and int(msg["message_id"]) < cancel_before_message_id(): return False
+    if not (msg.get("text") or msg.get("caption")) and not any(f in msg for f in ("document","photo","video","audio","voice","animation","video_note")): return False
+    # Replied/known guard (1.2.3): a redelivery of an answered or
+    # already-queued/claimed message must not re-arm typing/status.
+    if msg.get("message_id") is not None and _message_replied(msg.get("message_id")):
+        _sweep_orphan_indicators(msg.get("chat", {}).get("id"))
+        log(f"replied message {msg.get('message_id')} redelivered; indicators not re-armed")
+        return False
+    if msg.get("message_id") is not None:
+        try:
+            if int(msg["message_id"]) in _known_message_ids()[0]:
+                log(f"known message {msg.get('message_id')} redelivered; indicators not re-armed")
+                return False
+        except Exception:
+            pass
     # Quiet clock starts at arrival: the 4s batching quiet overlaps
     # download/transcription instead of starting after them. The hook
     # waits for the pending marker to clear before claiming the batch.
@@ -887,49 +995,6 @@ def handle_message(msg):
         os.replace(tmp, pending_path)
     except Exception:
         pass
-    # Instant typing indicator, before any file download or queueing delay.
-    # Stays on until send-telegram.py delivers the reply (deletes the file)
-    # or the 15-minute expiry backstop passes; taking the item off the queue is NOT the
-    # end, because composing the reply is still in progress.
-    arm_typing(msg["chat"]["id"], msg.get("message_id"))
-    # Live-status message inside the chat (Telegram has no custom top
-    # status text): edited at milestones, deleted when the reply lands.
-    try:
-        # Delete the previous live-status first: rapid consecutive messages
-        # must not stack stale status bubbles that the sender can no longer
-        # delete (STATUS_PATH only tracks the newest one).
-        try:
-            old = json.load(open(STATUS_PATH))
-            if old.get("status_message_id"):
-                api("deleteMessage",
-                    {"chat_id": msg["chat"]["id"],
-                     "message_id": old["status_message_id"]}, timeout=10)
-        except Exception:
-            pass
-        out = api("sendMessage",
-                  {"chat_id": msg["chat"]["id"],
-                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…",
-                   "reply_markup": BUTTONS}, timeout=15)
-        sid = (out.get("result") or {}).get("message_id")
-        if sid:
-            parent = os.path.dirname(os.path.abspath(STATUS_PATH))
-            os.makedirs(parent, exist_ok=True)
-            with open(STATUS_PATH, "w") as f:
-                json.dump({"chat_id": msg["chat"]["id"],
-                           "status_message_id": sid,
-                           "for_message_id": msg.get("message_id")}, f)
-        # Sending the status message clears the chat action in the
-        # client (same as editing it — observed 2026-12-24), so pulse
-        # typing again right after it instead of waiting for the
-        # watcher's next 3s refresh.
-        try:
-            api("sendChatAction",
-                {"chat_id": msg["chat"]["id"], "action": "typing"},
-                timeout=10)
-        except Exception:
-            pass
-    except Exception:
-        pass
     item = {"kind": "message", "message_id": msg.get("message_id"),
             "chat_id": msg["chat"]["id"], "user_id": sender["id"],
             "username": sender.get("username"),
@@ -938,17 +1003,40 @@ def handle_message(msg):
             "arrived_at": arrived_at}
     for field in ("document", "photo", "video", "audio", "voice", "animation", "video_note"):
         if field in msg:
-            att = msg[field][-1] if field == "photo" else msg[field]
+            # Preparation is isolated per item (1.2.3): a malformed
+            # attachment, a missing file_id or a failed download must
+            # never raise out of handle_message — the message is
+            # preserved as a fallback text item and enqueued, so the
+            # cloud row can be acked instead of retrying every 15s
+            # and re-arming typing/status forever.
             item["attachment"] = field
-            item["file_id"] = att.get("file_id")
-            item["file_size"] = att.get("file_size")
-            if (att.get("file_size") or 0) > MAX_FILE:
-                item["file_error"] = "over 20MB, not downloaded"
-            else:
-                path, err = download_file(att["file_id"], att.get("file_name"))
-                item["file_path"] = path
-                if err:
-                    item["file_error"] = err
+            try:
+                att = msg[field][-1] if field == "photo" and isinstance(
+                    msg[field], list) and msg[field] else msg[field]
+                if not isinstance(att, dict):
+                    raise ValueError(f"malformed {field} attachment")
+                item["file_id"] = att.get("file_id")
+                item["file_size"] = att.get("file_size")
+                if not att.get("file_id"):
+                    item["file_error"] = "missing file_id, not downloaded"
+                    item["text"] = (item["text"] + f" [پیوست {field} بدون file_id رسید و دانلود نشد]").strip()
+                elif (att.get("file_size") or 0) > MAX_FILE:
+                    item["file_error"] = "over 20MB, not downloaded"
+                else:
+                    try:
+                        path, err = download_file(att["file_id"],
+                                                  att.get("file_name"))
+                    except Exception as e:
+                        path, err = None, f"download failed: {type(e).__name__}: {e}"
+                    item["file_path"] = path
+                    if err:
+                        item["file_error"] = err
+                        item["text"] = (item["text"] + f" [پیوست {field} دانلود نشد: {err}]").strip()
+            except Exception as e:
+                item["file_error"] = f"attachment preparation failed: {type(e).__name__}: {e}"
+                item["text"] = (item["text"] + f" [پیوست {field} آماده‌سازی نشد و دانلود نشد]").strip()
+                log(f"attachment preparation failed for message "
+                    f"{msg.get('message_id')}: {e}")
             break
     # Voice fast path: transcribe here, before enqueue, so the wake
     # payload already carries the transcript and the agent turn is a
@@ -1001,11 +1089,90 @@ def handle_message(msg):
                 log(f"voice transcribe {label} error: {e}")
         else:
             log("voice transcribe failed all attempts; queued without transcript")
-    enqueue(item)
+    # Enqueue BEFORE arming typing/status (1.2.3): an exception in
+    # preparation/enqueue can no longer leave indicators armed for a
+    # message that was never queued, and the cloud drain acks only
+    # after this enqueue (or its fallback) has preserved the message.
     try:
-        os.unlink(pending_path)
+        try:
+            enqueue(item)
+        except Exception as e:
+            log(f"enqueue failed for message {msg.get('message_id')}: {e}; "
+                f"retrying with fallback text item")
+            fallback = {"kind": "message",
+                        "message_id": msg.get("message_id"),
+                        "chat_id": msg["chat"]["id"], "user_id": sender["id"],
+                        "username": sender.get("username"),
+                        "text": (item.get("text") or "[پیام بدون متن]") + " [آماده‌سازی پیام کامل نشد؛ متن اصلی حفظ شد]",
+                        "ts": msg.get("date") or int(time.time()),
+                        "arrived_at": arrived_at,
+                        "preparation_error": str(e)[:200]}
+            enqueue(fallback)  # raises only if preservation itself fails
+    finally:
+        try:
+            os.unlink(pending_path)
+        except Exception:
+            pass
+    if _message_replied(msg.get("message_id")):
+        _sweep_orphan_indicators(msg["chat"]["id"])
+        return True
+    if _indicator_newer_than(msg.get("message_id")):
+        return True
+    # Instant typing indicator, before any file download or queueing delay.
+    # Stays on until send-telegram.py delivers the reply (deletes the file)
+    # or the 15-minute expiry backstop passes; taking the item off the queue is NOT the
+    # end, because composing the reply is still in progress.
+    arm_typing(msg["chat"]["id"], msg.get("message_id"))
+    # Live-status message inside the chat (Telegram has no custom top
+    # status text): edited at milestones, deleted when the reply lands.
+    try:
+        # Delete the previous live-status first: rapid consecutive messages
+        # must not stack stale status bubbles that the sender can no longer
+        # delete (STATUS_PATH only tracks the newest one).
+        try:
+            old = json.load(open(STATUS_PATH))
+            if old.get("status_message_id"):
+                api("deleteMessage",
+                    {"chat_id": msg["chat"]["id"],
+                     "message_id": old["status_message_id"]}, timeout=10)
+        except Exception:
+            pass
+        out = api("sendMessage",
+                  {"chat_id": msg["chat"]["id"],
+                   "text": "⏳ پیامت رسید، دارم جواب می‌دم…",
+                   "reply_markup": BUTTONS}, timeout=15)
+        sid = (out.get("result") or {}).get("message_id")
+        if sid and _message_replied(msg.get("message_id")):
+            # The final reply landed while the status was being
+            # created: delete the just-created bubble, never record it.
+            try:
+                api("deleteMessage",
+                    {"chat_id": msg["chat"]["id"], "message_id": sid},
+                    timeout=10)
+            except Exception:
+                pass
+            _sweep_orphan_indicators(msg["chat"]["id"])
+            return True
+        if sid:
+            parent = os.path.dirname(os.path.abspath(STATUS_PATH))
+            os.makedirs(parent, exist_ok=True)
+            with open(STATUS_PATH, "w") as f:
+                json.dump({"chat_id": msg["chat"]["id"],
+                           "status_message_id": sid,
+                           "for_message_id": msg.get("message_id")}, f)
+        # Sending the status message clears the chat action in the
+        # client (same as editing it — observed 2026-12-24), so pulse
+        # typing again right after it instead of waiting for the
+        # watcher's next 3s refresh.
+        try:
+            api("sendChatAction",
+                {"chat_id": msg["chat"]["id"], "action": "typing"},
+                timeout=10)
+        except Exception:
+            pass
     except Exception:
         pass
+    return True
 
 
 
@@ -1084,38 +1251,73 @@ def drain_cf_queue():
     known, replied_through = _known_message_ids()
     ack_ids = []
     for it in items:
-        mid = it.get("message_id")
-        if mid is None and it.get("status_message_id"):
-            mid = int(it["status_message_id"]) - 1  # pre-rootfix rows
-        if mid is not None and (int(mid) in known or int(mid) <= replied_through or int(mid) < cancel_before_message_id()):
-            ack_ids.append(it["id"])
-            continue
-        if it.get("status_message_id"):
-            try:
-                api("deleteMessage",
-                    {"chat_id": it["chat_id"],
-                     "message_id": it["status_message_id"]}, timeout=10)
-            except Exception:
-                pass
-        msg = {"message_id": mid, "date": it.get("ts"),
-               "chat": {"id": it["chat_id"]},
-               "from": {"id": it["user_id"], "username": it.get("username")},
-               "text": it.get("text") or ""}
-        att = it.get("attachment")
-        if att and not it.get("file_id"):
-            msg["text"] = (msg["text"] + f" [پیوست {att} بدون file_id رسید و دانلود نشد]").strip()
-        if att and it.get("file_id"):
-            entry = {"file_id": it["file_id"],
-                     "file_name": it.get("file_name"),
-                     "file_size": it.get("file_size")}
-            msg[att] = [entry] if att == "photo" else entry
+        # Per-item isolation (1.2.3): one poison row must not abort the
+        # drain, lose the acks of the rows before it, or retry forever
+        # re-arming typing/status. A row is acked only after it is
+        # known/replied, enqueued locally (fallback text item on
+        # preparation failure), or preserved in dead-letter.jsonl.
+        mid = None
         try:
+            mid = it.get("message_id")
+            if mid is None and it.get("status_message_id"):
+                mid = int(it["status_message_id"]) - 1  # pre-rootfix rows
+            if mid is not None and (int(mid) in known or int(mid) <= replied_through or int(mid) < cancel_before_message_id()):
+                ack_ids.append(it["id"])  # already local/answered: just ack
+                continue
+            # Drop the CF status bubble; handle_message creates the local one.
+            if it.get("status_message_id"):
+                try:
+                    api("deleteMessage",
+                        {"chat_id": it["chat_id"],
+                         "message_id": it["status_message_id"]}, timeout=10)
+                except Exception:
+                    pass
+            msg = {"message_id": mid, "date": it.get("ts"),
+                   "chat": {"id": it["chat_id"]},
+                   "from": {"id": it["user_id"], "username": it.get("username")},
+                   "text": it.get("text") or ""}
+            att = it.get("attachment")
+            if att and not it.get("file_id"):
+                msg["text"] = (msg["text"] + f" [پیوست {att} بدون file_id رسید و دانلود نشد]").strip()
+            if att and it.get("file_id"):
+                entry = {"file_id": it["file_id"],
+                         "file_name": it.get("file_name"),
+                         "file_size": it.get("file_size")}
+                msg[att] = [entry] if att == "photo" else entry
             with HANDLE_LOCK:
                 handle_message(msg)
             ack_ids.append(it["id"])
+            if mid is not None:
+                known.add(int(mid))
             log(f"cf drain: message {mid} moved to local queue")
         except Exception as e:
-            log(f"cf drain: handle {mid} failed: {e}")
+            log(f"cf drain: handle {mid} failed: {e}; preserving fallback")
+            preserved = False
+            try:
+                with HANDLE_LOCK:
+                    enqueue({"kind": "message", "message_id": mid,
+                             "chat_id": it.get("chat_id"),
+                             "user_id": it.get("user_id"),
+                             "username": it.get("username"),
+                             "text": ((it.get("text") or "") + " [آماده‌سازی پیام کامل نشد؛ متن اصلی حفظ شد]").strip(),
+                             "ts": it.get("ts") or int(time.time()),
+                             "arrived_at": time.time(),
+                             "preparation_error": str(e)[:200]})
+                preserved = True
+            except Exception as e2:
+                log(f"cf drain: fallback enqueue {mid} failed: {e2}")
+                preserved = _dead_letter(it, e2)
+                if preserved:
+                    log(f"cf drain: message {mid} preserved in dead-letter.jsonl")
+            if preserved:
+                ack_ids.append(it["id"])
+                if mid is not None:
+                    try:
+                        known.add(int(mid))
+                    except Exception:
+                        pass
+            # else: leave unacked for the next drain; no typing/status
+            # was armed for it, so the retry cannot resurrect indicators.
     if ack_ids:
         try:
             _bridge_req("/queue/ack", "POST", {"ids": ack_ids})
@@ -1249,6 +1451,7 @@ def main():
                         if fails[upd["update_id"]] < 3:
                             break  # retry same update; offset not advanced
                         log(f"update {upd.get('update_id')} poison after 3 attempts; skipping")
+                        _dead_letter(upd.get("message") or upd, e)
                 offset = max(offset, upd["update_id"] + 1)
                 save_offset(offset)
         except urllib.error.HTTPError as e:
