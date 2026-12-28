@@ -32,6 +32,7 @@ FILES = [
     "scripts/send-telegram.py",
     "scripts/deploy.py",
     "scripts/typing_refresher.py",
+    "scripts/transcribe-tinyasr.py",
     "scripts/transcribe-cf.py",
     "scripts/transcribe-voice.py",
     "scripts/release-manifest.py",
