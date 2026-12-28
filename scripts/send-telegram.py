@@ -204,6 +204,25 @@ def clear_status(chat_id, for_id=None):
         pass
 
 
+
+def _attempts_path(replied_path):
+    return os.path.join(os.path.dirname(os.path.abspath(replied_path)), "send-attempts.jsonl")
+def _read_attempts(replied_path, for_id):
+    rows=[]
+    try:
+        for line in open(_attempts_path(replied_path)):
+            if line.strip():
+                r=json.loads(line)
+                if str(r.get("for"))==str(for_id): rows.append(r)
+    except Exception: pass
+    return rows
+def _record_attempt(replied_path, for_id, state):
+    path=_attempts_path(replied_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path,"a") as f:
+        f.write(json.dumps({"for":for_id,"ts":int(time.time()),"state":state})+"\n")
+        f.flush(); os.fsync(f.fileno())
+
 MEDIA_METHODS={".jpg":("sendPhoto","photo"),".jpeg":("sendPhoto","photo"),".png":("sendPhoto","photo"),".webp":("sendPhoto","photo"),".mp4":("sendVideo","video"),".mov":("sendVideo","video"),".mkv":("sendVideo","video"),".mp3":("sendAudio","audio"),".m4a":("sendAudio","audio"),".wav":("sendAudio","audio"),".flac":("sendAudio","audio"),".ogg":("sendVoice","voice"),".oga":("sendVoice","voice"),".gif":("sendAnimation","animation")}
 MAX_SEND=50*1024*1024
 def main():
@@ -314,6 +333,7 @@ def main():
                                      "message_id": sys.argv[3]})
         print(json.dumps({"ok": out.get("ok")}))
         return
+    if kind in ("photo","video","audio","voice","animation","document"): kind="file"
     args = sys.argv[3:]
     for_id = None
     if len(args) >= 2 and args[0] == "--for":
@@ -343,6 +363,14 @@ def main():
         done = set()
     if str(for_id) in done:
         print(json.dumps({"ok": True, "duplicate": True, "for": for_id}))
+    _attempts=_read_attempts(REPLIED_PATH, for_id)
+    if _attempts and _attempts[-1].get("state") in ("sending","ambiguous","failed-terminal"):
+        print(json.dumps({"ok": True, "duplicate": True, "locked_final": True, "for": for_id}))
+        return
+    if sum(1 for r in _attempts if r.get("state")=="failed") >= 3:
+        _record_attempt(REPLIED_PATH, for_id, "failed-terminal")
+        print(json.dumps({"ok": False, "locked_final": True, "for": for_id}))
+        return
         return
     if kind == "file" and not " ".join(args[1:]).strip():
         # Caption rule enforced in code: file+caption is the one answer
@@ -359,17 +387,25 @@ def main():
     # after a successful send (below), only if it belongs to this reply.
     if kind == "file" and os.path.getsize(args[0]) > MAX_SEND:
         print(json.dumps({"ok":False,"error":"file over 50MB; nothing sent"})); sys.exit(2)
+    _record_attempt(REPLIED_PATH, for_id, "sending")
     disarm_typing()
-    if kind == "text":
+    try:
+      if kind == "text":
         out = call("sendMessage", {"chat_id": chat_id, "text": args[0], "reply_markup": json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"}],[{"text":"🪙 مصرف توکن ها"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)})
-    elif kind == "file":
+      elif kind == "file":
         path = args[0]
         caption = " ".join(args[1:])
         ext = os.path.splitext(path)[1].lower()
         method, field = MEDIA_METHODS.get(ext, ("sendDocument", "document"))
         out = call(method, {"chat_id": chat_id, "caption": caption}, {field: path})
-    else:
+      else:
         sys.exit("kind must be text, file, typing, typing-stop, status or delete")
+    except SystemExit:
+        raise
+    except Exception as e:
+        _record_attempt(REPLIED_PATH, for_id, "ambiguous")
+        print(json.dumps({"ok": False, "ambiguous": True, "locked_final": True, "for": for_id, "error": str(e)[:120]}))
+        return
     if out.get("ok"):
         with open(REPLIED_PATH, "a") as f:
             f.write(json.dumps(
@@ -378,7 +414,11 @@ def main():
             ) + "\n")
             f.flush()
             os.fsync(f.fileno())
+        _record_attempt(REPLIED_PATH, for_id, "sent")
         clear_status(chat_id, for_id)
+    if not out.get("ok"):
+        _fails=sum(1 for r in _read_attempts(REPLIED_PATH, for_id) if r.get("state")=="failed")+1
+        _record_attempt(REPLIED_PATH, for_id, "failed-terminal" if _fails>=3 else "failed")
     print(json.dumps({"ok": out.get("ok"),
                       "message_id": (out.get("result") or {}).get("message_id")}))
 
