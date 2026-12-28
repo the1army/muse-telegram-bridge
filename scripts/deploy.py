@@ -57,8 +57,8 @@ def current_bindings():
     return (out.get("result") or {}).get("bindings") or []
 
 
-def build_metadata(db_id):
-    return {
+def build_metadata(db_id, has_watchdog=False):
+    meta = {
         "main_module": "worker.js",
         "compatibility_date": "2025-01-01",
         # The load-bearing line: without "plain_text" here, a redeploy
@@ -67,6 +67,8 @@ def build_metadata(db_id):
         "keep_bindings": ["secret_text", "plain_text"],
         "bindings": [
             {"type": "d1", "name": "DB", "id": db_id},
+            {"type": "durable_object_namespace", "name": "WATCHDOG",
+             "class_name": "WatchdogAlarm"},
             {"type": "plain_text", "name": "ALLOWED_USER_ID",
              "text": os.environ["ALLOWED_USER_ID"]},
             {"type": "plain_text", "name": "WAKE_EMAIL",
@@ -77,6 +79,12 @@ def build_metadata(db_id):
                "text": os.environ["WORKER_URL"]}]
              if os.environ.get("WORKER_URL") else []),
     }
+    if not has_watchdog:
+        # 1.9.4 exact sleep watchdog alarm; migration only on first
+        # deploy that introduces the class (redeploys omit it).
+        meta["migrations"] = {"new_tag": "v1", "steps": [
+            {"new_sqlite_classes": ["WatchdogAlarm"]}]}
+    return meta
 
 
 def main():
@@ -112,7 +120,7 @@ def main():
                  "redeploy; keep_bindings will preserve them.")
     code = open(os.path.join(os.path.dirname(__file__), "..", "worker.js"),
                 "rb").read()
-    metadata = build_metadata(db_id)
+    metadata = build_metadata(db_id, before.get('WATCHDOG') == 'durable_object_namespace')
     boundary = uuid.uuid4().hex
     body = (f"--{boundary}\r\nContent-Disposition: form-data; "
             f'name="metadata"\r\nContent-Type: application/json\r\n\r\n'
