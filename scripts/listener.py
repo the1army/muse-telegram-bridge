@@ -146,6 +146,8 @@ def enqueue(item):
         fcntl.flock(lock, fcntl.LOCK_EX)
         # Dedupe redelivery after a crash before offset save.
         mid = str(item.get("message_id"))
+        if mid.isdigit() and int(mid) < cancel_before_message_id():
+            log(f"cancelled-before message {mid} ignored"); return
         qdir = os.path.dirname(os.path.abspath(QUEUE_PATH))
         for path in [QUEUE_PATH] + glob.glob(os.path.join(qdir, "claimed-*.jsonl")):
             try:
@@ -286,6 +288,107 @@ def bridge_secret():
     return ""
 
 
+
+# --- 1.1.1: cancel tombstone, replied sentinel, 30d retention ---
+def _state_dir():
+    return os.path.dirname(os.path.abspath(QUEUE_PATH))
+def _cancel_tombstone_path():
+    return os.path.join(_state_dir(),"cancel-tombstone.json")
+def cancel_before_message_id():
+    try: return int(json.load(open(_cancel_tombstone_path())).get("cancel_before_message_id") or 0)
+    except Exception: return 0
+def set_cancel_before_message_id(value):
+    try: value=int(value or 0)
+    except Exception: value=0
+    cur=cancel_before_message_id(); nxt=max(cur,value)
+    if nxt>cur:
+        try:
+            os.makedirs(_state_dir(),exist_ok=True)
+            tmp=_cancel_tombstone_path()+".tmp"
+            with open(tmp,"w") as f: json.dump({"cancel_before_message_id":nxt,"ts":int(time.time())},f)
+            os.replace(tmp,_cancel_tombstone_path())
+        except Exception: pass
+    return nxt
+def _read_replied(path):
+    """(dict key->ts, compacted_through). Sentinel record
+    {"for":"__compacted_through__","through":N} means every numeric
+    message id <= N already has a final reply/cancel record."""
+    replied={}; through=0
+    try:
+        for line in open(path):
+            if not line.strip(): continue
+            rec=json.loads(line); key=str(rec.get("for"))
+            if key=="__compacted_through__":
+                through=max(through,int(rec.get("through") or 0)); continue
+            replied[key]=max(replied.get(key,0),float(rec.get("ts") or 0))
+    except Exception: pass
+    return replied,through
+def _is_replied(key,replied,through):
+    key=str(key)
+    if key in replied: return True
+    base=key[:-5] if key.endswith("-file") else key
+    return base.isdigit() and int(base)<=through
+def cleanup_retention(now=None):
+    """30-day retention (1.1.1): archived/cancelled batches and stale
+    pending markers older than 30d are deleted; replied.jsonl is
+    compacted to the last 30d plus a __compacted_through__ sentinel so
+    exactly-once survives compaction; send-attempts older than 30d and
+    covered by the sentinel are dropped. Queue/claimed/unacked work is
+    never deleted here."""
+    now=now or time.time(); cutoff=now-30*86400; removed=0
+    qdir=_state_dir()
+    for pat in ("processing-*.jsonl","pending-*.json"):
+        for path in glob.glob(os.path.join(qdir,pat)):
+            try:
+                if os.path.getmtime(path)<cutoff: os.unlink(path); removed+=1
+            except OSError: pass
+    replied_path=REPLIED_PATH
+    try:
+        lock_path=os.path.join(os.path.dirname(os.path.abspath(replied_path)),"send.lock")
+        with open(lock_path,"a+") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            records=[]; through=0
+            try:
+                for line in open(replied_path):
+                    if not line.strip(): continue
+                    rec=json.loads(line)
+                    if str(rec.get("for"))=="__compacted_through__":
+                        through=max(through,int(rec.get("through") or 0))
+                    else: records.append(rec)
+            except Exception: records=[]
+            keep=[]
+            for rec in records:
+                ts=float(rec.get("ts") or 0); key=str(rec.get("for"))
+                base=key[:-5] if key.endswith("-file") else key
+                if ts and ts<cutoff:
+                    if base.isdigit(): through=max(through,int(base))
+                    removed+=1
+                else: keep.append(rec)
+            if through or removed:
+                tmp=replied_path+".tmp"
+                with open(tmp,"w") as f:
+                    if through: f.write(json.dumps({"for":"__compacted_through__","through":through,"ts":int(now)})+"\n")
+                    for rec in keep: f.write(json.dumps(rec,ensure_ascii=False)+"\n")
+                    f.flush(); os.fsync(f.fileno())
+                os.replace(tmp,replied_path)
+            attempts=os.path.join(os.path.dirname(os.path.abspath(replied_path)),"send-attempts.jsonl")
+            if os.path.exists(attempts):
+                kept=[]
+                for line in open(attempts):
+                    if not line.strip(): continue
+                    rec=json.loads(line); key=str(rec.get("for"))
+                    base=key[:-5] if key.endswith("-file") else key
+                    if float(rec.get("ts") or 0)<cutoff and base.isdigit() and int(base)<=through:
+                        removed+=1
+                    else: kept.append(rec)
+                tmp=attempts+".tmp"
+                with open(tmp,"w") as f:
+                    for rec in kept: f.write(json.dumps(rec,ensure_ascii=False)+"\n")
+                os.replace(tmp,attempts)
+    except Exception as e:
+        log(f"retention cleanup failed: {e}")
+    return removed
+
 def unanswered_claimed_count():
     """Claimed batches whose newest message has no recorded reply.
 
@@ -298,13 +401,7 @@ def unanswered_claimed_count():
     """
     state_dir = os.path.join(HERE, "state") if False else os.path.dirname(os.path.abspath(QUEUE_PATH))
     replied_path = os.path.join(state_dir, "replied.jsonl") if False else REPLIED_PATH
-    replied = set()
-    try:
-        for line in open(replied_path):
-            if line.strip():
-                replied.add(str(json.loads(line).get("for")))
-    except Exception:
-        pass
+    replied, through = _read_replied(replied_path)
     count = 0
     for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
         ids = []
@@ -322,9 +419,9 @@ def unanswered_claimed_count():
             newest = str(max(int(i) for i in ids))
         except ValueError:
             newest = ids[-1]
-        superseded = (f"{newest}-file" in replied and
-                      any(k.isdigit() and int(k) > int(newest) for k in replied))
-        if newest not in replied and not superseded and newest not in _terminal_attempt_ids(state_dir):
+        superseded = (_is_replied(f"{newest}-file", replied, through) and
+                      (through > int(newest) or any(k.isdigit() and int(k) > int(newest) for k in replied)))
+        if not _is_replied(newest, replied, through) and not superseded and newest not in _terminal_attempt_ids(state_dir):
             count += 1
     return count
 
@@ -352,7 +449,7 @@ def heartbeat_watcher():
             if time.time() - LAST_POLL_OK[0] < 45:
                 req = urllib.request.Request(
                     bridge + "/heartbeat",
-                    data=json.dumps({"unanswered_claimed": unanswered_claimed_count()}).encode(),
+                    data=json.dumps({"unanswered_claimed": unanswered_claimed_count(), "cancel_before_message_id": cancel_before_message_id()}).encode(),
                     method="POST",
                     headers={"Authorization": f"Bearer {secret}",
                              "Content-Type": "application/json",
@@ -425,30 +522,48 @@ def _terminal_attempt_ids(state_dir):
         pass
     return {k for k,v in last.items() if v in ("sending","ambiguous","failed-terminal")}
 
-def cancel_local_work():
-    """Cancel local queue+claimed (sleep /cancel via Worker flag, or awake)."""
+def cancel_local_work(tombstone=None):
+    """Cancel queued/claimed ids below the tombstone; newer work that
+    arrived after /cancel is preserved in place (1.1.1)."""
+    if tombstone: set_cancel_before_message_id(tombstone)
+    tombstone=cancel_before_message_id()
     qdir=os.path.dirname(os.path.abspath(QUEUE_PATH)); ids=[]
     for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
         if not os.path.exists(path): continue
+        keep=[]; cancelled=[]
         try:
             for line in open(path):
-                if line.strip():
-                    mid=json.loads(line).get("message_id")
-                    if mid is not None: ids.append(str(mid))
+                if not line.strip(): continue
+                rec=json.loads(line); mid=rec.get("message_id")
+                if mid is not None and (not tombstone or int(mid)<tombstone):
+                    ids.append(str(mid)); cancelled.append(line)
+                else: keep.append(line)
         except Exception: pass
-        _drop_lease(path)
-        os.replace(path, os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{os.path.basename(path)}"))
+        if cancelled:
+            arch=os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{os.path.basename(path)}")
+            with open(arch,"w") as f: f.writelines(cancelled)
+        if keep:
+            tmp=path+".tmp"
+            with open(tmp,"w") as f: f.writelines(keep)
+            os.replace(tmp,path)
+        elif cancelled:
+            _drop_lease(path)
+            try: os.unlink(path)
+            except OSError: pass
     if ids:
         with open(REPLIED_PATH,"a") as f:
             for mid in ids: f.write(json.dumps({"for":mid,"ts":int(time.time()),"cancelled":True})+"\n")
-    for path in (TYPING_PATH,STATUS_PATH):
-        try: os.unlink(path)
-        except OSError: pass
+    if ids:
+        for path in (TYPING_PATH,STATUS_PATH):
+            try: os.unlink(path)
+            except OSError: pass
     return ids
 
 def check_cancel_requested(health=None):
     """If Worker flagged sleep /cancel, cancel local work and ack."""
     try:
+        if (health or {}).get("cancel_before_message_id"):
+            set_cancel_before_message_id(health.get("cancel_before_message_id"))
         flagged = (health or {}).get("cancel_requested")
         if flagged is None:
             flagged = _bridge_req("/health",timeout=5).get("cancel_requested")
@@ -468,19 +583,13 @@ def queue_claimer():
     returns to the queue after 15 minutes so the hook wakes again.
     """
     queue_dir = os.path.dirname(os.path.abspath(QUEUE_PATH))
+    _last_cleanup=[0.0]
     while True:
+        if time.time()-_last_cleanup[0]>=3600:
+            _last_cleanup[0]=time.time(); cleanup_retention()
         try:
             now = time.time()
-            try:
-                replied = {}
-                for line in open(REPLIED_PATH):
-                    if line.strip():
-                        rec = json.loads(line)
-                        key = str(rec.get("for"))
-                        replied[key] = max(replied.get(key, 0),
-                                           float(rec.get("ts") or 0))
-            except Exception:
-                replied = {}
+            replied, through = _read_replied(REPLIED_PATH)
             for lease in glob.glob(os.path.join(queue_dir, "claimed-*.jsonl.lease")):
                 if not os.path.exists(lease[:-6]):
                     _drop_lease(lease[:-6])
@@ -509,10 +618,10 @@ def queue_claimer():
                 # stale work out of order. Archive it.
                 superseded = (
                     newest is not None
-                    and f"{newest}-file" in replied
-                    and any(k.isdigit() and int(k) > int(newest)
-                            for k in replied))
-                if newest is not None and (newest in replied or superseded or newest in _terminal_attempt_ids(queue_dir)):
+                    and _is_replied(f"{newest}-file", replied, through)
+                    and (through > int(newest) or any(k.isdigit() and int(k) > int(newest)
+                            for k in replied)))
+                if newest is not None and (_is_replied(newest, replied, through) or superseded or newest in _terminal_attempt_ids(queue_dir)):
                     _drop_lease(path)
                     os.replace(path, os.path.join(
                         queue_dir,
@@ -627,14 +736,39 @@ def push_usage_cache(snap):
     except Exception:
         return False
 
+_USAGE_LOCK=threading.Lock(); _USAGE_FETCH_LOCK=threading.Lock(); _USAGE_WAITERS={}; _USAGE_RUNNING=[False]
+def fetch_usage_singleflight():
+    """One subscription-status run at a time (1.1.1): concurrent
+    /tokens presses and the 5-min watcher coalesce on one fetch."""
+    with _USAGE_FETCH_LOCK:
+        snap=fetch_usage()
+        if snap: push_usage_cache(snap)
+        return snap
+def request_tokens_reply(chat):
+    """Async /tokens: never block the poll loop on subscription-status.
+    Presses during one fetch coalesce to one reply per chat."""
+    with _USAGE_LOCK:
+        _USAGE_WAITERS[chat]=_USAGE_WAITERS.get(chat,0)+1
+        if _USAGE_RUNNING[0]: return
+        _USAGE_RUNNING[0]=True
+    def run():
+        try:
+            snap=fetch_usage_singleflight()
+            reply=usage_reply(snap) if snap else "🪙 مصرف میوز\nالان نتوانستم مقدار مصرف را بخوانم؛ مدل بیدار نشد."
+            with _USAGE_LOCK:
+                chats=list(_USAGE_WAITERS); _USAGE_WAITERS.clear(); _USAGE_RUNNING[0]=False
+            for c in chats:
+                try: api("sendMessage",{"chat_id":c,"text":reply,"reply_markup":BUTTONS},timeout=15)
+                except Exception as e: log(f"tokens reply failed: {e}")
+        except Exception as e:
+            with _USAGE_LOCK: _USAGE_WAITERS.clear(); _USAGE_RUNNING[0]=False
+            log(f"tokens fetch failed: {e}")
+    threading.Thread(target=run,daemon=True).start()
 def usage_watcher():
     """Push usage snapshot to Worker every 5 min for sleep-mode button."""
     while True:
-        try:
-            snap=fetch_usage()
-            if snap: push_usage_cache(snap)
-        except Exception:
-            pass
+        try: fetch_usage_singleflight()
+        except Exception: pass
         time.sleep(300)
 
 
@@ -655,9 +789,7 @@ def handle_command(msg):
     if text not in ("/ping","/status","/cancel","/tokens"): return False
     chat=msg["chat"]["id"]
     if text=="/tokens":
-        snap=fetch_usage()
-        if snap: push_usage_cache(snap)
-        reply=usage_reply(snap) if snap else "🪙 مصرف میوز\nالان نتوانستم مقدار مصرف را بخوانم؛ مدل بیدار نشد."
+        request_tokens_reply(chat); return True
     elif text in ("/ping","/status"):
         poll_age=int(time.time()-LAST_POLL_OK[0]) if LAST_POLL_OK[0] else None
         snap=_bridge_snapshot(); health=snap.get("health") or {}; webhook=snap.get("webhook") or {}
@@ -679,7 +811,7 @@ def handle_command(msg):
                 typing=0
             pending=health.get("pending")
             pending_text=str(int(pending)) if isinstance(pending,(int,float)) else "نامشخص"
-            webhook_text=str(bool(webhook.get("url"))) if "url" in webhook else "نامشخص"
+            webhook_text=str(bool(webhook.get("exact"))) if "exact" in webhook else "نامشخص"
             listener_age=max(0,int(time.time()-LISTENER_STARTED_AT))
             reply=("📊 وضعیت پل\n"
                    f"شنونده: {'فعال' if awake else 'خواب'} (از {listener_age} ثانیه پیش)\n"
@@ -687,21 +819,10 @@ def handle_command(msg):
                    f"pending ابری: {pending_text} | وب‌هوک مسلح: {webhook_text} | سن ضربان: {_seconds_text(heartbeat_age)}\n"
                    "برای امنیت، فقط پیام‌های همین گفت‌وگو پردازش می‌شوند.")
     else:
-        qdir=os.path.dirname(os.path.abspath(QUEUE_PATH)); ids=[]
-        for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
-            if not os.path.exists(path): continue
-            for line in open(path):
-                if line.strip():
-                    mid=json.loads(line).get("message_id")
-                    if mid is not None: ids.append(str(mid))
-            _drop_lease(path)
-            os.replace(path, os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{os.path.basename(path)}"))
-        if ids:
-            with open(REPLIED_PATH,"a") as f:
-                for mid in ids: f.write(json.dumps({"for":mid,"ts":int(time.time()),"cancelled":True})+"\n")
-        for path in (TYPING_PATH,STATUS_PATH):
-            try: os.unlink(path)
-            except OSError: pass
+        tombstone=set_cancel_before_message_id(msg.get("message_id"))
+        try: _bridge_req("/cancel-tombstone","POST",{"cancel_before_message_id":tombstone},timeout=5)
+        except Exception: pass
+        ids=cancel_local_work(tombstone)
         reply=(f"لغو شد؛ {len(ids)} پیام در صف/انجام کنار گذاشته شد. مدل بیدار نشد." if ids else "چیزی برای لغو نیست. مدل بیدار نشد.")
     try: api("sendMessage",{"chat_id":chat,"text":reply,"reply_markup":BUTTONS},timeout=15)
     except Exception as e: log(f"command reply failed: {e}")
@@ -712,6 +833,7 @@ def handle_message(msg):
     if sender.get("id") != ALLOWED:
         return  # allowlist: ignore everyone else completely
     if handle_command(msg): return
+    if msg.get("message_id") and int(msg["message_id"]) < cancel_before_message_id(): return
     if not (msg.get("text") or msg.get("caption")) and not any(f in msg for f in ("document","photo","video","audio","voice","animation","video_note")): return
     # Quiet clock starts at arrival: the 4s batching quiet overlaps
     # download/transcription instead of starting after them. The hook
@@ -879,15 +1001,10 @@ def _known_message_ids():
                         ids.add(int(mid))
         except Exception:
             pass
-    try:
-        for line in open(REPLIED_PATH):
-            if line.strip():
-                key = str(json.loads(line).get("for"))
-                if key.isdigit():
-                    ids.add(int(key))
-    except Exception:
-        pass
-    return ids
+    replied, through = _read_replied(REPLIED_PATH)
+    for key in replied:
+        if key.isdigit(): ids.add(int(key))
+    return ids, through
 
 
 def drain_cf_queue():
@@ -906,6 +1023,8 @@ def drain_cf_queue():
         health = _bridge_req("/health")
     except Exception:
         return
+    if health.get("cancel_before_message_id"):
+        set_cancel_before_message_id(health.get("cancel_before_message_id"))
     check_cancel_requested(health)
     if not health.get("pending"):
         # Webhook can stay armed with an empty cloud queue (local commands
@@ -925,13 +1044,13 @@ def drain_cf_queue():
     except Exception as e:
         log(f"cf drain: queue fetch failed: {e}")
         return
-    known = _known_message_ids()
+    known, replied_through = _known_message_ids()
     ack_ids = []
     for it in items:
         mid = it.get("message_id")
         if mid is None and it.get("status_message_id"):
             mid = int(it["status_message_id"]) - 1  # pre-rootfix rows
-        if mid is not None and int(mid) in known:
+        if mid is not None and (int(mid) in known or int(mid) <= replied_through or int(mid) < cancel_before_message_id()):
             ack_ids.append(it["id"])
             continue
         if it.get("status_message_id"):
