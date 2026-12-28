@@ -56,17 +56,18 @@ except Exception: pass
 terminal={k for k,v in last.items() if v in ('sending','ambiguous','failed-terminal')}
 count=0; best=0
 for path in glob.glob(os.path.join(os.path.dirname(q),'claimed-*.jsonl')):
-    ids=[]
+    items=[]
     try:
         for line in open(path):
-            if line.strip() and _loads(line).get('message_id') is not None:
-                ids.append(int(_loads(line)['message_id']))
+            if line.strip(): items.append(_loads(line))
     except Exception: continue
-    if not ids: continue
-    newest=str(max(ids))
-    superseded=(newest+'-file' in replied and (through>int(newest) or any(k.isdigit() and int(k)>int(newest) for k in replied)))
-    if newest not in replied and int(newest)>through and newest not in terminal and not superseded:
-        count+=1; best=max(best,int(newest))
+    keys=[str(i.get('reply_for') or i.get('message_id')) for i in items if i.get('reply_for') is not None or i.get('message_id') is not None]
+    if not keys: continue
+    newest=keys[-1]
+    superseded=(newest.isdigit() and newest+'-file' in replied and (through>int(newest) or any(k.isdigit() and int(k)>int(newest) for k in replied)))
+    if newest not in replied and (not newest.isdigit() or int(newest)>through) and newest not in terminal and not superseded:
+        count+=1
+        if newest.isdigit(): best=max(best,int(newest))
 print(str(count)+' '+str(best))
 " 2>/dev/null || echo 0)"
   local hb_count="${count%% *}" hb_max="${count##* }"
@@ -176,22 +177,22 @@ except Exception:
 terminal = {k for k, v in last.items() if v in ('sending', 'ambiguous', 'failed-terminal')}
 now = time.time()
 for path in glob.glob(os.path.join(state, 'claimed-*.jsonl')):
-    ids = []
+    items = []
     try:
         for line in open(path):
             if line.strip():
-                mid = _loads(line).get('message_id')
-                if mid is not None:
-                    ids.append(int(mid))
+                items.append(_loads(line))
     except Exception:
         continue
-    if not ids:
+    keys = [str(i.get('reply_for') or i.get('message_id')) for i in items
+            if i.get('reply_for') is not None or i.get('message_id') is not None]
+    if not keys:
         continue
-    newest = max(ids); key = str(newest)
-    if key in replied or newest <= through or key in terminal:
+    key = keys[-1]
+    if key in replied or (key.isdigit() and int(key) <= through) or key in terminal:
         continue
-    if key + '-file' in replied and (through > newest or
-            any(k.isdigit() and int(k) > newest for k in replied)):
+    if key.isdigit() and key + '-file' in replied and (through > int(key) or
+            any(k.isdigit() and int(k) > int(key) for k in replied)):
         continue  # superseded partial answer
     start = None
     try:
@@ -352,7 +353,7 @@ for line in open(q):
     if not line.strip(): continue
     try: d=json.loads(line)
     except Exception: d=None
-    if isinstance(d,dict) and (d.get('message_id') is not None or d.get('kind')=='paired'):
+    if isinstance(d,dict) and (d.get('message_id') is not None or d.get('reply_for') is not None or d.get('kind')=='paired'):
         keep.append(line if line.endswith(chr(10)) else line+chr(10))
     else: dead.append(line)
 if dead:
@@ -381,11 +382,11 @@ try:
         line = line.strip()
         if line:
             d = _loads(line)
-            items.append({k: d.get(k) for k in ('message_id','chat_id','text','transcript','attachment','file_path','file_error','ts')})
+            items.append({k: d.get(k) for k in ('message_id','reply_for','kind','chat_id','text','transcript','attachment','file_path','file_error','ts','arrived_at','context','callback_data','callback_label','callback_message_id')})
 except Exception:
     pass
-current = {i.get('message_id') for i in items if i.get('message_id') is not None}
-cur_min = min([int(x) for x in current], default=None)
+current = {str(i.get('reply_for') or i.get('message_id')) for i in items if i.get('reply_for') is not None or i.get('message_id') is not None}
+cur_min = min([int(i['message_id']) for i in items if i.get('kind') != 'callback' and isinstance(i.get('message_id'), int)], default=None)
 cancelled_ids=set(); tomb_ctx=0
 try:
     for _line in open(os.path.join(os.path.dirname(os.environ.get('LOCAL_Q') or '$LOCAL_Q'),'replied.jsonl')):
@@ -409,12 +410,13 @@ for path in glob.glob(os.path.join(_state_ctx, 'processing-*.jsonl')) + glob.glo
                 if mid in cancelled_ids or (tomb_ctx and mid<tomb_ctx): continue
                 txt=d.get('text') or d.get('caption') or d.get('transcript') or (('[پیوست '+str(d.get('attachment'))+']') if d.get('attachment') else '')
                 if txt:
-                    context.append({'message_id':mid,'text':txt,'transcript':d.get('transcript'),'attachment':d.get('attachment'),'ts':d.get('ts')})
+                    context.append({'message_id':mid,'reply_for':str(d.get('reply_for') or mid),'kind':d.get('kind'),'text':txt,'transcript':d.get('transcript'),'attachment':d.get('attachment'),'ts':d.get('ts'),'context':d.get('context')})
     except Exception:
         pass
-context = sorted({c['message_id']: c for c in context}.values(), key=lambda c: c.get('message_id') or 0)[-10:]
-print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, 'context_previous_10': context,
- 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <max message_id> (file-only final MUST use numeric --for <id>; <id>-file is companion partial only, never the final); if any item attachment is voice/audio or user explicitly asks voice, use voice command (send auto-converts text to Mana voice as backstop, text only on TTS failure). Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now, never wait for the 900s lease; on a recovery wake re-read unanswered claimed-*.jsonl and answer promptly (the send --for guard prevents duplicates).'}, ensure_ascii=False))
+context = sorted({c['reply_for']: c for c in context if c['reply_for'] not in current}.values(), key=lambda c: (c.get('ts') or 0, c.get('message_id') or 0))[-10:]
+reply_for = ([str(i.get('reply_for') or i.get('message_id')) for i in items if i.get('reply_for') is not None or i.get('message_id') is not None] or [None])[-1]
+print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, 'reply_for': reply_for, 'context_previous_10': context,
+ 'instruction': 'Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <payload reply_for> (callback batch: --for cb-<update_id>; file-only final with numeric reply_for MUST use numeric --for <id>, <id>-file is companion partial only); items may carry reply/forward/callback context; inline buttons via --buttons JSON on text/file/voice, edit/remove-buttons kinds edit a bot message, file sends only from outbox/ (copy final file there first); if any item attachment is voice/audio or user explicitly asks voice, use voice command (text only on TTS failure after one retry). Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now, never wait for the 900s lease; on a recovery wake re-read unanswered claimed-*.jsonl and answer promptly (the send --for guard prevents duplicates).'}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       CLAIMED_OK=0
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" == "1" ]]; then

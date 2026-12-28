@@ -84,6 +84,101 @@ def _loads(line):
         return {}
     return rec if isinstance(rec, dict) else {}
 
+# --- 1.7.0: inline callbacks + reply/forward context ---
+def _item_key(item):
+    """Exactly-once key for a queue item. Normal messages use numeric
+    message_id; each inline-button press uses cb-<update_id> so repeated
+    presses on the same bot message stay distinct and never collide with
+    the bot message id."""
+    if not isinstance(item, dict):
+        return None
+    key = item.get("reply_for")
+    if key is not None and str(key) != "":
+        return str(key)
+    mid = item.get("message_id")
+    return str(mid) if mid is not None else None
+
+def _batch_key(items):
+    """Key of the latest item in file order (queue order = arrival order).
+    A final reply with this key answers the whole merged batch."""
+    keys = [_item_key(i) for i in items if _item_key(i) is not None]
+    return keys[-1] if keys else None
+
+def _is_forwarded(msg):
+    return isinstance(msg, dict) and any(k in msg for k in (
+        "forward_origin", "forward_from", "forward_from_chat",
+        "forward_sender_name", "forward_date", "forward_signature"))
+
+def _ctx_person(p):
+    if not isinstance(p, dict):
+        return None
+    name = " ".join(x for x in [p.get("first_name"), p.get("last_name")] if x)
+    out = {"id": p.get("id"), "name": name or p.get("title") or None,
+           "username": p.get("username"), "is_bot": bool(p.get("is_bot"))}
+    return {k: v for k, v in out.items() if v not in (None, "", False)} or None
+
+def _ctx_message(m):
+    if not isinstance(m, dict):
+        return None
+    att = next((f for f in ("document","photo","video","audio","voice",
+                            "animation","video_note","sticker") if f in m), None)
+    out = {"message_id": m.get("message_id"), "date": m.get("date"),
+           "from": _ctx_person(m.get("from")),
+           "text": str(m.get("text") or m.get("caption") or "")[:1000] or None,
+           "attachment": att}
+    return {k: v for k, v in out.items() if v not in (None, "")} or None
+
+def _message_context(msg):
+    """Reply/quote/forward context (1.7.0), bounded and secret-free."""
+    if not isinstance(msg, dict):
+        return None
+    if isinstance(msg.get("_context"), dict) and msg["_context"]:
+        return msg["_context"]
+    ctx = {}
+    reply = _ctx_message(msg.get("reply_to_message"))
+    if reply:
+        ctx["reply_to"] = reply
+    quote = msg.get("quote")
+    if isinstance(quote, dict) and quote.get("text"):
+        ctx["quote"] = {"text": str(quote["text"])[:1000],
+                        "position": quote.get("position")}
+    ext = msg.get("external_reply")
+    if isinstance(ext, dict):
+        ctx["external_reply"] = {
+            "origin": ext.get("origin"), "chat": _ctx_person(ext.get("chat")),
+            "message_id": ext.get("message_id"),
+            "text": str(ext.get("text") or ext.get("caption") or "")[:1000] or None}
+    origin = msg.get("forward_origin")
+    if isinstance(origin, dict):
+        fwd = {"type": origin.get("type"), "date": origin.get("date"),
+               "sender": _ctx_person(origin.get("sender_user")),
+               "sender_name": origin.get("sender_user_name"),
+               "chat": _ctx_person(origin.get("chat")),
+               "message_id": origin.get("message_id"),
+               "signature": origin.get("author_signature")}
+        ctx["forward"] = {k: v for k, v in fwd.items() if v not in (None, "")}
+    elif _is_forwarded(msg):
+        fwd = {"date": msg.get("forward_date"),
+               "sender": _ctx_person(msg.get("forward_from")),
+               "sender_name": msg.get("forward_sender_name"),
+               "chat": _ctx_person(msg.get("forward_from_chat")),
+               "message_id": msg.get("forward_from_message_id"),
+               "signature": msg.get("forward_signature")}
+        ctx["forward"] = {k: v for k, v in fwd.items() if v not in (None, "")}
+    return ctx or None
+
+def _button_label(message, data):
+    try:
+        rows = (message.get("reply_markup") or {}).get("inline_keyboard") or []
+        for row in rows:
+            for b in row or []:
+                if isinstance(b, dict) and b.get("callback_data") == data:
+                    return b.get("text")
+    except Exception:
+        pass
+    return None
+
+
 def api_url(method):
     surrogate = str(dynamic_credential_entry(TELEGRAM_CRED)["surrogate"]).strip()
     url = f"https://{TELEGRAM_HOST}/bot{surrogate}/{method}"
@@ -157,10 +252,17 @@ def enqueue(item):
         fcntl.flock(lock, fcntl.LOCK_EX)
         # Dedupe redelivery after a crash before offset save.
         raw_mid = item.get("message_id")
-        mid = str(raw_mid) if raw_mid is not None else None
-        if mid is not None and mid.isdigit() and int(mid) < cancel_before_message_id():
+        mid = _item_key(item)
+        if item.get("kind") == "callback":
+            # A press queued before /cancel is cancelled; a fresh press
+            # after /cancel is new intent even on an old bot message.
+            tomb_ts = cancel_before_ts()
+            item_ts = float(item.get("arrived_at") or item.get("ts") or 0)
+            if tomb_ts and item_ts and item_ts <= tomb_ts:
+                log(f"cancelled-before callback {mid} ignored"); return False
+        elif mid is not None and mid.isdigit() and int(mid) < cancel_before_message_id():
             log(f"cancelled-before message {mid} ignored"); return False
-        if mid is not None and mid.isdigit():
+        if mid is not None:
             replied, through = _read_replied(REPLIED_PATH)
             if _is_replied(mid, replied, through):
                 log(f"replied message {mid} not re-queued"); return False
@@ -171,8 +273,8 @@ def enqueue(item):
                 try:
                     for line in open(path):
                         if not line.strip(): continue
-                        other = _loads(line).get("message_id")
-                        if other is not None and str(other) == mid:
+                        other = _item_key(_loads(line))
+                        if other is not None and other == mid:
                             log(f"duplicate message {mid} ignored")
                             return False
                 except Exception:
@@ -273,10 +375,9 @@ def _sweep_orphan_indicators(chat_id=None, through_id=None):
         if mid is None:
             continue
         base = str(mid).removesuffix("-file")
-        if not base.isdigit():
-            continue
-        if _message_replied(base) or (through is not None
-                                      and int(base) <= through):
+        if _message_replied(base) or (through is not None and base.isdigit()
+                                      and int(base) <= through) or (
+                through_id is not None and base == str(through_id)):
             if path == STATUS_PATH and info.get("status_message_id"):
                 try:
                     api("deleteMessage",
@@ -415,6 +516,9 @@ def _cancel_tombstone_path():
     return os.path.join(_state_dir(),"cancel-tombstone.json")
 def cancel_before_message_id():
     try: return int(json.load(open(_cancel_tombstone_path())).get("cancel_before_message_id") or 0)
+    except Exception: return 0
+def cancel_before_ts():
+    try: return float(json.load(open(_cancel_tombstone_path())).get("ts") or 0)
     except Exception: return 0
 def set_cancel_before_message_id(value):
     try: value=int(value or 0)
@@ -563,21 +667,16 @@ def unanswered_claimed_count():
     replied, through = _read_replied(replied_path)
     count = 0
     for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
-        ids = []
+        items = []
         try:
             for line in open(path):
                 if line.strip():
-                    mid = _loads(line).get("message_id")
-                    if mid is not None:
-                        ids.append(str(mid))
+                    items.append(_loads(line))
         except Exception:
             continue
-        if not ids:
+        newest = _batch_key(items)
+        if newest is None:
             continue
-        try:
-            newest = str(max(int(i) for i in ids))
-        except ValueError:
-            newest = ids[-1]
         superseded = _is_superseded_file(newest, replied, through)
         if not _is_replied(newest, replied, through) and not superseded and newest not in _terminal_attempt_ids(state_dir):
             count += 1
@@ -592,21 +691,18 @@ def unanswered_claimed_max_id():
     replied, through = _read_replied(REPLIED_PATH)
     best = 0
     for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
-        ids=[]
+        items=[]
         try:
             for line in open(path):
-                if line.strip():
-                    mid=_loads(line).get("message_id")
-                    if mid is not None:
-                        try: ids.append(int(mid))
-                        except Exception: pass
+                if line.strip(): items.append(_loads(line))
         except Exception: continue
-        if not ids: continue
-        newest=max(ids)
-        if (not _is_replied(str(newest), replied, through)
+        newest=_batch_key(items)
+        # Callback batches report 0: their bot message_id must not let an
+        # older /cancel generation suppress a fresh press (1.7.0).
+        if newest is not None and newest.isdigit() and (not _is_replied(newest, replied, through)
                 and not _is_superseded_file(newest, replied, through)
-                and str(newest) not in _terminal_attempt_ids(state_dir)):
-            best=max(best,newest)
+                and newest not in _terminal_attempt_ids(state_dir)):
+            best=max(best,int(newest))
     return best
 
 def heartbeat_watcher():
@@ -727,11 +823,12 @@ def cancel_local_work(tombstone=None):
                 continue
             for line in lines:
                 if not line.strip(): continue
-                rec=_loads(line); mid=rec.get("message_id")
+                rec=_loads(line); mid=rec.get("message_id"); key=_item_key(rec)
                 try: mid_int=int(mid) if mid is not None else None
                 except Exception: mid_int=None
-                if mid_int is not None and mid_int<tombstone:
-                    ids.append(str(mid_int)); cancelled.append(line)
+                if rec.get("kind")=="callback" or (mid_int is not None and mid_int<tombstone):
+                    if key is not None: ids.append(key)
+                    cancelled.append(line)
                 else: keep.append(line)
             if cancelled:
                 arch=os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{uuid.uuid4().hex[:6]}-{os.path.basename(path)}")
@@ -812,24 +909,18 @@ def queue_claimer():
                 if not os.path.exists(lease[:-6]):
                     _drop_lease(lease[:-6])
             for path in glob.glob(os.path.join(queue_dir, "claimed-*.jsonl")):
-                ids = []
+                items = []
                 try:
                     for line in open(path):
                         if line.strip():
-                            mid = _loads(line).get("message_id")
-                            if mid is not None:
-                                ids.append(str(mid))
+                            items.append(_loads(line))
                 except Exception:
                     pass
+                ids = [k for k in (_item_key(i) for i in items) if k is not None]
                 # Archive only once the batch's newest message has its
                 # reply (one reply answers the batch under the max id);
                 # "any replied" could archive unanswered later messages.
-                newest = None
-                if ids:
-                    try:
-                        newest = str(max(int(i) for i in ids))
-                    except ValueError:
-                        newest = ids[-1]
+                newest = _batch_key(items) if ids else None
                 # Superseded partial answer: the file went out first
                 # ("<newest>-file") and a newer message has since been
                 # answered, so returning this batch would only re-wake
@@ -1062,6 +1153,7 @@ def _command_seen(update_id):
         return False
 
 def handle_command(msg, update_id=None):
+    if _is_forwarded(msg): return False  # forwarded /status is content, not a command (1.7.0)
     raw=(msg.get("text") or "").strip()
     if raw in BUTTON_CMDS:
         text=BUTTON_CMDS[raw]
@@ -1092,11 +1184,10 @@ def handle_command(msg, update_id=None):
                 try:
                     for line in open(path):
                         if not line.strip(): continue
-                        rec=_loads(line); mid=rec.get("message_id")
-                        if mid is None: continue
-                        try: mid=int(mid)
-                        except Exception: continue
-                        if mid<tomb_s or _is_replied(str(mid),replied_s,through_s): continue
+                        rec=_loads(line); key=_item_key(rec)
+                        if key is None: continue
+                        if key.isdigit() and int(key)<tomb_s: continue
+                        if _is_replied(key,replied_s,through_s): continue
                         n+=1
                 except Exception: pass
                 return n
@@ -1125,6 +1216,78 @@ def handle_command(msg, update_id=None):
         reply=(f"لغو شد؛ {len(ids)} پیام در صف/انجام کنار گذاشته شد. مدل بیدار نشد." if ids else "چیزی برای لغو نیست. مدل بیدار نشد.")
     try: api("sendMessage",{"chat_id":chat,"text":reply,"reply_markup":BUTTONS},timeout=15)
     except Exception as e: log(f"command reply failed: {e}")
+    return True
+
+
+def handle_callback(cb, st=None, update_id=None):
+    """Inline-button press (1.7.0): answer promptly, queue only for the
+    private owner, exactly-once key cb-<update_id>. Local commands stay
+    local; callbacks are model work and merge into the normal batch."""
+    if not isinstance(cb, dict):
+        return False
+    sender = cb.get("from") or {}
+    uid = sender.get("id")
+    message = cb.get("message") or {}
+    chat = message.get("chat") or {}
+    # Always stop the client spinner, even for ignored presses.
+    try:
+        api("answerCallbackQuery", {"callback_query_id": cb.get("id")}, timeout=10)
+    except Exception:
+        pass
+    allowed = None
+    if isinstance(st, dict) and st.get("allowed_user_id"):
+        allowed = st.get("allowed_user_id")
+    elif not False:
+        allowed = ALLOWED
+    if allowed is None or str(uid) != str(allowed):
+        return False
+    if str(chat.get("id")) != str(uid) or chat.get("type") not in (None, "private"):
+        return False
+    data = str(cb.get("data") or "")
+    if not data:
+        return False
+    reply_for = f"cb-{update_id}" if update_id is not None else f"cb-{cb.get('id')}"
+    if _message_replied(reply_for):
+        return False
+    label = _button_label(message, data)
+    text = f"[دکمه: {label}]" if label else f"[دکمه: {data}]"
+    if label and label != data:
+        text += f" ({data})"
+    ctx = {"callback": {"data": data, "label": label,
+                        "message": _ctx_message(message)}}
+    arrived = time.time()
+    item = {"kind": "callback", "message_id": message.get("message_id"),
+            "reply_for": reply_for, "chat_id": chat.get("id"),
+            "user_id": uid, "username": sender.get("username"),
+            "text": text, "callback_data": data, "callback_label": label,
+            "callback_message_id": message.get("message_id"),
+            "context": ctx, "ts": int(arrived), "arrived_at": arrived}
+    if not enqueue(item):
+        return False
+    arm_typing(chat.get("id"), reply_for)
+    try:
+        old = json.load(open(STATUS_PATH))
+        if old.get("status_message_id"):
+            api("deleteMessage", {"chat_id": chat.get("id"),
+                "message_id": old["status_message_id"]}, timeout=10)
+    except Exception:
+        pass
+    try:
+        out = api("sendMessage", {"chat_id": chat.get("id"),
+            "text": "⏳ پیامت رسید، دارم جواب می‌دم…",
+            "reply_markup": BUTTONS}, timeout=15)
+        sid = (out.get("result") or {}).get("message_id")
+        if sid:
+            parent = os.path.dirname(os.path.abspath(STATUS_PATH))
+            os.makedirs(parent, exist_ok=True)
+            tmp = STATUS_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"chat_id": chat.get("id"), "status_message_id": sid,
+                           "for_message_id": reply_for}, f)
+            os.replace(tmp, STATUS_PATH)
+        api("sendChatAction", {"chat_id": chat.get("id"), "action": "typing"}, timeout=10)
+    except Exception:
+        pass
     return True
 
 def handle_message(msg, st=None, update_id=None):
@@ -1172,6 +1335,9 @@ def handle_message(msg, st=None, update_id=None):
             "text": msg.get("text") or msg.get("caption") or "",
             "ts": msg.get("date") or int(time.time()),
             "arrived_at": arrived_at}
+    item["reply_for"] = str(msg.get("message_id")) if msg.get("message_id") is not None else None
+    _ctx = _message_context(msg)
+    if _ctx: item["context"] = _ctx
     if "sticker" in msg and not item["text"]:
         item["text"]="[استیکر]"+((" "+msg["sticker"].get("emoji")) if isinstance(msg.get("sticker"),dict) and msg["sticker"].get("emoji") else "")
     HANDLING_UNTIL[0]=time.time()+180
@@ -1295,7 +1461,7 @@ def handle_message(msg, st=None, update_id=None):
                         "text": (item.get("text") or "[پیام بدون متن]") + " [آماده‌سازی پیام کامل نشد؛ متن اصلی حفظ شد]",
                         "ts": msg.get("date") or int(time.time()),
                         "arrived_at": arrived_at,
-                        "preparation_error": str(e)[:200]}
+                        "preparation_error": str(e)[:200], "reply_for": item.get("reply_for"), "context": item.get("context")}
             enqueued=enqueue(fallback)
     finally:
         try:
@@ -1459,6 +1625,36 @@ def drain_cf_queue():
         mid = None
         try:
             mid = it.get("message_id")
+            if it.get("kind") == "callback" or it.get("reply_for"):
+                # Sleep callback row: preserve exact reply_for/context.
+                try:
+                    _ctx = json.loads(it.get("context") or "null")
+                except Exception:
+                    _ctx = None
+                _item = {"kind": "callback", "message_id": mid,
+                         "reply_for": it.get("reply_for") or f"cb-{it.get('update_id')}",
+                         "chat_id": it.get("chat_id"), "user_id": it.get("user_id"),
+                         "username": it.get("username"), "text": it.get("text") or "",
+                         "callback_data": it.get("callback_data"),
+                         "callback_message_id": mid, "context": _ctx,
+                         "ts": it.get("ts") or int(time.time()),
+                         "arrived_at": float(it.get("ts") or time.time())}
+                with HANDLE_LOCK:
+                    _ok = enqueue(_item)
+                if _ok or _message_replied(_item["reply_for"]):
+                    if _ok:
+                        arm_typing(it.get("chat_id"), _item["reply_for"])
+                        if it.get("status_message_id"):
+                            try:
+                                _parent=os.path.dirname(os.path.abspath(STATUS_PATH)); os.makedirs(_parent,exist_ok=True)
+                                _tmp=STATUS_PATH+".tmp"
+                                with open(_tmp,"w") as _f: json.dump({"chat_id":it.get("chat_id"),"status_message_id":it["status_message_id"],"for_message_id":_item["reply_for"]},_f)
+                                os.replace(_tmp,STATUS_PATH)
+                            except Exception: pass
+                    ack_ids.append(it["id"])
+                elif _dead_letter(it, "callback enqueue refused"):
+                    ack_ids.append(it["id"])
+                continue
             if mid is None:
                 # Poison/id-less row: preserve + ack, never wake empty.
                 if _dead_letter(it, "missing message_id"):
@@ -1488,6 +1684,11 @@ def drain_cf_queue():
                    "chat": {"id": it["chat_id"]},
                    "from": {"id": it["user_id"], "username": it.get("username")},
                    "text": it.get("text") or ""}
+            try:
+                _dctx = json.loads(it.get("context") or "null")
+            except Exception:
+                _dctx = None
+            if _dctx: msg["_context"] = _dctx
             att = it.get("attachment")
             if att and not it.get("file_id"):
                 msg["text"] = (msg["text"] + f" [پیوست {att} بدون file_id رسید و دانلود نشد]").strip()
@@ -1519,7 +1720,7 @@ def drain_cf_queue():
                              "text": ((it.get("text") or "") + " [آماده‌سازی پیام کامل نشد؛ متن اصلی حفظ شد]").strip(),
                              "ts": it.get("ts") or int(time.time()),
                              "arrived_at": time.time(),
-                             "preparation_error": str(e)[:200]})
+                             "preparation_error": str(e)[:200], "reply_for": str(mid), "context": (json.loads(it.get("context") or "null") if it.get("context") else None)})
                 if not preserved:
                     preserved = _dead_letter(it, "fallback enqueue refused")
             except Exception as e2:
@@ -1778,7 +1979,7 @@ def main():
             # one poll cycle or a healthy idle listener looks dead.
             resp = api("getUpdates",
                        {"offset": offset, "timeout": 25,
-                        "allowed_updates": json.dumps(["message"])},
+                        "allowed_updates": json.dumps(["message", "callback_query"])},
                        timeout=40)
             if not resp.get("ok"):
                 desc = str(resp.get("description") or "")
@@ -1794,7 +1995,14 @@ def main():
                 pass
             backoff = 2
             for upd in resp.get("result") or []:
-                if "message" in upd:
+                if "callback_query" in upd:
+                    try:
+                        with HANDLE_LOCK:
+                            handle_callback(upd["callback_query"], st, upd.get("update_id"))
+                    except Exception as e:
+                        log(f"handle_callback error (update {upd.get('update_id')}): {e}")
+                        _dead_letter(upd.get("callback_query") or upd, e)
+                elif "message" in upd:
                     try:
                         with HANDLE_LOCK:
                             handle_message(upd["message"], None, upd.get("update_id"))

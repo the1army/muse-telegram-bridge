@@ -61,6 +61,13 @@ function ensureSchema(env) {
       } catch (e) {
         if (!/duplicate column/i.test(String(e && e.message || e))) throw e;
       }
+      for (const col of ["context TEXT", "reply_for TEXT", "callback_data TEXT"]) {
+        try {
+          await env.DB.prepare(`ALTER TABLE queue ADD COLUMN ${col}`).run();
+        } catch (e) {
+          if (!/duplicate column/i.test(String(e && e.message || e))) throw e;
+        }
+      }
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS local_commands(update_id INTEGER PRIMARY KEY, ts INTEGER)`).run();
     })().catch((e) => {
@@ -187,7 +194,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.6.0";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.7.0";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -388,7 +395,72 @@ async function cleanupOldQueue(env) {
 
 const BUTTONS = { keyboard: [[{text:"🏓 پینگ"},{text:"📊 وضعیت"}],[{text:"🪙 مصرف توکن ها"},{text:"🛑 لغو"}]], resize_keyboard: true, is_persistent: true };
 const BUTTON_CMDS = {"🏓 پینگ":"/ping","📊 وضعیت":"/status","🪙 مصرف توکن ها":"/tokens","🪙 توکن‌ها":"/tokens","🛑 لغو":"/cancel"};
+
+function isForwarded(msg) {
+  return !!(msg && (msg.forward_origin || msg.forward_from ||
+    msg.forward_from_chat || msg.forward_sender_name || msg.forward_date ||
+    msg.forward_signature));
+}
+function ctxPerson(p) {
+  if (!p || typeof p !== "object") return null;
+  const name = [p.first_name, p.last_name].filter(Boolean).join(" ");
+  const out = { id: p.id, name: name || p.title || null,
+    username: p.username || null, is_bot: !!p.is_bot };
+  for (const k of Object.keys(out)) if (!out[k]) delete out[k];
+  return Object.keys(out).length ? out : null;
+}
+function ctxMessage(m) {
+  if (!m || typeof m !== "object") return null;
+  const att = ["document","photo","video","audio","voice","animation",
+    "video_note","sticker"].find((f) => m[f]);
+  const out = { message_id: m.message_id, date: m.date,
+    from: ctxPerson(m.from),
+    text: String(m.text || m.caption || "").slice(0, 1000) || null,
+    attachment: att || null };
+  for (const k of Object.keys(out)) if (!out[k]) delete out[k];
+  return Object.keys(out).length ? out : null;
+}
+function messageContext(msg) {
+  if (!msg || typeof msg !== "object") return null;
+  const ctx = {};
+  const reply = ctxMessage(msg.reply_to_message);
+  if (reply) ctx.reply_to = reply;
+  if (msg.quote && msg.quote.text)
+    ctx.quote = { text: String(msg.quote.text).slice(0, 1000),
+                  position: msg.quote.position };
+  if (msg.external_reply && typeof msg.external_reply === "object") {
+    const e = msg.external_reply;
+    ctx.external_reply = { origin: e.origin, chat: ctxPerson(e.chat),
+      message_id: e.message_id,
+      text: String(e.text || e.caption || "").slice(0, 1000) || null };
+  }
+  const o = msg.forward_origin;
+  if (o && typeof o === "object") {
+    ctx.forward = { type: o.type, date: o.date,
+      sender: ctxPerson(o.sender_user), sender_name: o.sender_user_name,
+      chat: ctxPerson(o.chat), message_id: o.message_id,
+      signature: o.author_signature };
+  } else if (isForwarded(msg)) {
+    ctx.forward = { date: msg.forward_date, sender: ctxPerson(msg.forward_from),
+      sender_name: msg.forward_sender_name,
+      chat: ctxPerson(msg.forward_from_chat),
+      message_id: msg.forward_from_message_id,
+      signature: msg.forward_signature };
+  }
+  if (ctx.forward)
+    for (const k of Object.keys(ctx.forward)) if (!ctx.forward[k]) delete ctx.forward[k];
+  return Object.keys(ctx).length ? ctx : null;
+}
+function buttonLabel(message, data) {
+  const rows = message && message.reply_markup &&
+    message.reply_markup.inline_keyboard;
+  for (const row of rows || [])
+    for (const b of row || [])
+      if (b && b.callback_data === data) return b.text || null;
+  return null;
+}
 function localCommand(msg, env) {
+  if (isForwarded(msg)) return null; // forwarded /status is content (1.7.0)
   const raw = String(msg.text || "").trim();
   if (BUTTON_CMDS[raw]) return BUTTON_CMDS[raw];
   const m = raw.match(/^\/(ping|status|cancel|tokens)(?:@([A-Za-z0-9_]+))?(?:\s|$)/);
@@ -451,8 +523,8 @@ function expectedWebhookUrl(env, origin) {
 function webhookExact(info, env, origin) {
   const r = info && info.result;
   return !!(info && info.ok && r && r.url === expectedWebhookUrl(env, origin) &&
-    Array.isArray(r.allowed_updates) && r.allowed_updates.length === 1 &&
-    r.allowed_updates[0] === "message");
+    Array.isArray(r.allowed_updates) && r.allowed_updates.length === 2 &&
+    r.allowed_updates[0] === "message" && r.allowed_updates[1] === "callback_query");
 }
 // Arm-always in sleep (1.1.1): getWebhookInfo cannot prove the secret
 // token, so every asleep cron tick re-sets the exact URL + secret +
@@ -500,7 +572,7 @@ async function armWebhookExact(env, origin, opts = {}) {
     const info = await tg(env, "getWebhookInfo", {});
     const r = info && info.result;
     if (!r || r.url !== want) drift.push("url");
-    if (!r || !Array.isArray(r.allowed_updates) || r.allowed_updates.length !== 1 || r.allowed_updates[0] !== "message") drift.push("allowed_updates");
+    if (!r || !Array.isArray(r.allowed_updates) || r.allowed_updates.length !== 2 || r.allowed_updates[0] !== "message" || r.allowed_updates[1] !== "callback_query") drift.push("allowed_updates");
   } catch (e) { drift.push("info"); }
   if (!opts.force) {
     // Race guard: listener may have revived while we checked drift.
@@ -510,7 +582,7 @@ async function armWebhookExact(env, origin, opts = {}) {
   }
   const out = await tg(env, "setWebhook", {
     url: want, secret_token: env.WEBHOOK_SECRET,
-    allowed_updates: ["message"], drop_pending_updates: false,
+    allowed_updates: ["message", "callback_query"], drop_pending_updates: false,
   });
   if (!out.ok) return `fail:${safeErr(out.description || "setWebhook", "setWebhook")}`;
   // Menu ensure is 5 extra Telegram calls; running it every asleep
@@ -832,7 +904,24 @@ export default {
       if (!(await hasValidWebhookSecret(req, env)))
         return new Response("forbidden", { status: 403 });
       const upd = await req.json().catch(() => null);
-      const msg = upd && upd.message;
+      let msg = upd && upd.message;
+      let callback = null;
+      if (!msg && upd && upd.callback_query) {
+        const cb = upd.callback_query;
+        // Stop the client spinner promptly, even if ignored below.
+        await tg(env, "answerCallbackQuery",
+          { callback_query_id: cb.id }).catch(() => {});
+        const m = cb.message || {};
+        const label = buttonLabel(m, cb.data || "");
+        callback = { data: String(cb.data || ""), label,
+                     reply_for: `cb-${upd.update_id}` };
+        msg = { message_id: m.message_id, date: Math.floor(Date.now() / 1000),
+          chat: m.chat, from: cb.from,
+          text: label ? `[دکمه: ${label}]` + (label !== callback.data ? ` (${callback.data})` : "")
+                      : `[دکمه: ${callback.data}]`,
+          _callback_message: m };
+        if (!callback.data) return Response.json({ ok: true, ignored: "empty-callback" });
+      }
       if (!msg || !msg.from) return Response.json({ ok: true, ignored: "no-message" });
       if (!isPrivateOwner(msg, env))
         return Response.json({ ok: true, ignored: "not-private-owner" });
@@ -853,7 +942,7 @@ export default {
           throw e;
         }
       }
-      if (msg.message_id && msg.message_id < await cancelBeforeMessageId(env))
+      if (!callback && msg.message_id && msg.message_id < await cancelBeforeMessageId(env))
         return Response.json({ ok: true, ignored: "cancelled-before" });
       let attachment = null, fileId = null, fileName = null, fileSize = null;
       for (const f of ["document", "photo", "video", "audio", "voice", "animation", "video_note", "sticker"]) {
@@ -873,11 +962,16 @@ export default {
       if (!text && !attachment)
         return Response.json({ ok: true, ignored: "empty-or-service" });
       const inserted = await env.DB.prepare(
-        `INSERT OR IGNORE INTO queue(update_id,message_id,chat_id,user_id,username,text,attachment,file_id,file_name,file_size,ts)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT OR IGNORE INTO queue(update_id,message_id,chat_id,user_id,username,text,attachment,file_id,file_name,file_size,ts,context,reply_for,callback_data)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ).bind(upd.update_id, msg.message_id, msg.chat.id, msg.from.id, msg.from.username || null,
              text, attachment, fileId, fileName, fileSize,
-             msg.date || Math.floor(Date.now() / 1000)).run();
+             msg.date || Math.floor(Date.now() / 1000),
+             JSON.stringify(callback ? { callback: { data: callback.data,
+               label: callback.label, message: ctxMessage(msg._callback_message) } }
+               : messageContext(msg)),
+             callback ? callback.reply_for : String(msg.message_id),
+             callback ? callback.data : null).run();
       if (!inserted.meta || !inserted.meta.changes) {
         // Redelivery of a still-pending row: retry status/wake (capped
         // by wakeEmail backoff) instead of silently dropping it.

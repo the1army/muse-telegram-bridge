@@ -250,10 +250,9 @@ def _sweep_orphans(chat_id, through_id=None):
                 continue
         else:
             base = str(mid).removesuffix("-file")
-            if not base.isdigit():
-                continue
-            if not (_for_replied(base) or (through is not None
-                                           and int(base) <= through)):
+            if not (_for_replied(base) or (through is not None and base.isdigit()
+                                           and int(base) <= through)
+                    or (through_id is not None and base == str(through_id))):
                 continue
         if path == STATUS_PATH and info.get("status_message_id"):
             try:
@@ -293,7 +292,7 @@ def renew_typing(chat_id, for_id, seconds=900):
         except Exception:
             info = {"chat_id": int(chat_id),
                     "message_id": int(for_id) if str(for_id).isdigit()
-                    else None}
+                    else for_id}
         if str(info.get("chat_id")) != str(chat_id):
             return
         if (for_id is not None and info.get("message_id") is not None
@@ -332,9 +331,7 @@ def _reply_wants_voice(for_id):
     every state file is checked, corrupt/non-dict rows are skipped,
     negative intent ("ویس نفرست") wins, more ask phrases."""
     base = str(for_id).removesuffix("-file")
-    if not base.isdigit():
-        return False
-    target = int(base)
+    target = int(base) if base.isdigit() else None
     state = _state_dir()
     import glob as _g
     pats = [os.path.join(state, "claimed-*.jsonl"),
@@ -375,9 +372,14 @@ def _reply_wants_voice(for_id):
                         rows.append(r)
         except OSError:
             continue
-        ids = [r.get("message_id") for r in rows
-               if isinstance(r.get("message_id"), int)]
-        if target not in ids or max(ids) != target:
+        keys = [str(r.get("reply_for") or r.get("message_id")) for r in rows
+                if r.get("reply_for") is not None or r.get("message_id") is not None]
+        if target is not None:
+            ids = [r.get("message_id") for r in rows
+                   if isinstance(r.get("message_id"), int)]
+            if target not in ids or not ids or max(ids) != target:
+                continue
+        elif not keys or keys[-1] != base:
             continue
         for r in rows:
             txt = ((r.get("text") or "") + " " +
@@ -612,16 +614,43 @@ def _mana_wav(text):
 
 
 VOICE_FALLBACK_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای پشتیبان مانا جواب می‌دهم…"
-_GEMINI_STYLE = (
-    "این متن را مثل یک دختر ایرانی، با فارسی محاوره‌ای تهرانیِ روان، گرم، "
-    "طبیعی و احساسی بخون؛ نه کتابی و رسمی و نه رباتی. تلفظ همه واژه‌ها و "
-    "تکیه جمله‌ها دقیقاً تهرانی و درست باشد و هیچ لهجه خارجی، عربی یا انگلیسی "
-    "نداشته باش. احساس متن ــ شادی و خنده، غم، عشق و محبت، نگرانی، شیطنت، "
-    "خستگی، هیجان یا آرامش ــ را در لحن و مکث‌ها نشان بده. واژه «چَشم» را "
-    "خودمونی تهرانی با فتحه روی چ بخون، نه «چِشم» کتابی. "
-    "Speak as an Iranian woman in fluent colloquial Tehrani Persian with correct "
-    "pronunciation and sentence stress, and no foreign, Arabic, or English accent. "
-    "فقط متن زیر را بخون:\n")
+_GEMINI_STYLE_COMMON = (
+    "فارسی محاوره‌ای تهرانیِ روان، گرم، طبیعی و احساسی بخون؛ نه کتابی و "
+    "رسمی و نه رباتی. تلفظ همه واژه‌ها و تکیه جمله‌ها دقیقاً تهرانی و درست "
+    "باشد و هیچ لهجه خارجی، عربی یا انگلیسی نداشته باش. احساس متن ــ شادی "
+    "و خنده، غم، عشق و محبت، نگرانی، شیطنت، خستگی، هیجان یا آرامش ــ را "
+    "در لحن و مکث‌ها نشان بده. واژه «چَشم» را خودمونی تهرانی با فتحه روی "
+    "چ بخون، نه «چِشم» کتابی. فقط متن زیر را بخون:\n")
+# Configurable synthesis style (1.7.0): BRIDGE_GEMINI_STYLE selects a preset
+# (aoede-female / leda-young-female / puck-dashmashti / neutral) or carries a
+# custom style instruction. Unset = preset follows BRIDGE_GEMINI_VOICE, so
+# Puck alone gives the male داش‌مشتی style and Aoede/Leda stay female.
+_GEMINI_STYLES = {
+    "aoede-female": "این متن را مثل یک دختر ایرانی، با " + _GEMINI_STYLE_COMMON +
+        "Speak as an Iranian woman in fluent colloquial Tehrani Persian.\n",
+    "leda-young-female": "این متن را مثل یک دختر جوان ایرانی، با صدای نرم‌تر و "
+        "شاداب‌تر، با " + _GEMINI_STYLE_COMMON +
+        "Speak as a young Iranian woman in fluent colloquial Tehrani Persian.\n",
+    "puck-dashmashti": "این متن را مثل یک مرد ایرانی داش‌مشتیِ تهرانی بخون؛ "
+        "رفیقانه، گرم، بامرام و خودمونی، با " + _GEMINI_STYLE_COMMON +
+        "لاتیِ اغراق‌آمیز و کاریکاتوری نباش و ادای کسی را درنیار. "
+        "Speak as a warm, loyal Tehrani Iranian man (dash-mashti), never a caricature.\n",
+    "neutral": "این متن را با " + _GEMINI_STYLE_COMMON,
+}
+_GEMINI_STYLE = _GEMINI_STYLES["aoede-female"]
+
+def _gemini_style(voice=None):
+    raw = (os.environ.get("BRIDGE_GEMINI_STYLE") or "").strip()
+    if raw:
+        if raw in _GEMINI_STYLES:
+            return _GEMINI_STYLES[raw]
+        return raw.rstrip() + "\nفقط متن زیر را بخون:\n"
+    v = (voice or os.environ.get("BRIDGE_GEMINI_VOICE", "Aoede") or "").strip()
+    if v.lower() == "puck":
+        return _GEMINI_STYLES["puck-dashmashti"]
+    if v.lower() == "leda":
+        return _GEMINI_STYLES["leda-young-female"]
+    return _GEMINI_STYLES["aoede-female"]
 
 
 def _spoken_text(text):
@@ -712,7 +741,7 @@ def _gemini_wav(text, conn):
     from dynamic_credentials import add_surrogate_to_request, read_json_response
     model = os.environ.get("BRIDGE_GEMINI_MODEL", "gemini-3.1-flash-tts-preview")
     voice = os.environ.get("BRIDGE_GEMINI_VOICE", "Aoede")
-    payload = {"contents": [{"parts": [{"text": _GEMINI_STYLE + _spoken_text(text)}]}],
+    payload = {"contents": [{"parts": [{"text": _gemini_style(voice) + _spoken_text(text)}]}],
         "generationConfig": {"responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}}
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -960,6 +989,88 @@ KEYBOARD_MARKUP = json.dumps(
                   [{"text": "🪙 مصرف توکن ها"}, {"text": "🛑 لغو"}]],
      "resize_keyboard": True, "is_persistent": True}, ensure_ascii=False)
 
+
+# --- 1.7.0: inline buttons, edit/remove-buttons, outbox lock ---
+def _validate_buttons(raw):
+    """--buttons JSON: [[{"text":..,"callback_data":..}|{"text":..,"url":..}]]
+    Returns (markup_json_or_None, error_or_None). Validated BEFORE any
+    --for reservation so a bad keyboard never consumes exactly-once."""
+    if raw is None:
+        return None, None
+    try:
+        rows = json.loads(raw)
+    except Exception:
+        return None, "--buttons must be JSON rows of buttons"
+    if not isinstance(rows, list) or not rows or len(rows) > 20:
+        return None, "--buttons must be 1..20 rows"
+    total = 0
+    clean = []
+    for row in rows:
+        if not isinstance(row, list) or not row or len(row) > 8:
+            return None, "each --buttons row must hold 1..8 buttons"
+        crow = []
+        for b in row:
+            total += 1
+            if total > 100 or not isinstance(b, dict):
+                return None, "--buttons total must be <=100 button objects"
+            text = str(b.get("text") or "").strip()
+            if not text or len(text) > 64:
+                return None, "button text must be 1..64 chars"
+            has_cb = b.get("callback_data") is not None
+            has_url = b.get("url") is not None
+            if has_cb == has_url:
+                return None, "each button needs exactly one of callback_data/url"
+            if set(b) - {"text", "callback_data", "url"}:
+                return None, "button keys allowed: text, callback_data, url"
+            if has_cb:
+                data = str(b["callback_data"])
+                if not data or len(data.encode("utf-8")) > 64:
+                    return None, "callback_data must be 1..64 bytes"
+                crow.append({"text": text, "callback_data": data})
+            else:
+                url = str(b["url"])
+                if not re.match(r"^(https?|tg)://", url) or len(url) > 2048:
+                    return None, "button url must be http(s):// or tg://"
+                crow.append({"text": text, "url": url})
+        clean.append(crow)
+    return json.dumps({"inline_keyboard": clean}, ensure_ascii=False), None
+
+_SENSITIVE_NAME = re.compile(
+    r"(^|[-_.])(env|credentials?|secrets?|tokens?|passwords?|passwd|"
+    r"private[-_]?key|api[-_]?key|auth|session|cookies?|keystore|"
+    r"id_(rsa|ed25519|ecdsa|dsa)|known_hosts)([-_.]|$)", re.I)
+_SENSITIVE_EXT = {".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"}
+_SENSITIVE_DIRS = {".ssh", ".aws", ".gnupg", ".config"}
+
+def _outbox_dir():
+    env = os.environ.get("BRIDGE_OUTBOX_DIR")
+    if env:
+        return os.path.realpath(env)
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here) if os.path.basename(here) == "scripts" else here
+    return os.path.realpath(os.path.join(root, "outbox"))
+
+def _outbox_file(path):
+    """Outbox path lock (1.7.0): only real files under outbox/ may be sent.
+    Symlink escape is rejected by realpath containment; sensitive names are
+    rejected even inside outbox. Returns (realpath, error)."""
+    try:
+        real = os.path.realpath(path)
+    except Exception:
+        return None, "file path is not resolvable"
+    outbox = _outbox_dir()
+    if os.path.commonpath([real, outbox]) != outbox or real == outbox:
+        return None, f"file must live under outbox ({outbox}); copy it there first"
+    parts = set(os.path.relpath(real, outbox).split(os.sep))
+    name = os.path.basename(real)
+    if (parts & _SENSITIVE_DIRS or _SENSITIVE_NAME.search(name)
+            or os.path.splitext(name)[1].lower() in _SENSITIVE_EXT
+            or name.startswith(".env")):
+        return None, "sensitive file refused even inside outbox"
+    if not os.path.isfile(real):
+        return None, "not a regular file"
+    return real, None
+
 def _safe_filename(name):
     name = os.path.basename(str(name)).replace('"', "_").replace(
         "\r", "_").replace("\n", "_").strip()
@@ -1004,6 +1115,8 @@ def main():
     args = list(sys.argv[3:])
     for_id = None
     force_text = False
+    buttons_raw = None
+    remove_buttons = False
     rest = []
     i = 0
     while i < len(args):
@@ -1011,6 +1124,10 @@ def main():
             for_id = args[i + 1]; i += 2
         elif args[i] == "--force-text":
             force_text = True; i += 1
+        elif args[i] == "--buttons" and i + 1 < len(args):
+            buttons_raw = args[i + 1]; i += 2
+        elif args[i] == "--remove-buttons":
+            remove_buttons = True; i += 1
         else:
             rest.append(args[i]); i += 1
     args = rest
@@ -1043,7 +1160,7 @@ def main():
         tmp = typing_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"chat_id": int(chat_id),
-                       "message_id": int(for_id) if str(for_id).isdigit() else None,
+                       "message_id": int(for_id) if str(for_id).isdigit() else for_id,
                        "expires": int(time.time()) + seconds}, f)
         os.replace(tmp, typing_path)
         ensure_refresher()
@@ -1104,12 +1221,52 @@ def main():
             os.replace(tmp, status_path)
         _emit({"ok": bool(out.get("ok")), "recreated": True})
         return 0 if out.get("ok") else 1
+    if kind in ("edit", "edit-caption", "remove-buttons"):
+        # Edit a bot message / remove its inline buttons (1.7.0). Not a
+        # final reply: never consumes --for, never sweeps typing/status.
+        if not args or not str(args[0]).isdigit():
+            _emit({"ok": False, "error": f"{kind} needs a numeric message_id"})
+            return 2
+        markup, berr = _validate_buttons(buttons_raw)
+        if berr:
+            _emit({"ok": False, "error": berr})
+            return 2
+        if remove_buttons or kind == "remove-buttons":
+            markup = json.dumps({"inline_keyboard": []})
+        try:
+            if kind == "remove-buttons":
+                out = _tg("editMessageReplyMarkup",
+                          {"chat_id": chat_id, "message_id": args[0],
+                           "reply_markup": markup})
+            else:
+                text = " ".join(args[1:]).strip()
+                limit = MAX_TEXT_LEN if kind == "edit" else MAX_CAPTION_LEN
+                if not text or len(text) > limit:
+                    _emit({"ok": False, "error": f"{kind} text must be 1..{limit} chars"})
+                    return 2
+                params = {"chat_id": chat_id, "message_id": args[0]}
+                params["text" if kind == "edit" else "caption"] = text
+                if markup is not None:
+                    params["reply_markup"] = markup
+                out = _tg("editMessageText" if kind == "edit"
+                          else "editMessageCaption", params)
+        except Exception as e:
+            _emit({"ok": False, "error": _safe_error(e)})
+            return 1
+        _emit({"ok": bool(out.get("ok")), "message_id": int(args[0]),
+               **({} if out.get("ok") else
+                  {"error": _safe_error(out.get("description") or "edit failed")})})
+        return 0 if out.get("ok") else 1
     # --- final reply: validate EVERYTHING before reserving --for ---
     if kind not in ("text", "file", "voice"):
         _emit({"ok": False, "error": f"unknown kind {kind!r}; nothing sent, --for not consumed"})
         return 2
     if for_id is None:
         _emit({"ok": False, "error": "missing --for <incoming message_id> (max id for a batch; file-only final MUST be numeric <id>, <id>-file is companion partial only; unique token for proactive); nothing sent"})
+        return 2
+    buttons_markup, _berr = _validate_buttons(buttons_raw)
+    if _berr:
+        _emit({"ok": False, "error": _berr + "; nothing sent, --for not consumed"})
         return 2
     text = " ".join(args).strip() if kind in ("text", "voice") else ""
     file_payload = None; file_name = None; file_method = None
@@ -1129,9 +1286,12 @@ def main():
         if len(caption) > MAX_CAPTION_LEN:
             _emit({"ok": False, "error": f"caption {len(caption)} chars over {MAX_CAPTION_LEN}; nothing sent, --for not consumed"})
             return 2
+        _real, _oerr = _outbox_file(args[0])
+        if _oerr:
+            _emit({"ok": False, "error": _oerr + "; nothing sent, --for not consumed"})
+            return 2
+        args[0] = _real
         try:
-            if not os.path.isfile(args[0]):
-                raise OSError("not a file")
             size = os.path.getsize(args[0])
             if size == 0 or size > MAX_SEND:
                 _emit({"ok": False, "error": f"file size {size} outside 1..{MAX_SEND}; nothing sent, --for not consumed"})
@@ -1224,22 +1384,27 @@ def main():
     try:
         if kind == "text":
             out = _tg("sendMessage", {"chat_id": chat_id, "text": text,
-                                      "reply_markup": KEYBOARD_MARKUP})
+                                      "reply_markup": buttons_markup or KEYBOARD_MARKUP})
         elif kind == "file":
             _fields = {"chat_id": chat_id}
+            if buttons_markup:
+                _fields["reply_markup"] = buttons_markup
             if file_method != "sendVoice":
                 _fields["caption"] = caption
             out = _tg_file(file_method, _fields,
                            file_field, file_name, file_ctype, file_payload)
         else:
-            out = _tg_file("sendVoice", {"chat_id": chat_id}, "voice",
+            out = _tg_file("sendVoice",
+                           {"chat_id": chat_id,
+                            **({"reply_markup": buttons_markup} if buttons_markup else {})},
+                           "voice",
                            "voice.ogg", "audio/ogg", voice_bytes)
             if not out.get("ok"):
                 # Controlled text fallback, same --for, one bubble.
                 voice_fallback = True
                 out = _tg("sendMessage",
                           {"chat_id": chat_id, "text": text,
-                           "reply_markup": KEYBOARD_MARKUP})
+                           "reply_markup": buttons_markup or KEYBOARD_MARKUP})
     except Exception as e:
         _record_attempt(replied_path, for_id, "ambiguous")
         _sweep_orphans(chat_id, for_id)
