@@ -341,6 +341,31 @@ def reclaim_from_webhook():
         return False
 
 
+def _claim_lease_start(path):
+    """Claim time for the 15-min lease: explicit .lease sidecar written by
+    the hook at claim time, else the epoch in claimed-<epoch>-<sig>.jsonl.
+    Never the file mtime / message arrival: mv preserves the queue mtime,
+    so an old queued batch would look instantly expired (2026-12-28)."""
+    try:
+        with open(path + ".lease") as f:
+            ts = float(json.load(f).get("claimed_at") or 0)
+        if ts > 0:
+            return ts
+    except Exception:
+        pass
+    m = re.match(r"claimed-(\d+)-", os.path.basename(path))
+    if m:
+        return float(m.group(1))
+    return None
+
+
+def _drop_lease(path):
+    try:
+        os.unlink(path + ".lease")
+    except OSError:
+        pass
+
+
 def queue_claimer():
     """Archive/recover claimed batches (the hook claims the queue itself
     when it wakes an agent). A claimed batch whose newest message has a
@@ -361,6 +386,9 @@ def queue_claimer():
                                            float(rec.get("ts") or 0))
             except Exception:
                 replied = {}
+            for lease in glob.glob(os.path.join(queue_dir, "claimed-*.jsonl.lease")):
+                if not os.path.exists(lease[:-6]):
+                    _drop_lease(lease[:-6])
             for path in glob.glob(os.path.join(queue_dir, "claimed-*.jsonl")):
                 ids = []
                 try:
@@ -390,6 +418,7 @@ def queue_claimer():
                     and any(k.isdigit() and int(k) > int(newest)
                             for k in replied))
                 if newest is not None and (newest in replied or superseded):
+                    _drop_lease(path)
                     os.replace(path, os.path.join(
                         queue_dir,
                         f"processing-{int(now)}-{os.path.basename(path)[8:]}"))
@@ -398,13 +427,25 @@ def queue_claimer():
                     # not the claim: a file sent first means the worker
                     # was alive then, and long work after it must not be
                     # re-woken mid-flight.
-                    base = os.path.getmtime(path)
+                    base = _claim_lease_start(path)
+                    if base is None:
+                        # Legacy claimed file with no lease/filename epoch:
+                        # start the lease now instead of expiring on an
+                        # inherited queue mtime.
+                        base = now
+                        try:
+                            with open(path + ".lease", "w") as lf:
+                                json.dump({"claimed_at": int(now),
+                                           "lease_secs": 900}, lf)
+                        except Exception:
+                            pass
                     if newest is not None:
                         base = max(base, replied.get(f"{newest}-file", 0))
                     if now - base >= 900:  # claim lease expired
                         with open(path) as src, open(QUEUE_PATH, "a") as dst:
                             dst.write(src.read())
                         os.unlink(path)
+                        _drop_lease(path)
                         os.utime(QUEUE_PATH, None)
         except Exception:
             pass
@@ -556,6 +597,7 @@ def handle_command(msg):
                 if line.strip():
                     mid=json.loads(line).get("message_id")
                     if mid is not None: ids.append(str(mid))
+            _drop_lease(path)
             os.replace(path, os.path.join(qdir,f"processing-cancelled-{int(time.time())}-{os.path.basename(path)}"))
         if ids:
             with open(REPLIED_PATH,"a") as f:
