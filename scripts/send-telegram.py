@@ -53,6 +53,7 @@ import fcntl
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import time
@@ -94,7 +95,7 @@ def call(method, payload=None, files=None):
             body += (f"--{boundary}\r\nContent-Disposition: form-data; "
                      f'name="{k}"\r\n\r\n{v}\r\n').encode()
         for field, path in files.items():
-            name = os.path.basename(path)
+            name = os.path.basename(path).replace(chr(34), "_")
             ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
             body += (f"--{boundary}\r\nContent-Disposition: form-data; "
                      f'name="{field}"; filename="{name}"\r\n'
@@ -110,6 +111,78 @@ def call(method, payload=None, files=None):
     with urllib.request.urlopen(req, timeout=60) as r:
         return read_json_response(r)
 
+
+
+# --- 1.3.1 audit helpers ---
+MAX_TEXT_LEN = 4096
+MAX_CAPTION_LEN = 1024
+VOICE_MAX_CHARS = 300
+VOICE_MAX_SENTENCES = 3
+VOICE_QUOTA_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای پشتیبان مانا جواب می‌دهم…"
+VOICE_NEUTRAL_STATUS = "⏳ صدای جمینی الان در دسترس نیست؛ با صدای پشتیبان مانا جواب می‌دهم…"
+VOICE_GANJI_STATUS = "⏳ صدای پشتیبان مانا هم نشد؛ با صدای پشتیبان گنجی جواب می‌دهم…"
+
+def _safe_error(e, limit=120):
+    """Redacted, surrogate-free error text for stdout (1.3.1)."""
+    s = str(e)
+    s = re.sub(r"hsurr:[A-Za-z0-9_\-.]+", "[redacted]", s)
+    s = re.sub(r"bot\d+:[A-Za-z0-9_\-]+", "bot[redacted]", s)
+    s = re.sub(r"\b\d{8,}:[A-Za-z0-9_\-]{20,}\b", "[redacted]", s)
+    s = s.encode("utf-8", "replace").decode("utf-8", "replace")
+    return s[:limit]
+
+def _emit(obj):
+    print(json.dumps(obj, ensure_ascii=False).encode(
+        "utf-8", "replace").decode("utf-8", "replace"))
+
+def _voice_unspeakable_reason(text):
+    """Markdown/url/table/code must not be read aloud (1.3.1)."""
+    t = text or ""
+    if "```" in t or "`" in t:
+        return "code"
+    if re.search(r"https?://|www\.", t):
+        return "url"
+    if re.search(r"(?m)^\s*\|.*\|\s*$", t) or re.search(r"(?m)^\s*[-|:\s]{5,}$", t) and "|" in t:
+        return "table"
+    if re.search(r"(?m)\*\*|__|\[[^\]]+\]\([^)]+\)|^\s*#{1,6}\s", t):
+        return "markdown"
+    return None
+
+def _voice_length_error(text):
+    """Return (error, detail) or None. Enforced BEFORE synthesis and
+    BEFORE any send attempt is recorded, so the model can resend a
+    shorter voice (or --force-text) with the same --for (1.3.1)."""
+    t = (text or "").strip()
+    if not t:
+        return ("empty_text", "voice text is empty")
+    bad = _voice_unspeakable_reason(t)
+    if bad:
+        return ("voice_unspeakable",
+                f"voice text contains {bad}; resend plain spoken text "
+                f"(max {VOICE_MAX_CHARS} chars / {VOICE_MAX_SENTENCES} "
+                "sentences) or use --force-text with the same --for")
+    sentences = [s for s in re.split(r"[.!?؟…]+", t) if s.strip()]
+    if len(t) > VOICE_MAX_CHARS or len(sentences) > VOICE_MAX_SENTENCES:
+        return ("voice_too_long",
+                f"voice is {len(t)} chars / {len(sentences)} sentences; "
+                f"max {VOICE_MAX_CHARS} chars / {VOICE_MAX_SENTENCES} "
+                "sentences. Resend shorter with the same --for, or "
+                "--force-text for a long written answer")
+    return None
+
+class _GeminiError(RuntimeError):
+    def __init__(self, conn, code=None, msg=""):
+        self.conn = conn; self.code = code
+        super().__init__(msg or f"gemini {conn} HTTP {code}")
+    @property
+    def is_quota(self):
+        return self.code == 429
+    @property
+    def is_bad_key(self):
+        return self.code in (400, 401, 403)
+
+def _state_dir():
+    return os.path.dirname(os.path.abspath(REPLIED_PATH))
 
 def ensure_refresher():
     """Start typing_refresher.py if not already running (TYPING_PATH +
@@ -245,59 +318,130 @@ def clear_status(chat_id, for_id=None):
 
 
 
+
 def _reply_wants_voice(for_id):
-    """1.2.5: incoming voice/audio or explicit voice ask => voice reply.
-    Scans claimed/queue/processing batch containing for_id (max id), so a
-    text command from the model is auto-converted; TTS failure falls back
-    to text with same --for (exactly once)."""
-    base=str(for_id).removesuffix("-file")
-    if not base.isdigit(): return False
-    target=int(base); state=os.path.join(HERE,"state")
-    import glob as _g, re as _re
-    pats=[os.path.join(state,"claimed-*.jsonl"),os.path.join(state,"queue.jsonl"),os.path.join(state,"processing-*.jsonl")]
-    files=[]
-    for p in pats: files+=_g.glob(p)
-    files=sorted(files,key=lambda p:os.path.getmtime(p),reverse=True)[:80]
-    ask=_re.compile(r"(با صدا|صوتی جواب|ویس بده|ویس بفرست|صداتو بفرست|reply (?:with )?voice|voice reply)",_re.I)
+    """Incoming voice/audio/video_note or explicit voice ask => voice
+    reply (1.2.5, hardened 1.3.1): target must be the batch max id,
+    every state file is checked, corrupt/non-dict rows are skipped,
+    negative intent ("ویس نفرست") wins, more ask phrases."""
+    base = str(for_id).removesuffix("-file")
+    if not base.isdigit():
+        return False
+    target = int(base)
+    state = _state_dir()
+    import glob as _g
+    pats = [os.path.join(state, "claimed-*.jsonl"),
+            os.path.join(state, "queue.jsonl"),
+            os.path.join(state, "processing-*.jsonl")]
+    files = []
+    for p in pats:
+        try:
+            files += _g.glob(p)
+        except Exception:
+            pass
+    def _mt(p):
+        try:
+            return os.path.getmtime(p)
+        except OSError:
+            return 0
+    files = sorted(files, key=_mt, reverse=True)
+    ask = re.compile(
+        r"(با صدا|صوتی جواب|ویس بده|ویس بفرست|صداتو بفرست|صدا بفرست|"
+        r"با ویس جواب بده|ویس جواب بده|voice please|reply (?:with )?voice|"
+        r"voice reply|send (?:a )?voice)", re.I)
+    neg = re.compile(
+        r"(ویس نفرست|صدا نفرست|با صدا جواب نده|ویس نده|متن بفرست|"
+        r"متنی جواب بده|نوشته بفرست|no voice|don'?t send voice|text only)",
+        re.I)
     for path in files:
-        try: rows=[json.loads(l) for l in open(path) if l.strip()]
-        except Exception: continue
-        ids=[r.get("message_id") for r in rows if isinstance(r.get("message_id"),int)]
-        if target not in ids: continue
-        # only batch whose max is target, or single; older processing ignored if newer batch contains? claimed first
-        if ids and max(ids)!=target and "claimed-" not in path and "queue" not in path: continue
+        try:
+            rows = []
+            with open(path) as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(r, dict):
+                        rows.append(r)
+        except OSError:
+            continue
+        ids = [r.get("message_id") for r in rows
+               if isinstance(r.get("message_id"), int)]
+        if target not in ids or max(ids) != target:
+            continue
         for r in rows:
-            if r.get("attachment") in ("voice","audio"): return True
-            if ask.search((r.get("text") or "")+" "+(r.get("transcript") or "")): return True
+            txt = ((r.get("text") or "") + " " +
+                   (r.get("transcript") or "") + " " +
+                   (r.get("caption") or ""))
+            if neg.search(txt):
+                return False
+        for r in rows:
+            if r.get("attachment") in ("voice", "audio", "video_note"):
+                return True
+            txt = ((r.get("text") or "") + " " +
+                   (r.get("transcript") or "") + " " +
+                   (r.get("caption") or ""))
+            if ask.search(txt):
+                return True
         return False
     return False
 
+
 def _replied_done(path):
-    """Done ids plus compaction sentinel (1.1.1): numeric ids at or
-    below __compacted_through__ are already answered/cancelled."""
-    done=set(); through=0
+    """Done ids + compaction sentinel; corrupt lines skipped per-line
+    so one bad line never hides later replied/sentinel rows (1.3.1)."""
+    done = set(); through = 0
     try:
-        for line in open(path):
-            if not line.strip(): continue
-            rec=json.loads(line); key=str(rec.get("for"))
-            if key=="__compacted_through__": through=max(through,int(rec.get("through") or 0))
-            else: done.add(key)
-    except Exception: pass
-    return done,through
+        fh = open(path)
+    except OSError:
+        return done, through
+    with fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            key = str(rec.get("for"))
+            if key == "__compacted_through__":
+                try:
+                    through = max(through, int(rec.get("through") or 0))
+                except (TypeError, ValueError):
+                    pass
+            elif rec.get("for") is not None:
+                done.add(key)
+    return done, through
+
 def _is_done(for_id,done,through):
     key=str(for_id); base=key[:-5] if key.endswith("-file") else key
     return key in done or (base.isdigit() and int(base)<=through)
 def _attempts_path(replied_path):
     return os.path.join(os.path.dirname(os.path.abspath(replied_path)), "send-attempts.jsonl")
+
 def _read_attempts(replied_path, for_id):
-    rows=[]
+    rows = []
     try:
-        for line in open(_attempts_path(replied_path)):
-            if line.strip():
-                r=json.loads(line)
-                if str(r.get("for"))==str(for_id): rows.append(r)
-    except Exception: pass
+        fh = open(_attempts_path(replied_path))
+    except OSError:
+        return rows
+    with fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(r, dict) and str(r.get("for")) == str(for_id):
+                rows.append(r)
     return rows
+
 def _record_attempt(replied_path, for_id, state):
     path=_attempts_path(replied_path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -336,7 +480,7 @@ def _mana_wav(text):
                                    input=text.encode(), capture_output=True, timeout=180)
                 if r.returncode == 0 and len(r.stdout) > 44:
                     return r.stdout
-                raise RuntimeError("mana synth failed: " + r.stderr.decode()[-200:])
+                raise RuntimeError("mana synth failed: " + _safe_error(r.stderr.decode("utf-8","replace")[-200:],200))
         raise RuntimeError("onnxruntime not available (.venv-tts)")
     meta = json.load(open(os.path.join(base, "tiny-ava-v2.json")))
     sym = {s: i for i, s in enumerate(meta["symbols"])}
@@ -465,47 +609,81 @@ _GEMINI_STYLE = ("این متن را به فارسی روان و خودمونی�
     "احساس متن (شادی و خنده، غم، عشق و محبت، نگرانی، شیطنت، خستگی، هیجان یا آرامش) "
     "رو توی لحنت نشون بده و رباتی و کتابی نخون. فقط متن زیر را بخون:\n")
 
+
 def _spoken_text(text):
-    """Lexical fixes proven 2026-12-28: ویس/متن mispronounced by all engines."""
-    import re as _re
+    """Lexical fixes for ALL engines (Gemini/Mana/Edge/Ganji, 1.3.1):
+    ویس/متن and their suffix forms are mispronounced."""
     s = text
-    s = _re.sub(r"ویس‌?ت", "پیام صوتیت", s)
-    s = _re.sub(r"\bویس\b", "پیام صوتی", s)
-    s = _re.sub(r"\bمتنیه\b", "نوشتاریه", s)
-    s = _re.sub(r"\bمتنی\b", "نوشتاری", s)
-    s = _re.sub(r"\bمتن\b", "نوشته", s)
+    s = re.sub(r"ویس‌?تون", "پیام صوتیتون", s)
+    s = re.sub(r"ویس‌?شون", "پیام صوتیشون", s)
+    s = re.sub(r"ویس‌?مون", "پیام صوتیمون", s)
+    s = re.sub(r"ویس‌?ش", "پیام صوتیش", s)
+    s = re.sub(r"ویس‌?ت", "پیام صوتیت", s)
+    s = re.sub(r"ویس‌?م", "پیام صوتیم", s)
+    s = re.sub(r"ویس‌?ها", "پیام‌های صوتی", s)
+    s = re.sub(r"\bویس\b", "پیام صوتی", s)
+    s = re.sub(r"متن‌?تون", "نوشته‌تون", s)
+    s = re.sub(r"متن‌?شون", "نوشته‌شون", s)
+    s = re.sub(r"متن‌?مون", "نوشته‌مون", s)
+    s = re.sub(r"متن‌?ش", "نوشته‌ش", s)
+    s = re.sub(r"متن‌?ت", "نوشته‌ت", s)
+    s = re.sub(r"متن‌?م", "نوشته‌م", s)
+    s = re.sub(r"\bمتنیه\b", "نوشتاریه", s)
+    s = re.sub(r"\bمتنی\b", "نوشتاری", s)
+    s = re.sub(r"\bمتن\b", "نوشته", s)
     return s
+
 
 def _gemini_connectors():
     raw = os.environ.get("BRIDGE_GEMINI_CONNECTORS",
         "custom.gemini-tts,custom.gemini-tts-2,custom.gemini-tts-3")
-    return [c.strip() for c in raw.split(",") if c.strip()]
+    out = []
+    for c in raw.split(","):
+        c = c.strip()
+        if c and re.fullmatch(r"custom\.[A-Za-z0-9_.-]+", c) and c not in out:
+            out.append(c)
+    return out
 
 def _gemini_quota_path():
     return os.path.join(HERE, "state", "tts", "gemini-quota.json")
 
-def _gemini_exhausted(conn):
-    import datetime as _dt
+def _quota_today():
+    """Quota day in Asia/Tehran (documented; Google resets on its own
+    schedule, Tehran day is the conservative local boundary)."""
+    try:
+        import datetime as _dt
+        from zoneinfo import ZoneInfo
+        return _dt.datetime.now(ZoneInfo("Asia/Tehran")).date().isoformat()
+    except Exception:
+        import datetime as _dt
+        tz = _dt.timezone(_dt.timedelta(hours=3, minutes=30))
+        return _dt.datetime.now(tz).date().isoformat()
+
+def _quota_read():
     try:
         data = json.load(open(_gemini_quota_path()))
+        return data if isinstance(data, dict) else {}
     except Exception:
-        return False
-    return data.get(conn) == _dt.date.today().isoformat()
+        return {}
 
-def _gemini_mark_exhausted(conn):
-    import datetime as _dt
+def _gemini_exhausted(conn):
+    rec = _quota_read().get(conn)
+    if isinstance(rec, dict):
+        return rec.get("date") == _quota_today()
+    return rec == _quota_today()
+
+def _gemini_mark_exhausted(conn, reason="quota"):
     path = _gemini_quota_path()
     try:
-        data = json.load(open(path))
-    except Exception:
-        data = {}
-    data[conn] = _dt.date.today().isoformat()
-    try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f)
-        os.replace(tmp, path)
+        with open(path + ".lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = _quota_read()
+            data[conn] = {"date": _quota_today(), "reason": reason}
+            tmp = path + ".tmp." + str(os.getpid())
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
     except Exception:
         pass
 
@@ -530,12 +708,14 @@ def _gemini_wav(text, conn):
         def redirect_request(self, *a):
             raise RuntimeError("redirect refused")
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=120) as r:
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=45) as r:
             data = read_json_response(r)
     except urllib.error.HTTPError as e:
         if e.code == 429:
-            _gemini_mark_exhausted(conn)
-        raise RuntimeError(f"gemini {conn} HTTP {e.code}")
+            _gemini_mark_exhausted(conn, "quota")
+        elif e.code in (400, 401, 403):
+            _gemini_mark_exhausted(conn, "bad_key")
+        raise _GeminiError(conn, e.code)
     parts = data["candidates"][0]["content"]["parts"]
     inline = next(p.get("inlineData") or p.get("inline_data") for p in parts
                   if p.get("inlineData") or p.get("inline_data"))
@@ -569,47 +749,67 @@ def _wav_to_ogg(wav_bytes):
             return open(_ogg, "rb").read()
     raise RuntimeError("ffmpeg ogg conversion failed")
 
-def synthesize_voice(text, on_fallback_notice=None):
-    """Persian TTS -> ogg/opus. Default (1.3.0): Gemini Aoede female,
-    emotional colloquial style, rotating up to 3 Secure-Vault keys
-    (BRIDGE_GEMINI_CONNECTORS); a 429 marks that key exhausted for today
-    and the next key is tried. When every Gemini key fails/is exhausted,
-    on_fallback_notice() runs BEFORE the Mana female local fallback so
-    the bot warns in its status bubble first; Piper Ganji is last.
-    BRIDGE_TTS_ENGINE=mana|edge|piper forces an engine (edge = Farid
-    male). Raises on total failure; caller then retries once (1.2.6)
-    and only then falls back to text."""
+def synthesize_voice(text, on_fallback_notice=None, notice_state=None):
+    """Persian TTS -> ogg/opus (1.3.1). Default: Gemini female
+    (BRIDGE_GEMINI_VOICE, default Aoede; Leda = younger female),
+    rotating deduped Secure-Vault keys; 429/bad-key marks that key
+    for today (Asia/Tehran) and it is not retried. The fallback
+    notice fires ONCE per reply (notice_state shared across the
+    1.2.6 retry): quota wording only when every key is quota/
+    exhausted, otherwise neutral. ffmpeg conversion happens after a
+    key succeeds, outside the key loop, so a conversion failure
+    never burns the remaining keys. Mana local fallback next (with
+    its own notice before Ganji), Piper Ganji last. All engines get
+    _spoken_text. Raises on total failure."""
     import shutil as _sh, tempfile as _tf
-    engine = os.environ.get("BRIDGE_TTS_ENGINE", "gemini")
-    if engine == "gemini":
-        for _conn in _gemini_connectors():
-            if _gemini_exhausted(_conn):
-                continue
-            try:
-                return _wav_to_ogg(_gemini_wav(text, _conn))
-            except Exception:
-                continue  # next key; 429 already marked exhausted today
-        # All Gemini keys failed/exhausted: warn BEFORE backup voice.
+    if notice_state is None:
+        notice_state = {}
+    def _notice(key, msg):
+        if notice_state.get(key):
+            return
+        notice_state[key] = True
         if on_fallback_notice is not None:
             try:
-                on_fallback_notice()
+                on_fallback_notice(msg)
+            except TypeError:
+                try:
+                    on_fallback_notice()
+                except Exception:
+                    pass
             except Exception:
                 pass
+    engine = os.environ.get("BRIDGE_TTS_ENGINE", "gemini")
+    if engine == "gemini":
+        conns = _gemini_connectors()
+        failures = []
+        wav = None
+        for conn in conns:
+            if _gemini_exhausted(conn):
+                failures.append("quota")
+                continue
+            try:
+                wav = _gemini_wav(text, conn)
+                break
+            except _GeminiError as e:
+                failures.append("quota" if e.is_quota else
+                                "bad_key" if e.is_bad_key else "error")
+                continue
+            except Exception:
+                failures.append("error")
+                continue
+        if wav is not None:
+            return _wav_to_ogg(wav)  # outside loop: no key burn
+        if conns and failures and all(f == "quota" for f in failures):
+            _notice("gemini", VOICE_QUOTA_STATUS)
+        elif conns:
+            _notice("gemini", VOICE_NEUTRAL_STATUS)
         engine = "mana"
     if engine == "mana":
         try:
-            wav_bytes = _mana_wav(_spoken_text(text))
-            if _sh.which("ffmpeg"):
-                with _tf.TemporaryDirectory() as _td:
-                    _wav = os.path.join(_td, "v.wav"); _ogg = os.path.join(_td, "v.ogg")
-                    open(_wav, "wb").write(wav_bytes)
-                    _r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", _wav,
-                        "-codec:a", "libopus", "-b:a", "32k", _ogg],
-                        capture_output=True, timeout=60)
-                    if _r.returncode == 0 and os.path.isfile(_ogg):
-                        return open(_ogg, "rb").read()
+            return _wav_to_ogg(_mana_wav(_spoken_text(text)))
         except Exception:
-            pass  # fall through to Piper Ganji offline fallback
+            _notice("ganji", VOICE_GANJI_STATUS)
+            pass  # Piper Ganji offline fallback
     _py = None
     for _c in (os.path.join(HERE, ".venv-tts", "bin", "python"),
                os.path.join(HERE, "..", ".venv-tts", "bin", "python")):
@@ -623,13 +823,13 @@ def synthesize_voice(text, on_fallback_notice=None):
                     os.environ.get("BRIDGE_TTS_VOICE", "fa-IR-FaridNeural"),
                     "--rate="+os.environ.get("BRIDGE_TTS_RATE", "-5%"),
                     "--pitch="+os.environ.get("BRIDGE_TTS_PITCH", "-2Hz"),
-                    "--text", text, "--write-media", _mp3],
+                    "--text", _spoken_text(text), "--write-media", _mp3],
                     capture_output=True, timeout=90)
                 if _r.returncode == 0 and os.path.isfile(_mp3) and os.path.getsize(_mp3) > 0:
                     _r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", _mp3,
                         "-codec:a", "libopus", "-b:a", "32k", _ogg],
                         capture_output=True, timeout=60)
-                    if _r.returncode == 0 and os.path.isfile(_ogg):
+                    if _r.returncode == 0 and os.path.isfile(_ogg) and os.path.getsize(_ogg) > 0:
                         return open(_ogg, "rb").read()
         except Exception:
             pass
@@ -648,16 +848,16 @@ def synthesize_voice(text, on_fallback_notice=None):
     with tempfile.TemporaryDirectory() as td:
         wav = os.path.join(td, "voice.wav"); ogg = os.path.join(td, "voice.ogg")
         r = subprocess.run([piper_py, "-m", "piper", "-m", model, "-f", wav],
-                           input=text.encode(), capture_output=True, timeout=120)
+                           input=_spoken_text(text).encode(),
+                           capture_output=True, timeout=120)
         if r.returncode != 0 or not os.path.isfile(wav):
-            raise RuntimeError("piper failed: " + r.stderr.decode()[-200:])
+            raise RuntimeError("piper failed: " + _safe_error(r.stderr.decode("utf-8", "replace")[-200:], 200))
         r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", wav,
                             "-codec:a", "libopus", "-b:a", "32k", ogg],
                            capture_output=True, timeout=60)
-        if r.returncode != 0:
-            raise RuntimeError("ffmpeg failed: " + r.stderr.decode()[-200:])
+        if r.returncode != 0 or not os.path.isfile(ogg) or os.path.getsize(ogg) == 0:
+            raise RuntimeError("ffmpeg failed: " + _safe_error(r.stderr.decode("utf-8", "replace")[-200:], 200))
         return open(ogg, "rb").read()
-
 
 def _edit_live_status(chat_id, for_id, text):
     """Edit (or recreate) this message's live-status bubble (1.2.6).
@@ -715,276 +915,339 @@ def _edit_live_status(chat_id, for_id, text):
 
 VOICE_RETRY_STATUS = "⏳ ساخت صدا شکست خورد؛ در حال ساخت مجددم…"
 
-def synthesize_voice_with_retry(text, synth=None, on_first_failure=None):
-    """1.2.6: exactly two synthesis attempts. After the first failure,
-    notify (status-bubble edit) before retrying once; raise only when
-    the second attempt also fails, so text fallback is never quick."""
+def synthesize_voice_with_retry(text, synth=None, on_first_failure=None,
+                                notice_state=None):
+    """1.2.6: exactly two synthesis attempts; notice_state is shared
+    so fallback notices fire once, not per attempt (1.3.1)."""
     synth = synth or synthesize_voice
+    if notice_state is None:
+        notice_state = {}
+    def _call():
+        try:
+            return synth(text, notice_state=notice_state)
+        except TypeError:
+            return synth(text)
     try:
-        return synth(text)
+        return _call()
     except Exception:
         if on_first_failure is not None:
             try:
                 on_first_failure()
             except Exception:
-                pass  # status edit failure must not block the retry
-        return synth(text)
+                pass
+        return _call()
 
-MEDIA_METHODS={".jpg":("sendPhoto","photo"),".jpeg":("sendPhoto","photo"),".png":("sendPhoto","photo"),".webp":("sendPhoto","photo"),".mp4":("sendVideo","video"),".mov":("sendVideo","video"),".mkv":("sendVideo","video"),".mp3":("sendAudio","audio"),".m4a":("sendAudio","audio"),".wav":("sendAudio","audio"),".flac":("sendAudio","audio"),".ogg":("sendVoice","voice"),".oga":("sendVoice","voice"),".gif":("sendAnimation","animation")}
+MEDIA_METHODS={".jpg":("sendPhoto","photo"),".jpeg":("sendPhoto","photo"),".png":("sendPhoto","photo"),".webp":("sendPhoto","photo"),".mp4":("sendVideo","video"),".mov":("sendVideo","video"),".mkv":("sendVideo","video"),".mp3":("sendAudio","audio"),".m4a":("sendAudio","audio"),".wav":("sendAudio","audio"),".flac":("sendAudio","audio"),".ogg":("sendVoice","voice"),".oga":("sendVoice","voice"),".opus":("sendVoice","voice"),".gif":("sendAnimation","animation")}
 MAX_SEND=50*1024*1024
+
+KEYBOARD_MARKUP = json.dumps(
+    {"keyboard": [[{"text": "🏓 پینگ"}, {"text": "📊 وضعیت"}],
+                  [{"text": "🪙 مصرف توکن ها"}, {"text": "🛑 لغو"}]],
+     "resize_keyboard": True, "is_persistent": True}, ensure_ascii=False)
+
+def _safe_filename(name):
+    name = os.path.basename(str(name)).replace('"', "_").replace(
+        "\r", "_").replace("\n", "_").strip()
+    return name or "file.bin"
+
+def _tg(method, params):
+    return call(method, params)
+
+def _tg_file(method, fields, field, filename, ctype, payload):
+    boundary = uuid.uuid4().hex
+    body = b""
+    for name, value in fields.items():
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f'name="{name}"\r\n\r\n{value}\r\n').encode()
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+             f'name="{field}"; filename="{_safe_filename(filename)}"\r\n'
+             f"Content-Type: {ctype}\r\n\r\n").encode()
+    body += payload + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        api_url(method), data=body, method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return read_json_response(resp)
+
+def _allowed_chat(chat_id):
+    allowed = os.environ.get("ALLOWED_USER_ID", "").strip()
+    return bool(allowed) and str(chat_id) == allowed
+
+def _paths():
+    return TYPING_PATH, STATUS_PATH, REPLIED_PATH
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--mana-synth":
         sys.stdout.buffer.write(_mana_wav(sys.stdin.read()))
-        return
+        return 0
     if len(sys.argv) < 3:
-        sys.exit(__doc__)
+        _emit({"ok": False, "error": "usage: <kind> <chat_id> [--for <id>] [--force-text] ..."})
+        return 2
     kind, chat_id = sys.argv[1], sys.argv[2]
+    if kind in ("photo", "video", "audio", "animation", "document"):
+        kind = "file"
+    args = list(sys.argv[3:])
+    for_id = None
+    force_text = False
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--for" and i + 1 < len(args):
+            for_id = args[i + 1]; i += 2
+        elif args[i] == "--force-text":
+            force_text = True; i += 1
+        else:
+            rest.append(args[i]); i += 1
+    args = rest
+    typing_path, status_path, replied_path = _paths()
+    # Allowlist first, explicit exact match (1.3.1): a truthy
+    # allow_chat_id / missing ALLOWED_USER_ID never opens the gate.
+    if not _allowed_chat(chat_id):
+        _emit({"ok": False, "error": "refusing: chat_id is not the allowlisted owner"})
+        return 2
+    if kind == "typing-stop":
+        try:
+            os.unlink(typing_path)
+        except OSError:
+            pass
+        _emit({"ok": True})
+        return 0
     if kind == "typing":
-        targs = sys.argv[3:]
-        t_for = None
-        if len(targs) >= 2 and targs[0] == "--for":
-            t_for, targs = targs[1], targs[2:]
-        if _for_replied(t_for):
-            _sweep_orphans(chat_id, t_for)
-            print(json.dumps({"ok": True, "stale": True, "for": t_for}))
-            return
-        seconds = min(900, int(targs[0])) if targs else 900
-        parent = os.path.dirname(os.path.abspath(TYPING_PATH))
+        if _for_replied(for_id):
+            _sweep_orphans(chat_id, for_id)
+            _emit({"ok": True, "stale": True, "for": for_id})
+            return 0
+        try:
+            seconds = int(args[0]) if args else 900
+        except ValueError:
+            _emit({"ok": False, "error": "typing seconds must be an integer"})
+            return 2
+        seconds = max(1, min(900, seconds))
+        parent = os.path.dirname(os.path.abspath(typing_path))
         os.makedirs(parent, exist_ok=True)
-        tmp = TYPING_PATH + ".tmp"
+        tmp = typing_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"chat_id": int(chat_id),
-                       "message_id": int(t_for) if str(t_for).isdigit() else None,
+                       "message_id": int(for_id) if str(for_id).isdigit() else None,
                        "expires": int(time.time()) + seconds}, f)
-        os.replace(tmp, TYPING_PATH)
+        os.replace(tmp, typing_path)
         ensure_refresher()
-        # One immediate pulse; refresher + listener watcher refresh
-        # it every 3s
-        # while TYPING_PATH exists and has not expired.
-        out = call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
-        print(json.dumps({"ok": out.get("ok"), "typing_seconds": seconds}))
-        return
-    if kind == "typing-stop":
-        disarm_typing()
-        print(json.dumps({"ok": True}))
-        return
-    if kind == "status":
-        if len(sys.argv) < 4:
-            sys.exit(__doc__)
-        sargs = sys.argv[3:]
-        s_for = None
-        if len(sargs) >= 2 and sargs[0] == "--for":
-            s_for, sargs = sargs[1], sargs[2:]
-        # Replied guard (1.2.3): a stale worker's status edit/recreate
-        # after the final reply must not resurrect status or typing.
-        _status_for = s_for
-        if _status_for is None:
-            try:
-                _status_for = json.load(open(STATUS_PATH)).get("for_message_id")
-            except Exception:
-                _status_for = None
-        if _for_replied(_status_for):
-            _sweep_orphans(chat_id, _status_for)
-            print(json.dumps({"ok": True, "stale": True, "for": _status_for}))
-            return
         try:
-            try:
-                info = json.load(open(STATUS_PATH))
-            except Exception:
-                info = None
-            if info is None:
-                # No live status (a file sent first deleted it and work
-                # continues): recreate a fresh status for --for, unless
-                # the final reply for that id already went out or a
-                # newer message was already answered (stale worker).
-                if s_for is not None:
-                    done, through = _replied_done(REPLIED_PATH)
-                    if _is_done(s_for, done, through) or through > (int(s_for) if str(s_for).isdigit() else 0) or (
-                            str(s_for).isdigit() and any(
-                                d.isdigit() and int(d) > int(s_for)
-                                for d in done)):
-                        print(json.dumps({"ok": True, "stale": True,
-                                          "for": s_for}))
-                        return
-                out = call("sendMessage",
-                           {"chat_id": chat_id,
-                            "text": " ".join(sargs)})
-                if out.get("ok"):
-                    parent = os.path.dirname(os.path.abspath(STATUS_PATH))
-                    os.makedirs(parent, exist_ok=True)
-                    tmp = STATUS_PATH + ".tmp"
-                    with open(tmp, "w") as f:
-                        json.dump(
-                            {"chat_id": int(chat_id),
-                             "status_message_id":
-                                 (out.get("result") or {}).get("message_id"),
-                             "for_message_id":
-                                 int(s_for) if str(s_for).isdigit()
-                                 else s_for}, f)
-                    os.replace(tmp, STATUS_PATH)
-                    renew_typing(chat_id, s_for)
-                print(json.dumps({"ok": out.get("ok"),
-                                  "recreated": True}))
-                return
-            if s_for is not None and str(
-                    info.get("for_message_id")) != str(s_for):
-                print(json.dumps({"ok": True, "stale": True,
-                                  "for": s_for}))
-                return
-            out = call("editMessageText",
-                       {"chat_id": chat_id,
-                        "message_id": info["status_message_id"],
-                        "text": " ".join(sargs)})
-            if out.get("ok") and _for_replied(s_for):
-                _sweep_orphans(chat_id, s_for)
-                print(json.dumps({"ok": True, "stale": True, "for": s_for}))
-                return
-            if out.get("ok"):
-                # Still working => keep "typing..." alive too. The edit
-                # itself clears the chat action in the Telegram client
-                # (observed 2026-12-24: editing the status made
-                # "typing..." vanish until the next 3s refresh), so
-                # re-pulse it immediately after the edit, not just
-                # extend the flag.
-                renew_typing(chat_id, s_for)
-                try:
-                    call("sendChatAction",
-                         {"chat_id": chat_id, "action": "typing"})
-                except Exception:
-                    pass
-            print(json.dumps({"ok": out.get("ok")}))
-        except Exception as e:
-            print(json.dumps({"ok": False, "error": str(e)[:120]}))
-        return
+            _tg("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        except Exception:
+            pass
+        _emit({"ok": True, "typing_seconds": seconds})
+        return 0
     if kind == "delete":
-        if len(sys.argv) < 4:
-            sys.exit(__doc__)
-        out = call("deleteMessage", {"chat_id": chat_id,
-                                     "message_id": sys.argv[3]})
-        print(json.dumps({"ok": out.get("ok")}))
-        return
-    if kind in ("photo","video","audio","animation","document"): kind="file"
-    args = sys.argv[3:]
-    for_id = None
-    if len(args) >= 2 and args[0] == "--for":
-        for_id, args = args[1], args[2:]
-    if not args:
-        sys.exit(__doc__)
-    # Exactly-once guard: serialize sends, refuse a second final reply for
-    # the same incoming message_id (duplicate wakes / parallel workers).
-    lock_f = open(REPLIED_PATH + ".lock", "a+")
-    fcntl.flock(lock_f, fcntl.LOCK_EX)
+        if not args or not str(args[0]).isdigit():
+            _emit({"ok": False, "error": "delete needs a numeric message_id"})
+            return 2
+        try:
+            out = _tg("deleteMessage", {"chat_id": chat_id, "message_id": args[0]})
+        except Exception as e:
+            _emit({"ok": False, "error": _safe_error(e)})
+            return 1
+        _emit({"ok": bool(out.get("ok"))})
+        return 0 if out.get("ok") else 1
+    if kind == "status":
+        text = " ".join(args).strip()
+        if not text:
+            _emit({"ok": False, "error": "status text is empty"})
+            return 2
+        if len(text) > MAX_TEXT_LEN:
+            _emit({"ok": False, "error": "status text over 4096 chars"})
+            return 2
+        status_for = for_id
+        if status_for is None:
+            try:
+                status_for = json.load(open(status_path)).get("for_message_id")
+            except Exception:
+                status_for = None
+        if _for_replied(status_for):
+            _sweep_orphans(chat_id, status_for)
+            _emit({"ok": True, "stale": True, "for": status_for})
+            return 0
+        if status_for is not None:
+            ok = _edit_live_status(chat_id, status_for, text)
+            # _edit_live_status returns False for stale/newer too;
+            # distinguish via replied/newer check for the caller.
+            _emit({"ok": bool(ok), "stale": not ok, "for": status_for})
+            return 0
+        try:
+            out = _tg("sendMessage", {"chat_id": chat_id, "text": text})
+        except Exception as e:
+            _emit({"ok": False, "error": _safe_error(e)})
+            return 1
+        if out.get("ok"):
+            parent = os.path.dirname(os.path.abspath(status_path))
+            os.makedirs(parent, exist_ok=True)
+            tmp = status_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"chat_id": int(chat_id),
+                           "status_message_id": (out.get("result") or {}).get("message_id"),
+                           "for_message_id": None}, f)
+            os.replace(tmp, status_path)
+        _emit({"ok": bool(out.get("ok")), "recreated": True})
+        return 0 if out.get("ok") else 1
+    # --- final reply: validate EVERYTHING before reserving --for ---
+    if kind not in ("text", "file", "voice"):
+        _emit({"ok": False, "error": f"unknown kind {kind!r}; nothing sent, --for not consumed"})
+        return 2
     if for_id is None:
-        # Refuse rather than infer: inference from STATUS_PATH
-        # misattributes a stale duplicate worker's late send to whatever
-        # newer message is live by then. The caller has the incoming
-        # message_id in its payload; make it say so explicitly.
-        print(json.dumps({
-            "ok": False,
-            "error": "missing --for: retry with --for <incoming "
-                     "message_id> (max id for a batch, <id>-file for an "
-                     "attachment, unique token for proactive messages). "
-                     "Nothing was sent."}))
-        sys.exit(2)
-    done, through = _replied_done(REPLIED_PATH)
+        _emit({"ok": False, "error": "missing --for <incoming message_id> (max id for a batch, <id>-file for an attachment, unique token for proactive); nothing sent"})
+        return 2
+    text = " ".join(args).strip() if kind in ("text", "voice") else ""
+    file_payload = None; file_name = None; file_method = None
+    file_field = None; file_ctype = None; caption = ""
+    if kind == "file":
+        if not args:
+            _emit({"ok": False, "error": "file path missing; nothing sent, --for not consumed"})
+            return 2
+        caption = " ".join(args[1:]).strip()
+        if not caption:
+            _emit({"ok": False, "error": "file requires a caption (one answer bubble); nothing sent, --for not consumed"})
+            return 2
+        if len(caption) > MAX_CAPTION_LEN:
+            _emit({"ok": False, "error": f"caption {len(caption)} chars over {MAX_CAPTION_LEN}; nothing sent, --for not consumed"})
+            return 2
+        try:
+            if not os.path.isfile(args[0]):
+                raise OSError("not a file")
+            size = os.path.getsize(args[0])
+            if size == 0 or size > MAX_SEND:
+                _emit({"ok": False, "error": f"file size {size} outside 1..{MAX_SEND}; nothing sent, --for not consumed"})
+                return 2
+            with open(args[0], "rb") as fh:
+                file_payload = fh.read()
+        except OSError as e:
+            _emit({"ok": False, "error": "file unreadable: " + _safe_error(e) + "; nothing sent, --for not consumed"})
+            return 2
+        if not file_payload:
+            _emit({"ok": False, "error": "file is empty; nothing sent, --for not consumed"})
+            return 2
+        file_name = _safe_filename(args[0])
+        ext = os.path.splitext(file_name)[1].lower()
+        file_method, file_field = MEDIA_METHODS.get(
+            ext, ("sendDocument", "document"))
+        file_ctype = ("audio/ogg" if ext in (".ogg", ".oga", ".opus")
+                      else mimetypes.guess_type(file_name)[0]
+                      or "application/octet-stream")
+    else:
+        if not text:
+            _emit({"ok": False, "error": "text is empty; nothing sent, --for not consumed"})
+            return 2
+        if kind == "text" and not force_text and _reply_wants_voice(for_id):
+            kind = "voice"
+        if force_text:
+            kind = "text"
+        if kind == "voice":
+            verr = _voice_length_error(text)
+            if verr:
+                _emit({"ok": False, "error": verr[0], "detail": verr[1],
+                       "for": for_id, "attempt_recorded": False})
+                return 2
+        elif len(text) > MAX_TEXT_LEN:
+            _emit({"ok": False, "error": f"text {len(text)} chars over {MAX_TEXT_LEN}; shorten/split is not possible in one bubble, resend shorter with same --for; nothing sent, --for not consumed"})
+            return 2
+    # Duplicate / attempt gate under lock (after validation).
+    parent = os.path.dirname(os.path.abspath(replied_path))
+    os.makedirs(parent, exist_ok=True)
+    lock_f = open(replied_path + ".lock", "a+")
+    fcntl.flock(lock_f, fcntl.LOCK_EX)
+    done, through = _replied_done(replied_path)
     if _is_done(for_id, done, through):
         _sweep_orphans(chat_id, for_id)
-        print(json.dumps({"ok": True, "duplicate": True, "for": for_id}))
-        return
-    _attempts=_read_attempts(REPLIED_PATH, for_id)
-    if _attempts and _attempts[-1].get("state") in ("sending","ambiguous","failed-terminal"):
+        _emit({"ok": True, "duplicate": True, "for": for_id})
+        return 0
+    attempts = _read_attempts(replied_path, for_id)
+    if attempts and attempts[-1].get("state") in (
+            "sending", "ambiguous", "failed-terminal"):
         _sweep_orphans(chat_id, for_id)
-        print(json.dumps({"ok": True, "duplicate": True, "locked_final": True, "for": for_id}))
-        return
-    if sum(1 for r in _attempts if r.get("state")=="failed") >= 3:
-        _record_attempt(REPLIED_PATH, for_id, "failed-terminal")
-        print(json.dumps({"ok": False, "locked_final": True, "for": for_id}))
-        return
-        return
-    if kind == "file" and not " ".join(args[1:]).strip():
-        # Caption rule enforced in code: file+caption is the one answer
-        # bubble; a captionless file forces a second text bubble.
-        # Refuse before touching typing/status; nothing is sent.
-        print(json.dumps({
-            "ok": False,
-            "error": "file requires a caption: file <chat_id> "
-                     "--for <id>-file <path> <caption...> — the "
-                     "file+caption is the one answer bubble. "
-                     "Nothing was sent."}))
-        sys.exit(2)
-    # A real reply is going out: typing stops now; live status is deleted
-    # after a successful send (below), only if it belongs to this reply.
-    if kind == "file" and os.path.getsize(args[0]) > MAX_SEND:
-        print(json.dumps({"ok":False,"error":"file over 50MB; nothing sent"})); sys.exit(2)
-    voice_path = None
-    _auto_voice = (kind == "text" and _reply_wants_voice(for_id))
-    if _auto_voice:
-        kind = "voice"
+        _emit({"ok": True, "duplicate": True, "locked_final": True,
+               "for": for_id})
+        return 0
+    if sum(1 for r in attempts if r.get("state") == "failed") >= 3:
+        _record_attempt(replied_path, for_id, "failed-terminal")
+        _emit({"ok": False, "locked_final": True, "for": for_id})
+        return 1
+    voice_bytes = None
     if kind == "voice":
+        notice_state = {}
         try:
-            import tempfile
-            fd, voice_path = tempfile.mkstemp(suffix=".ogg"); os.close(fd)
-            open(voice_path, "wb").write(synthesize_voice_with_retry(
-                " ".join(args),
-                synth=lambda _t: synthesize_voice(
-                    _t, on_fallback_notice=lambda: _edit_live_status(
-                        chat_id, for_id, VOICE_FALLBACK_STATUS)),
+            voice_bytes = synthesize_voice_with_retry(
+                text,
+                synth=lambda _t, notice_state=None: synthesize_voice(
+                    _t,
+                    on_fallback_notice=lambda msg: _edit_live_status(
+                        chat_id, for_id, msg),
+                    notice_state=notice_state),
                 on_first_failure=lambda: _edit_live_status(
-                    chat_id, for_id, VOICE_RETRY_STATUS)))
+                    chat_id, for_id, VOICE_RETRY_STATUS),
+                notice_state=notice_state)
+            if not voice_bytes:
+                raise RuntimeError("empty voice audio")
         except Exception:
-            # Second synthesis failure only: text fallback, same --for,
-            # exactly once; keep the full text as one bubble.
-            kind = "text"
-            args = [" ".join(args)]
-    _record_attempt(REPLIED_PATH, for_id, "sending")
+            kind = "text"  # second failure only; same --for, once
+            voice_bytes = None
+    # Reserve only now: request fully built/validated above.
+    _record_attempt(replied_path, for_id, "sending")
     try:
-        _tinfo = json.load(open(TYPING_PATH))
-        _tmid = _tinfo.get("message_id")
-        _fbase = str(for_id).removesuffix("-file")
-        if _tmid is None or str(_tmid) == _fbase or (
-                str(_tmid).isdigit() and _fbase.isdigit()
-                and int(_tmid) <= int(_fbase)):
-            disarm_typing()
+        tinfo = json.load(open(typing_path))
+        tmid = tinfo.get("message_id")
+        fbase = str(for_id).removesuffix("-file")
+        if tmid is None or str(tmid) == fbase or (
+                str(tmid).isdigit() and fbase.isdigit()
+                and int(tmid) <= int(fbase)):
+            os.unlink(typing_path)
     except Exception:
         pass
+    voice_fallback = False
     try:
-      if kind == "text":
-        out = call("sendMessage", {"chat_id": chat_id, "text": args[0], "reply_markup": json.dumps({"keyboard":[[{"text":"🏓 پینگ"},{"text":"📊 وضعیت"}],[{"text":"🪙 مصرف توکن ها"},{"text":"🛑 لغو"}]],"resize_keyboard":True,"is_persistent":True}, ensure_ascii=False)})
-      elif kind == "file":
-        path = args[0]
-        caption = " ".join(args[1:])
-        ext = os.path.splitext(path)[1].lower()
-        method, field = MEDIA_METHODS.get(ext, ("sendDocument", "document"))
-        out = call(method, {"chat_id": chat_id, "caption": caption}, {field: path})
-      elif kind == "voice":
-        out = call("sendVoice", {"chat_id": chat_id}, {"voice": voice_path})
-      else:
-        sys.exit("kind must be text, file, voice, typing, typing-stop, status or delete")
-    except SystemExit:
-        raise
+        if kind == "text":
+            out = _tg("sendMessage", {"chat_id": chat_id, "text": text,
+                                      "reply_markup": KEYBOARD_MARKUP})
+        elif kind == "file":
+            out = _tg_file(file_method,
+                           {"chat_id": chat_id, "caption": caption},
+                           file_field, file_name, file_ctype, file_payload)
+        else:
+            out = _tg_file("sendVoice", {"chat_id": chat_id}, "voice",
+                           "voice.ogg", "audio/ogg", voice_bytes)
+            if not out.get("ok"):
+                # Controlled text fallback, same --for, one bubble.
+                voice_fallback = True
+                out = _tg("sendMessage",
+                          {"chat_id": chat_id, "text": text,
+                           "reply_markup": KEYBOARD_MARKUP})
     except Exception as e:
-        _record_attempt(REPLIED_PATH, for_id, "ambiguous")
+        _record_attempt(replied_path, for_id, "ambiguous")
         _sweep_orphans(chat_id, for_id)
-        print(json.dumps({"ok": False, "ambiguous": True, "locked_final": True, "for": for_id, "error": str(e)[:120]}))
-        return
+        _emit({"ok": False, "ambiguous": True, "locked_final": True,
+               "for": for_id, "error": _safe_error(e)})
+        return 1
     if out.get("ok"):
-        with open(REPLIED_PATH, "a") as f:
+        with open(replied_path, "a") as f:
             f.write(json.dumps(
                 {"for": for_id, "ts": int(time.time()),
                  "sent_message_id": (out.get("result") or {}).get("message_id")}
             ) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        _record_attempt(REPLIED_PATH, for_id, "sent")
-        clear_status(chat_id, for_id)
-    if not out.get("ok"):
-        _fails=sum(1 for r in _read_attempts(REPLIED_PATH, for_id) if r.get("state")=="failed")+1
-        _record_attempt(REPLIED_PATH, for_id, "failed-terminal" if _fails>=3 else "failed")
-        if _fails>=3:
-            _sweep_orphans(chat_id, for_id)
-    print(json.dumps({"ok": out.get("ok"),
-                      "message_id": (out.get("result") or {}).get("message_id")}))
+            f.flush(); os.fsync(f.fileno())
+        _record_attempt(replied_path, for_id, "sent")
+        _sweep_orphans(chat_id, for_id)
+        _emit({"ok": True,
+               "message_id": (out.get("result") or {}).get("message_id"),
+               **({"voice_fallback_text": True} if voice_fallback else {})})
+        return 0
+    fails = sum(1 for r in _read_attempts(replied_path, for_id)
+                if r.get("state") == "failed") + 1
+    _record_attempt(replied_path, for_id,
+                    "failed-terminal" if fails >= 3 else "failed")
+    if fails >= 3:
+        _sweep_orphans(chat_id, for_id)
+    _emit({"ok": False, "for": for_id,
+           "error": _safe_error(out.get("description") or "send failed")})
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
