@@ -128,6 +128,7 @@ VOICE_MAX_SENTENCES = 3
 VOICE_QUOTA_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_NEUTRAL_STATUS = "⏳ صدای جمینی الان در دسترس نیست؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_GANJI_STATUS = "⏳ صدای پشتیبان مانا هم نشد؛ با صدای پشتیبان گنجی جواب می‌دهم…"
+VOICE_GANJI_MALE_STATUS = "⏳ صدای جمینی در دسترس نیست؛ با صدای پشتیبان مردانه گنجی جواب می‌دهم…"
 
 def _safe_error(e, limit=120):
     """Redacted, surrogate-free error text for stdout (1.3.1)."""
@@ -639,13 +640,49 @@ _GEMINI_STYLES = {
 }
 _GEMINI_STYLE = _GEMINI_STYLES["aoede-female"]
 
+def _bridge_config_value(key):
+    """Read one non-secret voice key from config.env (1.8.1).
+
+    The hook sources config.env, but a send invoked without that env
+    used to fall back to the female Aoede default on a male (Puck)
+    install. Env wins; config.env beside the script / in BRIDGE_DIR
+    is the persisted choice. Only voice/style keys are read."""
+    if key not in ("BRIDGE_GEMINI_VOICE", "BRIDGE_GEMINI_STYLE"):
+        return ""
+    cands = []
+    bd = os.environ.get("BRIDGE_DIR", "").strip()
+    if bd:
+        cands.append(os.path.join(bd, "config.env"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands += [os.path.join(here, "config.env"),
+              os.path.join(here, "..", "config.env")]
+    for cand in cands:
+        try:
+            for line in open(cand, encoding="utf-8", errors="replace"):
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if line.startswith(key + "="):
+                    return line[len(key) + 1:].strip().strip('"').strip("'")
+        except Exception:
+            continue
+    return ""
+
+def _gemini_voice():
+    return (os.environ.get("BRIDGE_GEMINI_VOICE", "").strip()
+            or _bridge_config_value("BRIDGE_GEMINI_VOICE") or "Aoede")
+
+def _voice_is_male():
+    return _gemini_voice().strip().lower() == "puck"
+
+
 def _gemini_style(voice=None):
-    raw = (os.environ.get("BRIDGE_GEMINI_STYLE") or "").strip()
+    raw = (os.environ.get("BRIDGE_GEMINI_STYLE") or _bridge_config_value("BRIDGE_GEMINI_STYLE") or "").strip()
     if raw:
         if raw in _GEMINI_STYLES:
             return _GEMINI_STYLES[raw]
         return raw.rstrip() + "\nفقط متن زیر را بخون:\n"
-    v = (voice or os.environ.get("BRIDGE_GEMINI_VOICE", "Aoede") or "").strip()
+    v = (voice or _gemini_voice() or "").strip()
     if v.lower() == "puck":
         return _GEMINI_STYLES["puck-dashmashti"]
     if v.lower() == "leda":
@@ -740,7 +777,7 @@ def _gemini_wav(text, conn):
         _sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
     from dynamic_credentials import add_surrogate_to_request, read_json_response
     model = os.environ.get("BRIDGE_GEMINI_MODEL", "gemini-3.1-flash-tts-preview")
-    voice = os.environ.get("BRIDGE_GEMINI_VOICE", "Aoede")
+    voice = _gemini_voice()
     payload = {"contents": [{"parts": [{"text": _gemini_style(voice) + _spoken_text(text)}]}],
         "generationConfig": {"responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}}
@@ -844,10 +881,15 @@ def synthesize_voice(text, on_fallback_notice=None, notice_state=None):
         if wav is not None:
             return _wav_to_ogg(wav)  # outside loop: no key burn
         if conns and failures and all(f == "quota" for f in failures):
-            _notice("gemini", VOICE_QUOTA_STATUS)
+            _notice("gemini", VOICE_GANJI_MALE_STATUS if _voice_is_male() else VOICE_QUOTA_STATUS)
         elif conns:
-            _notice("gemini", VOICE_NEUTRAL_STATUS)
+            _notice("gemini", VOICE_GANJI_MALE_STATUS if _voice_is_male() else VOICE_NEUTRAL_STATUS)
         engine = "mana"
+    if engine == "mana" and _voice_is_male():
+        # Mana is a female voice; a male (Puck) install must never
+        # fall back to it (1.8.1). Ganji (male) is the fallback.
+        _notice("ganji", VOICE_GANJI_MALE_STATUS)
+        engine = "ganji"
     if engine == "mana":
         try:
             return _wav_to_ogg(_mana_wav(_spoken_text(text)))
@@ -1447,9 +1489,8 @@ def main():
             out = _tg("sendMessage", {"chat_id": chat_id, "text": text,
                                       "reply_markup": buttons_markup or KEYBOARD_MARKUP})
         elif kind == "file":
-            _fields = {"chat_id": chat_id}
-            if buttons_markup:
-                _fields["reply_markup"] = buttons_markup
+            _fields = {"chat_id": chat_id,
+                       "reply_markup": buttons_markup or KEYBOARD_MARKUP}
             if file_method != "sendVoice":
                 _fields["caption"] = caption
             out = _tg_file(file_method, _fields,
@@ -1457,7 +1498,7 @@ def main():
         else:
             out = _tg_file("sendVoice",
                            {"chat_id": chat_id,
-                            **({"reply_markup": buttons_markup} if buttons_markup else {})},
+                            "reply_markup": buttons_markup or KEYBOARD_MARKUP},
                            "voice",
                            "voice.ogg", "audio/ogg", voice_bytes)
             if not out.get("ok"):

@@ -1302,6 +1302,7 @@ def handle_reaction(rx, st=None, update_id=None):
     user=rx.get("user") or {}; chat=rx.get("chat") or {}
     allowed=None
     if isinstance(st,dict) and st.get("allowed_user_id"): allowed=st.get("allowed_user_id")
+    if allowed is None: allowed=ALLOWED or None
     if allowed is None or str(user.get("id"))!=str(allowed): return False
     if str(chat.get("id"))!=str(user.get("id")) or chat.get("type") not in (None,"private"):
         return False
@@ -1328,8 +1329,8 @@ def handle_callback(cb, st=None, update_id=None):
     allowed = None
     if isinstance(st, dict) and st.get("allowed_user_id"):
         allowed = st.get("allowed_user_id")
-    elif not False:
-        allowed = ALLOWED
+    else:
+        allowed = ALLOWED or None
     if allowed is None or str(uid) != str(allowed):
         return False
     if str(chat.get("id")) != str(uid) or chat.get("type") not in (None, "private"):
