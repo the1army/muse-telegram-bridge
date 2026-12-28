@@ -459,17 +459,146 @@ def _mana_wav(text):
         w.writeframes((wav * 32767).astype(_np.int16).tobytes())
     return buf.getvalue()
 
-def synthesize_voice(text):
-    """Persian TTS -> ogg/opus. Default: Mana female (tiny-ava, local/free).
-    Male option: BRIDGE_TTS_ENGINE=edge (fa-IR-FaridNeural colloquial
-    -5%/-2Hz; BRIDGE_TTS_VOICE overrides). Offline fallback: Piper Ganji
-    (BRIDGE_TTS_ENGINE=piper forces it). Raises on total failure; caller
-    then falls back to a text reply (nothing sent yet)."""
+
+VOICE_FALLBACK_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای پشتیبان مانا جواب می‌دهم…"
+_GEMINI_STYLE = ("این متن را به فارسی روان و خودمونی، گرم و احساسی و طبیعی بخون؛ "
+    "احساس متن (شادی و خنده، غم، عشق و محبت، نگرانی، شیطنت، خستگی، هیجان یا آرامش) "
+    "رو توی لحنت نشون بده و رباتی و کتابی نخون. فقط متن زیر را بخون:\n")
+
+def _spoken_text(text):
+    """Lexical fixes proven 2026-12-28: ویس/متن mispronounced by all engines."""
+    import re as _re
+    s = text
+    s = _re.sub(r"ویس‌?ت", "پیام صوتیت", s)
+    s = _re.sub(r"\bویس\b", "پیام صوتی", s)
+    s = _re.sub(r"\bمتنیه\b", "نوشتاریه", s)
+    s = _re.sub(r"\bمتنی\b", "نوشتاری", s)
+    s = _re.sub(r"\bمتن\b", "نوشته", s)
+    return s
+
+def _gemini_connectors():
+    raw = os.environ.get("BRIDGE_GEMINI_CONNECTORS",
+        "custom.gemini-tts,custom.gemini-tts-2,custom.gemini-tts-3")
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+def _gemini_quota_path():
+    return os.path.join(HERE, "state", "tts", "gemini-quota.json")
+
+def _gemini_exhausted(conn):
+    import datetime as _dt
+    try:
+        data = json.load(open(_gemini_quota_path()))
+    except Exception:
+        return False
+    return data.get(conn) == _dt.date.today().isoformat()
+
+def _gemini_mark_exhausted(conn):
+    import datetime as _dt
+    path = _gemini_quota_path()
+    try:
+        data = json.load(open(path))
+    except Exception:
+        data = {}
+    data[conn] = _dt.date.today().isoformat()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+def _gemini_wav(text, conn):
+    """Gemini Aoede female (1.3.0) via a Secure-Vault connector surrogate.
+    The key never appears in code/env/log; dynamic_credentials attaches an
+    hsurr: surrogate swapped only for generativelanguage.googleapis.com."""
+    import base64 as _b64, sys as _sys
+    if "/opt/muse/skills/custom-connector-setup/bin" not in _sys.path:
+        _sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+    from dynamic_credentials import add_surrogate_to_request, read_json_response
+    model = os.environ.get("BRIDGE_GEMINI_MODEL", "gemini-3.1-flash-tts-preview")
+    voice = os.environ.get("BRIDGE_GEMINI_VOICE", "Aoede")
+    payload = {"contents": [{"parts": [{"text": _GEMINI_STYLE + _spoken_text(text)}]}],
+        "generationConfig": {"responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    add_surrogate_to_request(req, conn, allowed_hosts=["generativelanguage.googleapis.com"])
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a):
+            raise RuntimeError("redirect refused")
+    try:
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=120) as r:
+            data = read_json_response(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            _gemini_mark_exhausted(conn)
+        raise RuntimeError(f"gemini {conn} HTTP {e.code}")
+    parts = data["candidates"][0]["content"]["parts"]
+    inline = next(p.get("inlineData") or p.get("inline_data") for p in parts
+                  if p.get("inlineData") or p.get("inline_data"))
+    mime = inline.get("mimeType") or inline.get("mime_type") or ""
+    pcm = _b64.b64decode(inline["data"])
+    if mime.startswith("audio/wav") or pcm[:4] == b"RIFF":
+        return pcm
+    rate = 24000
+    for tok in mime.replace(";", " ").split():
+        if tok.startswith("rate="):
+            try: rate = int(tok[5:])
+            except Exception: pass
+    import io, wave as _wave
+    buf = io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+def _wav_to_ogg(wav_bytes):
     import shutil as _sh, tempfile as _tf
-    engine = os.environ.get("BRIDGE_TTS_ENGINE", "mana")
+    if not _sh.which("ffmpeg"):
+        raise RuntimeError("ffmpeg required for ogg/opus voice")
+    with _tf.TemporaryDirectory() as _td:
+        _wav = os.path.join(_td, "v.wav"); _ogg = os.path.join(_td, "v.ogg")
+        open(_wav, "wb").write(wav_bytes)
+        _r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", _wav,
+            "-codec:a", "libopus", "-b:a", "32k", _ogg],
+            capture_output=True, timeout=60)
+        if _r.returncode == 0 and os.path.isfile(_ogg) and os.path.getsize(_ogg) > 0:
+            return open(_ogg, "rb").read()
+    raise RuntimeError("ffmpeg ogg conversion failed")
+
+def synthesize_voice(text, on_fallback_notice=None):
+    """Persian TTS -> ogg/opus. Default (1.3.0): Gemini Aoede female,
+    emotional colloquial style, rotating up to 3 Secure-Vault keys
+    (BRIDGE_GEMINI_CONNECTORS); a 429 marks that key exhausted for today
+    and the next key is tried. When every Gemini key fails/is exhausted,
+    on_fallback_notice() runs BEFORE the Mana female local fallback so
+    the bot warns in its status bubble first; Piper Ganji is last.
+    BRIDGE_TTS_ENGINE=mana|edge|piper forces an engine (edge = Farid
+    male). Raises on total failure; caller then retries once (1.2.6)
+    and only then falls back to text."""
+    import shutil as _sh, tempfile as _tf
+    engine = os.environ.get("BRIDGE_TTS_ENGINE", "gemini")
+    if engine == "gemini":
+        for _conn in _gemini_connectors():
+            if _gemini_exhausted(_conn):
+                continue
+            try:
+                return _wav_to_ogg(_gemini_wav(text, _conn))
+            except Exception:
+                continue  # next key; 429 already marked exhausted today
+        # All Gemini keys failed/exhausted: warn BEFORE backup voice.
+        if on_fallback_notice is not None:
+            try:
+                on_fallback_notice()
+            except Exception:
+                pass
+        engine = "mana"
     if engine == "mana":
         try:
-            wav_bytes = _mana_wav(text)
+            wav_bytes = _mana_wav(_spoken_text(text))
             if _sh.which("ffmpeg"):
                 with _tf.TemporaryDirectory() as _td:
                     _wav = os.path.join(_td, "v.wav"); _ogg = os.path.join(_td, "v.ogg")
@@ -797,6 +926,9 @@ def main():
             fd, voice_path = tempfile.mkstemp(suffix=".ogg"); os.close(fd)
             open(voice_path, "wb").write(synthesize_voice_with_retry(
                 " ".join(args),
+                synth=lambda _t: synthesize_voice(
+                    _t, on_fallback_notice=lambda: _edit_live_status(
+                        chat_id, for_id, VOICE_FALLBACK_STATUS)),
                 on_first_failure=lambda: _edit_live_status(
                     chat_id, for_id, VOICE_RETRY_STATUS)))
         except Exception:
