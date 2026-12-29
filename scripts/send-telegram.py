@@ -757,23 +757,47 @@ def _quota_read():
 def _gemini_exhausted(conn):
     rec = _quota_read().get(conn)
     if isinstance(rec, dict):
+        if rec.get("until"):
+            return time.time() < float(rec["until"])
         return rec.get("date") == _quota_today()
     return rec == _quota_today()
 
-def _gemini_mark_exhausted(conn, reason="quota"):
+def _gemini_mark_exhausted(conn, reason="quota", cooldown=None):
     path = _gemini_quota_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path + ".lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = _quota_read()
-            data[conn] = {"date": _quota_today(), "reason": reason}
+            rec = {"date": _quota_today(), "reason": reason}
+            if cooldown:
+                # Transient 429 (per-minute limit): short cooldown only,
+                # never a whole-day ban (proven 2026-12-29: all three
+                # keys answered 200 minutes after a 429 day-mark).
+                rec["until"] = time.time() + max(30, min(100000, cooldown))
+            data[conn] = rec
             tmp = path + ".tmp." + str(os.getpid())
             with open(tmp, "w") as f:
                 json.dump(data, f)
             os.replace(tmp, path)
     except Exception:
         pass
+
+def _gemini_429_cooldown(body):
+    """None = daily quota (day mark); seconds = transient limit."""
+    low = (body or "").lower()
+    # Google states the real reset (daily free tier: 10/day/key,
+    # retryDelay to midnight Pacific ~11:30 Tehran) - honour it
+    # instead of banning the key until Tehran midnight.
+    m = re.search(r'"retrydelay":\s*"([0-9.]+)s"', low)
+    if m:
+        return float(m.group(1)) + 5
+    m = re.search(r"retry in ([0-9.]+)s", low)
+    if m:
+        return float(m.group(1)) + 5
+    if "perday" in low or "per day" in low or "daily" in low:
+        return None
+    return 120
 
 def _gemini_wav(text, conn):
     """Gemini Aoede female (1.3.0) via a Secure-Vault connector surrogate.
@@ -800,7 +824,12 @@ def _gemini_wav(text, conn):
             data = read_json_response(r)
     except urllib.error.HTTPError as e:
         if e.code == 429:
-            _gemini_mark_exhausted(conn, "quota")
+            try:
+                _body = e.read().decode(errors="replace")[:4000]
+            except Exception:
+                _body = ""
+            _gemini_mark_exhausted(conn, "quota",
+                                   cooldown=_gemini_429_cooldown(_body))
         elif e.code in (400, 401, 403):
             _gemini_mark_exhausted(conn, "bad_key")
         raise _GeminiError(conn, e.code)
