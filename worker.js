@@ -21,8 +21,9 @@ const MAX_FILE = 20 * 1024 * 1024;
 // the webhook and Telegram delivers the held update + status.
 // AWAKE_WINDOW must stay below SLEEP_AFTER, otherwise a webhook message
 // arriving right after arming would suppress its own wake email.
-const AWAKE_WINDOW = 45; // heartbeat this recent => awake/transitioning: no wake email
-const SLEEP_AFTER = 60; // no heartbeat this long => asleep: cron restores webhook
+const LEASE_TTL = 35; // heartbeat lease: 10s beats, 2 missed + 5s margin
+const AWAKE_WINDOW = LEASE_TTL; // aligned: wake email suppressed only inside lease
+const SLEEP_AFTER = LEASE_TTL; // aligned: alarm arms webhook at lease expiry
 
 // Schema bootstrap is memoized per isolate: it used to run the CREATE TABLE
 // IF NOT EXISTS statements and the ALTER migration on every request and
@@ -196,7 +197,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.4";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.5";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -590,6 +591,7 @@ async function armWebhookExact(env, origin, opts = {}) {
     allowed_updates: ["message", "callback_query", "message_reaction"], drop_pending_updates: false,
   });
   if (!out.ok) return `fail:${safeErr(out.description || "setWebhook", "setWebhook")}`;
+  try { if ((await getMeta(env, "webhook_armed")) !== "1") await setMeta(env, "webhook_armed", "1"); } catch (e) {}
   // Menu ensure is 5 extra Telegram calls; running it every asleep
   // cron tick (~10k calls/day) is needless rate-limit exposure.
   // Ensure only on webhook drift, forced /setup, or hourly (1.5.4);
@@ -606,8 +608,10 @@ async function armWebhookExact(env, origin, opts = {}) {
 async function handleLocalCommand(env, msg, cmd) {
   const now = Math.floor(Date.now() / 1000);
   const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
-  const age = poll ? now - Number(poll.v) : null;
-  const awake = !!(poll && age < AWAKE_WINDOW);
+  const wd = await watchdogStatus(env);
+  const age = wd && wd.last_beat ? Math.max(0, Math.floor((Date.now() - wd.last_beat) / 1000))
+    : (poll ? now - Number(poll.v) : null);
+  const awake = age !== null && age < AWAKE_WINDOW;
   const ageText = age === null ? "نامشخص" : `${age} ثانیه`;
   let reply;
   if (cmd === "/ping") {
@@ -808,6 +812,14 @@ async function pulseWatchdog(env) {
     return r && r.ok ? "alarm-set" : "alarm-fail";
   } catch (e) { return "alarm-fail"; }
 }
+async function watchdogStatus(env) {
+  if (!env.WATCHDOG) return null;
+  try {
+    const stub = env.WATCHDOG.get(env.WATCHDOG.idFromName("watchdog"));
+    const r = await stub.fetch("https://watchdog/status");
+    return r && r.ok ? await r.json() : null;
+  } catch (e) { return null; }
+}
 
 export default {
   async fetch(req, env, ctx) {
@@ -882,6 +894,7 @@ export default {
                   allowed_user_id: !!env.ALLOWED_USER_ID, worker_url: !!env.WORKER_URL,
                   wake_email: !!env.WAKE_EMAIL, from_email: !!env.FROM_EMAIL },
         last_poll_age_secs: heartbeatAge,
+        watchdog_last_beat_age_secs: await (async () => { const wd = await watchdogStatus(env); return wd && wd.last_beat ? Math.max(0, Math.floor((Date.now() - wd.last_beat) / 1000)) : null; })(),
         commands: await (async () => { try {
           const g = await tg(env, "getMyCommands",
             { scope: { type: "all_private_chats" } });
@@ -901,7 +914,8 @@ export default {
       const claimedMax = body && Number.isInteger(body.unanswered_claimed_max_id)
         ? Math.max(0, body.unanswered_claimed_max_id) : null;
       const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
-      if (!poll || now - Number(poll.v) >= 15)
+      const prevAge = poll ? now - Number(poll.v) : null;
+      if (!poll || now - Number(poll.v) >= 5)
         await env.DB.prepare(
           "INSERT INTO meta(k,v) VALUES('last_poll',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
         ).bind(String(now)).run();
@@ -926,8 +940,19 @@ export default {
       const tombstone = body && Number.isInteger(body.cancel_before_message_id)
         ? await setCancelBeforeMessageId(env, body.cancel_before_message_id)
         : await cancelBeforeMessageId(env);
+      // Return from sleep: reclaim Telegram immediately on the first
+      // heartbeat (not at the next cron tick / 409), only on transition
+      // or when the armed flag says the webhook is ours to delete.
+      let reclaim = null;
+      try {
+        if (prevAge === null || prevAge >= LEASE_TTL || (await getMeta(env, "webhook_armed")) === "1") {
+          const del = await tg(env, "deleteWebhook", { drop_pending_updates: false });
+          reclaim = del && del.ok ? "deleted" : "delete-failed";
+          if (del && del.ok) await setMeta(env, "webhook_armed", "0").catch(() => {});
+        }
+      } catch (e) { reclaim = "delete-failed"; }
       if (ctx && ctx.waitUntil) ctx.waitUntil(pulseWatchdog(env));
-      return Response.json({ ok: true, awake: true, unanswered_claimed: unanswered, cancel_requested: (await cancelGeneration(env)) > 0, cancel_generation: await cancelGeneration(env), cancel_before_message_id: tombstone });
+      return Response.json({ ok: true, awake: true, reclaim, unanswered_claimed: unanswered, cancel_requested: (await cancelGeneration(env)) > 0, cancel_generation: await cancelGeneration(env), cancel_before_message_id: tombstone });
     }
 
     if (url.pathname === "/cancel-ack" && req.method === "POST") {
@@ -1272,19 +1297,26 @@ async function watchdogTick(env, ctx, source) {
     const poll = await env.DB.prepare("SELECT v FROM meta WHERE k='last_poll'").first();
     const heartbeatAge = poll ? now - Number(poll.v) : null;
     const asleep = heartbeatAge === null || heartbeatAge >= SLEEP_AFTER;
+    // Single armer: with the DO binding, only the alarm arms/reclaims;
+    // cron is a failure fallback (arms only at lease+60 if alarm died)
+    // and otherwise just does claimed-wake/typing/cleanup bookkeeping.
+    const cronFallbackOnly = source === "cron" && !!env.WATCHDOG;
     let arm = asleep ? "pending" : "awake-no-arm";
-    if (!asleep && heartbeatAge !== null && heartbeatAge < AWAKE_WINDOW) {
+    if (cronFallbackOnly && asleep && heartbeatAge !== null && heartbeatAge < LEASE_TTL + 60)
+      arm = "alarm-owns-arm";
+    if (!cronFallbackOnly && !asleep && heartbeatAge !== null && heartbeatAge < AWAKE_WINDOW) {
       // Awake reclaim: a webhook armed during a transition must not
       // keep stealing updates from the polling listener (409 loop).
       try {
         const info = await tg(env, "getWebhookInfo", {});
         if (webhookExact(info, env)) {
           const del = await tg(env, "deleteWebhook", { drop_pending_updates: false });
+          if (del && del.ok) await setMeta(env, "webhook_armed", "0").catch(() => {});
           arm = del && del.ok ? "awake-reclaimed" : `fail:${safeErr(del && del.description, "deleteWebhook")}`;
         }
       } catch (e) { arm = `fail:${safeErr(e, "reclaim")}`; }
     }
-    if (asleep) {
+    if (asleep && arm === "pending") {
       // Arm-failure backoff + alert state: repeated setWebhook failures
       // back off 1/2/4/8/15min instead of hammering every tick; the
       // failure stays visible in auth health (arm_state/alert).
@@ -1417,7 +1449,12 @@ async function watchdogTick(env, ctx, source) {
 
 export class WatchdogAlarm {
   constructor(state, env) { this.state = state; this.env = env; }
-  async fetch() {
+  async fetch(req) {
+    if (req && new URL(req.url).pathname === "/status") {
+      const last = Number(await this.state.storage.get("last_beat")) || 0;
+      return Response.json({ ok: true, last_beat: last || null,
+        alarm_at: last ? last + LEASE_TTL * 1000 : null });
+    }
     const now = Date.now();
     await this.state.storage.put("last_beat", now);
     await this.state.storage.setAlarm(now + SLEEP_AFTER * 1000);
