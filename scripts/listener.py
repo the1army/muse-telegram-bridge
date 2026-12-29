@@ -712,7 +712,7 @@ def unanswered_claimed_max_id():
 
 def heartbeat_watcher():
     """Prove to the bridge Worker that Muse is awake, from the listener
-    itself every 20s. Do NOT rely only on a periodic hook/cron heartbeat:
+    itself every 10s. Do NOT rely only on a periodic hook/cron heartbeat:
     if that polling pauses >60s during a long agent turn, the Worker's
     watchdog wrongly re-arms the webhook mid-conversation and status
     messages claim Muse was asleep while she was talking. Listener
@@ -725,7 +725,7 @@ def heartbeat_watcher():
         try:
             # Only a healthy poller proves "awake". If getUpdates has not
             # succeeded for 45s (stuck conflict, dead network), stop
-            # heartbeating so the bridge watchdog (SLEEP_AFTER=60s) can
+            # heartbeating so the bridge watchdog (SLEEP_AFTER=35s) can
             # arm the webhook and the sleep path takes over instead of
             # messages vanishing into a queue nobody wakes for. The 45s
             # gate stays above one 25s long poll, so a healthy idle poll
@@ -738,10 +738,10 @@ def heartbeat_watcher():
                     headers={"Authorization": f"Bearer {secret}",
                              "Content-Type": "application/json",
                              "User-Agent": "Mozilla/5.0"})
-                urllib.request.urlopen(req, timeout=10).read()
+                urllib.request.urlopen(req, timeout=5).read()
         except Exception:
             pass
-        time.sleep(20)
+        time.sleep(10)
 
 
 def reclaim_from_webhook():
