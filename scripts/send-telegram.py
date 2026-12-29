@@ -125,6 +125,8 @@ MAX_TEXT_LEN = 4096
 MAX_CAPTION_LEN = 1024
 VOICE_MAX_CHARS = 300
 VOICE_MAX_SENTENCES = 3
+LONG_VOICE_INTRO = ("جوابش طولانیه و نمی‌خوام خسته‌کننده بشه، "
+                    "برای همین کاملش رو نوشتاری برات می‌فرستم.")
 VOICE_QUOTA_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_NEUTRAL_STATUS = "⏳ صدای جمینی الان در دسترس نیست؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_GANJI_STATUS = "⏳ صدای پشتیبان مانا هم نشد؛ با صدای پشتیبان گنجی جواب می‌دهم…"
@@ -178,8 +180,9 @@ def _voice_length_error(text):
         return ("voice_too_long",
                 f"voice is {len(t)} chars / {len(sentences)} sentences; "
                 f"max {VOICE_MAX_CHARS} chars / {VOICE_MAX_SENTENCES} "
-                "sentences. Resend shorter with the same --for, or "
-                "--force-text for a long written answer")
+                "sentences. PREFER resending a shorter spoken answer "
+                "with the same --for (voice in = voice out); use "
+                "--force-text only when a list/link/table is essential")
     return None
 
 class _GeminiError(RuntimeError):
@@ -1404,6 +1407,7 @@ def main():
     text = " ".join(args).strip() if kind in ("text", "voice") else ""
     file_payload = None; file_name = None; file_method = None
     file_field = None; file_ctype = None; caption = ""
+    long_voice_intro = False
     if kind == "file":
         if not args:
             _emit({"ok": False, "error": "file path missing; nothing sent, --for not consumed"})
@@ -1452,9 +1456,14 @@ def main():
             kind = "voice"
         if force_text:
             kind = "text"
-        if kind == "voice":
+        if kind == "voice" or (force_text and _reply_wants_voice(for_id)):
             verr = _voice_length_error(text)
-            if verr:
+            if verr and verr[0] in ("voice_too_long", "voice_unspeakable"):
+                # 1.9.6: long answer to a voice message: short spoken
+                # intro first, then the full text (owner request).
+                long_voice_intro = True
+                kind = "text"
+            elif verr and kind == "voice":
                 _emit({"ok": False, "error": verr[0], "detail": verr[1],
                        "for": for_id, "attempt_recorded": False})
                 return 2
@@ -1483,6 +1492,9 @@ def main():
         _emit({"ok": False, "locked_final": True, "for": for_id})
         return 1
     voice_bytes = None
+    intro_bytes = None
+    intro_message_id = None
+    synth_error = None
     if kind == "voice":
         notice_state = {}
         try:
@@ -1498,9 +1510,29 @@ def main():
                 notice_state=notice_state)
             if not voice_bytes:
                 raise RuntimeError("empty voice audio")
-        except Exception:
+        except Exception as _synth_e:
+            synth_error = type(_synth_e).__name__
             kind = "text"  # second failure only; same --for, once
             voice_bytes = None
+        _wait_fallback_notice(notice_state)
+    if long_voice_intro:
+        notice_state = {}
+        try:
+            intro_bytes = synthesize_voice_with_retry(
+                LONG_VOICE_INTRO,
+                synth=lambda _t, notice_state=None: synthesize_voice(
+                    _t,
+                    on_fallback_notice=lambda msg: _edit_live_status(
+                        chat_id, for_id, msg),
+                    notice_state=notice_state),
+                on_first_failure=lambda: _edit_live_status(
+                    chat_id, for_id, VOICE_RETRY_STATUS),
+                notice_state=notice_state)
+            if not intro_bytes:
+                raise RuntimeError("empty intro voice audio")
+        except Exception as _intro_e:
+            synth_error = type(_intro_e).__name__
+            intro_bytes = None  # text still goes, exactly once
         _wait_fallback_notice(notice_state)
     # Reserve only now: request fully built/validated above.
     _record_attempt(replied_path, for_id, "sending")
@@ -1523,6 +1555,15 @@ def main():
     voice_fallback = False
     try:
         if kind == "text":
+            if intro_bytes:
+                _intro_out = _tg_file(
+                    "sendVoice",
+                    {"chat_id": chat_id,
+                     "reply_markup": buttons_markup or KEYBOARD_MARKUP},
+                    "voice", "voice.ogg", "audio/ogg", intro_bytes)
+                if _intro_out.get("ok"):
+                    intro_message_id = (_intro_out.get("result") or {}).get(
+                        "message_id")
             out = _tg("sendMessage", {"chat_id": chat_id, "text": text,
                                       "reply_markup": buttons_markup or KEYBOARD_MARKUP})
         elif kind == "file":
@@ -1554,7 +1595,13 @@ def main():
         with open(replied_path, "a") as f:
             f.write(json.dumps(
                 {"for": for_id, "ts": int(time.time()),
-                 "sent_message_id": (out.get("result") or {}).get("message_id")}
+                 "sent_message_id": (out.get("result") or {}).get("message_id"),
+                 "kind_sent": ("text" if voice_fallback else kind),
+                 "force_text": bool(force_text),
+                 "synth_error": synth_error,
+                 "text_len": len(text or ""),
+                 "long_voice_intro": bool(long_voice_intro),
+                 "intro_message_id": intro_message_id}
             ) + "\n")
             f.flush(); os.fsync(f.fileno())
         _record_attempt(replied_path, for_id, "sent")
