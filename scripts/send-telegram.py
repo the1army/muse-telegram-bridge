@@ -727,7 +727,7 @@ _GEMINI_STYLE_COMMON = (
     "باشد و هیچ لهجه خارجی، عربی یا انگلیسی نداشته باش. احساس متن ــ شادی "
     "و خنده، غم، عشق و محبت، نگرانی، شیطنت، خستگی، هیجان یا آرامش ــ را "
     "در لحن و مکث‌ها نشان بده. واژه «چَشم» را خودمونی تهرانی با فتحه روی "
-    "چ بخون، نه «چِشم» کتابی. فقط متن زیر را بخون:\n")
+    "چ بخون، نه «چِشم» کتابی. ")
 # Configurable synthesis style (1.7.0): BRIDGE_GEMINI_STYLE selects a preset
 # (aoede-female / leda-young-female / puck-dashmashti / neutral) or carries a
 # custom style instruction. Unset = preset follows BRIDGE_GEMINI_VOICE, so
@@ -783,29 +783,32 @@ def _voice_is_male():
 
 
 def _gemini_style(voice=None, extra=None):
+    """Synthesis instruction only (1.9.10): the whole block is a
+    do-not-read director's note; the transcript follows the final
+    marker. Before 1.9.10 the requested-tone block was appended
+    AFTER "فقط متن زیر را بخون" so Gemini read «دستور لحن خاص
+    کاربر…» aloud at the start of the voice."""
     raw = (os.environ.get("BRIDGE_GEMINI_STYLE") or _bridge_config_value("BRIDGE_GEMINI_STYLE") or "").strip()
     if raw:
-        base = (_GEMINI_STYLES[raw] if raw in _GEMINI_STYLES
-                else raw.rstrip() + "\nفقط متن زیر را بخون:\n")
-        if extra:
-            base += ("دستور لحن خاص کاربر برای همین ویس، مقدم بر سبک "
-                     f"پیش‌فرض: {extra}. دقیقاً با همین لحن بخون و "
-                     "عادی حرف نزن.\nفقط متن زیر را با همین لحن بخون:\n")
-        return base
-    v = (voice or _gemini_voice() or "").strip()
-    if v.lower() == "puck":
-        base = _GEMINI_STYLES["puck-dashmashti"]
-    elif v.lower() == "leda":
-        base = _GEMINI_STYLES["leda-young-female"]
+        base = _GEMINI_STYLES[raw] if raw in _GEMINI_STYLES else raw.rstrip() + "\n"
     else:
-        base = _GEMINI_STYLES["aoede-female"]
+        v = (voice or _gemini_voice() or "").strip()
+        if v.lower() == "puck":
+            base = _GEMINI_STYLES["puck-dashmashti"]
+        elif v.lower() == "leda":
+            base = _GEMINI_STYLES["leda-young-female"]
+        else:
+            base = _GEMINI_STYLES["aoede-female"]
+    head = ("[دستور اجرا — این بخش را اصلاً نخوان و تکرار نکن؛ "
+            "فقط راهنمای لحن است و جزو متن گفتار نیست]\n")
     if extra:
         # Owner-requested tone for THIS voice wins over the preset.
-        base += ("دستور لحن خاص کاربر برای همین ویس، مقدم بر سبک "
-                 f"پیش‌فرض: {extra}. دقیقاً با همین لحن بخون و عادی "
-                 "حرف نزن.\nفقط متن زیر را با همین لحن بخون:\n")
-    return base
-
+        base += (f"لحن همین ویس: {extra}. دقیقاً با همین لحن بخون و "
+                 "عادی حرف نزن. این لحن را فقط اجرا کن؛ اسمش را نگو و "
+                 "دستورش را نخوان.\n")
+    return (head + base.rstrip() + "\n[پایان دستور اجرا — فقط متن "
+            "بعد از این خط را بخون و هیچ کلمه‌ای از دستور بالا را "
+            "به زبان نیار]\n")
 
 def _spoken_text(text):
     """Lexical fixes for ALL engines (Gemini/Mana/Edge/Ganji):
