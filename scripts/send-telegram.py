@@ -406,6 +406,106 @@ def _reply_wants_voice(for_id):
     return False
 
 
+# Per-reply requested voice style (1.9.9): when the owner asks for a
+# special tone ("با ترنم حرف بزن", "صداتو بچه‌گونه کن") that request must
+# reach the Gemini synthesis style of THAT voice, not stay a normal
+# preset. Root 2026-12-29 msg 705: explicit childlike+sing-song ask,
+# reply voice still used only the fixed preset. Detection reads the
+# same --for batch as _reply_wants_voice; the model may also pass
+# --voice-style explicitly, which wins.
+_VOICE_STYLE_MAP = [
+    (r"ترنم|آهنگین", "با ترنم و آهنگین و کشیده، مثل لالایی/ترانه حرف بزن"),
+    (r"بچه[‌ ]?گونه|بچگونه|دختربچه|صدای بچه|بچه[‌ ]?طور",
+     "با صدای بچه‌گونه دخترانه، ناز و شیرین و لوس حرف بزن"),
+    (r"آواز|خوانندگی|بخونش|ترانه بخون", "آوازخوان و ملودیک بخون"),
+    (r"زمزمه|پچ[‌ ]?پچ|در گوشی", "آرام و زمزمه‌وار حرف بزن"),
+    (r"لوس|عشوه|ناز و ادا", "لوس و با ناز و عشوه حرف بزن"),
+    (r"عصبانی|داد بزن|با عصبانیت", "عصبانی و تند حرف بزن"),
+    (r"غمگین|با گریه|گریه[‌ ]?طور", "غمگین و بغض‌دار حرف بزن"),
+    (r"شاد و پرانرژی|هیجانی|با هیجان", "شاد و پرانرژی و هیجانی حرف بزن"),
+    (r"خواب[‌ ]?آلود|خسته و خواب", "خواب‌آلود و آرام حرف بزن"),
+    (r"آهسته|یواش|آروم حرف", "آهسته و آرام حرف بزن"),
+    (r"تند و سریع|سریع حرف", "تند و سریع حرف بزن"),
+    (r"جدی و رسمی|خیلی رسمی", "جدی و رسمی حرف بزن"),
+]
+_VOICE_STYLE_CTX = re.compile(
+    r"(صدا|لحن|حرف بزن|جواب بده|بگو|بخون|کن|باشه|می[‌ ]?خوام)")
+
+def _style_from_text(txt):
+    """Requested tone instruction from one owner message, or ''."""
+    txt = (txt or "").strip()
+    if not txt:
+        return ""
+    found = []
+    for pat, instr in _VOICE_STYLE_MAP:
+        if re.search(pat, txt) and _VOICE_STYLE_CTX.search(txt):
+            if instr not in found:
+                found.append(instr)
+    m = re.search(r"لهجه\s+([\w‌]{2,20})", txt)
+    if m and _VOICE_STYLE_CTX.search(txt):
+        found.append(f"با لهجه {m.group(1)} حرف بزن")
+    if not found:
+        m = (re.search(r"صدا(?:ت|تو|ی)?\s+(.{2,40}?)\s+کن", txt)
+             or re.search(r"با\s+(.{2,40}?)\s+(?:حرف بزن|جواب بده|بگو)", txt)
+             or re.search(r"لحن\s+(.{2,40}?)\s+(?:داشته باش|بگیر|باشه)", txt))
+        if m:
+            desc = m.group(1).strip(" ،.")
+            if desc and desc not in ("صدا", "ویس", "متن") and "خاص" not in desc:
+                found.append(f"دقیقاً با این لحن درخواستی کاربر بخون: {desc}")
+    return "؛ ".join(found)
+
+def _requested_voice_style(for_id):
+    """Tone the owner asked for in the --for batch, or '' (1.9.9)."""
+    base = str(for_id).removesuffix("-file")
+    target = int(base) if base.isdigit() else None
+    state = _state_dir()
+    import glob as _g
+    files = []
+    for p in (os.path.join(state, "claimed-*.jsonl"),
+              os.path.join(state, "queue.jsonl"),
+              os.path.join(state, "processing-*.jsonl")):
+        try:
+            files += _g.glob(p)
+        except Exception:
+            pass
+    files = sorted(files, key=lambda p: os.path.getmtime(p)
+                   if os.path.exists(p) else 0, reverse=True)
+    for path in files:
+        try:
+            rows = []
+            with open(path) as fh:
+                for line in fh:
+                    if line.strip():
+                        try:
+                            r = json.loads(line)
+                        except Exception:
+                            continue
+                        if isinstance(r, dict):
+                            rows.append(r)
+        except OSError:
+            continue
+        ids = [r.get("message_id") for r in rows
+               if isinstance(r.get("message_id"), int)]
+        if target is not None:
+            if target not in ids or not ids or max(ids) != target:
+                continue
+        else:
+            keys = [str(r.get("reply_for") or r.get("message_id"))
+                    for r in rows]
+            if not keys or keys[-1] != base:
+                continue
+        styles = []
+        for r in rows:
+            txt = ((r.get("text") or "") + " " +
+                   (r.get("transcript") or "") + " " +
+                   (r.get("caption") or ""))
+            s = _style_from_text(txt)
+            if s and s not in styles:
+                styles.append(s)
+        return "؛ ".join(styles)
+    return ""
+
+
 def _replied_done(path):
     """Done ids + compaction sentinel; corrupt lines skipped per-line
     so one bad line never hides later replied/sentinel rows (1.3.1)."""
@@ -682,18 +782,29 @@ def _voice_is_male():
     return _gemini_voice().strip().lower() == "puck"
 
 
-def _gemini_style(voice=None):
+def _gemini_style(voice=None, extra=None):
     raw = (os.environ.get("BRIDGE_GEMINI_STYLE") or _bridge_config_value("BRIDGE_GEMINI_STYLE") or "").strip()
     if raw:
-        if raw in _GEMINI_STYLES:
-            return _GEMINI_STYLES[raw]
-        return raw.rstrip() + "\nفقط متن زیر را بخون:\n"
+        base = (_GEMINI_STYLES[raw] if raw in _GEMINI_STYLES
+                else raw.rstrip() + "\nفقط متن زیر را بخون:\n")
+        if extra:
+            base += ("دستور لحن خاص کاربر برای همین ویس، مقدم بر سبک "
+                     f"پیش‌فرض: {extra}. دقیقاً با همین لحن بخون و "
+                     "عادی حرف نزن.\nفقط متن زیر را با همین لحن بخون:\n")
+        return base
     v = (voice or _gemini_voice() or "").strip()
     if v.lower() == "puck":
-        return _GEMINI_STYLES["puck-dashmashti"]
-    if v.lower() == "leda":
-        return _GEMINI_STYLES["leda-young-female"]
-    return _GEMINI_STYLES["aoede-female"]
+        base = _GEMINI_STYLES["puck-dashmashti"]
+    elif v.lower() == "leda":
+        base = _GEMINI_STYLES["leda-young-female"]
+    else:
+        base = _GEMINI_STYLES["aoede-female"]
+    if extra:
+        # Owner-requested tone for THIS voice wins over the preset.
+        base += ("دستور لحن خاص کاربر برای همین ویس، مقدم بر سبک "
+                 f"پیش‌فرض: {extra}. دقیقاً با همین لحن بخون و عادی "
+                 "حرف نزن.\nفقط متن زیر را با همین لحن بخون:\n")
+    return base
 
 
 def _spoken_text(text):
@@ -798,7 +909,7 @@ def _gemini_429_cooldown(body):
         return None
     return 120
 
-def _gemini_wav(text, conn):
+def _gemini_wav(text, conn, style_extra=None):
     """Gemini Aoede female (1.3.0) via a Secure-Vault connector surrogate.
     The key never appears in code/env/log; dynamic_credentials attaches an
     hsurr: surrogate swapped only for generativelanguage.googleapis.com."""
@@ -808,7 +919,7 @@ def _gemini_wav(text, conn):
     from dynamic_credentials import add_surrogate_to_request, read_json_response
     model = os.environ.get("BRIDGE_GEMINI_MODEL", "gemini-3.1-flash-tts-preview")
     voice = _gemini_voice()
-    payload = {"contents": [{"parts": [{"text": _gemini_style(voice) + _spoken_text(text)}]}],
+    payload = {"contents": [{"parts": [{"text": _gemini_style(voice, style_extra) + _spoken_text(text)}]}],
         "generationConfig": {"responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}}
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -865,7 +976,8 @@ def _wav_to_ogg(wav_bytes):
             return open(_ogg, "rb").read()
     raise RuntimeError("ffmpeg ogg conversion failed")
 
-def synthesize_voice(text, on_fallback_notice=None, notice_state=None):
+def synthesize_voice(text, on_fallback_notice=None, notice_state=None,
+                     style_extra=None):
     """Persian TTS -> ogg/opus (1.3.1). Default: Gemini female
     (BRIDGE_GEMINI_VOICE, default Aoede; Leda = younger female),
     rotating deduped Secure-Vault keys; 429/bad-key marks that key
@@ -905,7 +1017,7 @@ def synthesize_voice(text, on_fallback_notice=None, notice_state=None):
                 failures.append("quota")
                 continue
             try:
-                wav = _gemini_wav(text, conn)
+                wav = _gemini_wav(text, conn, style_extra)
                 break
             except _GeminiError as e:
                 failures.append("quota" if e.is_quota else
@@ -1232,6 +1344,7 @@ def main():
     for_id = None
     force_text = False
     buttons_raw = None
+    voice_style = None
     remove_buttons = False
     rest = []
     i = 0
@@ -1242,6 +1355,8 @@ def main():
             force_text = True; i += 1
         elif args[i] == "--buttons" and i + 1 < len(args):
             buttons_raw = args[i + 1]; i += 2
+        elif args[i] == "--voice-style" and i + 1 < len(args):
+            voice_style = args[i + 1].strip() or None; i += 2
         elif args[i] == "--remove-buttons":
             remove_buttons = True; i += 1
         else:
@@ -1519,6 +1634,7 @@ def main():
         _record_attempt(replied_path, for_id, "failed-terminal")
         _emit({"ok": False, "locked_final": True, "for": for_id})
         return 1
+    style_extra = voice_style or _requested_voice_style(for_id) or None
     voice_bytes = None
     intro_bytes = None
     intro_message_id = None
@@ -1532,7 +1648,7 @@ def main():
                     _t,
                     on_fallback_notice=lambda msg: _edit_live_status(
                         chat_id, for_id, msg),
-                    notice_state=notice_state),
+                    notice_state=notice_state, style_extra=style_extra),
                 on_first_failure=lambda: _edit_live_status(
                     chat_id, for_id, VOICE_RETRY_STATUS),
                 notice_state=notice_state)
@@ -1552,7 +1668,7 @@ def main():
                     _t,
                     on_fallback_notice=lambda msg: _edit_live_status(
                         chat_id, for_id, msg),
-                    notice_state=notice_state),
+                    notice_state=notice_state, style_extra=style_extra),
                 on_first_failure=lambda: _edit_live_status(
                     chat_id, for_id, VOICE_RETRY_STATUS),
                 notice_state=notice_state)
@@ -1629,7 +1745,8 @@ def main():
                  "synth_error": synth_error,
                  "text_len": len(text or ""),
                  "long_voice_intro": bool(long_voice_intro),
-                 "intro_message_id": intro_message_id}
+                 "intro_message_id": intro_message_id,
+                 "voice_style": style_extra}
             ) + "\n")
             f.flush(); os.fsync(f.fileno())
         _record_attempt(replied_path, for_id, "sent")
