@@ -123,10 +123,9 @@ def call(method, payload=None, files=None):
 # --- 1.3.1 audit helpers ---
 MAX_TEXT_LEN = 4096
 MAX_CAPTION_LEN = 1024
-VOICE_MAX_CHARS = 300
-VOICE_MAX_SENTENCES = 3
-LONG_VOICE_INTRO = ("جوابش طولانیه و نمی‌خوام خسته‌کننده بشه، "
-                    "برای همین کاملش رو نوشتاری برات می‌فرستم.")
+VOICE_MAX_CHARS = 600
+VOICE_MAX_SENTENCES = 6
+LONG_VOICE_INTRO = "جوابش طولانیه، نوشتاری می‌فرستم"
 VOICE_QUOTA_STATUS = "⏳ سقف صدای جمینی پر شده؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_NEUTRAL_STATUS = "⏳ صدای جمینی الان در دسترس نیست؛ با صدای پشتیبان مانا جواب می‌دهم…"
 VOICE_GANJI_STATUS = "⏳ صدای پشتیبان مانا هم نشد؛ با صدای پشتیبان گنجی جواب می‌دهم…"
