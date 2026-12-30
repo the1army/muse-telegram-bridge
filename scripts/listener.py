@@ -61,6 +61,21 @@ import urllib.parse
 import urllib.request
 import uuid
 
+try:
+    import bridge_timing as _timing
+except Exception:  # timing must never break the listener
+    _timing = None
+
+
+def _timing_record(stage, ids, retry=0, ts=None):
+    if _timing is None:
+        return
+    try:
+        _timing.record(stage, ids, retry=retry, ts=ts,
+                       state_dir=os.path.dirname(os.path.abspath(QUEUE_PATH)))
+    except Exception:
+        pass
+
 
 # Token never appears here: it lives in Muse Secure Vault as a custom API
 # connection (host api.telegram.org, path template /bot{}) and the egress
@@ -288,6 +303,7 @@ def enqueue(item):
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
+        _timing_record("enqueue", [mid] if mid is not None else [])
         return True
 
 
@@ -1070,6 +1086,7 @@ def recover_claim(claimed_path, reason, claimed_at, now):
             os.unlink(_failure_marker_path(claimed_path))
         except OSError:
             pass
+        _timing_record("held", ids, retry=retries, ts=now)
         log(f"claim held after {retries} retries: newest={newest} "
             f"reason={reason}")
         return "held", newest, retries
@@ -1114,6 +1131,7 @@ def recover_claim(claimed_path, reason, claimed_at, now):
         os.unlink(_failure_marker_path(claimed_path))
     except OSError:
         pass
+    _timing_record("requeue", ids, retry=retries + 1, ts=now)
     log(f"claim requeued: newest={newest} reason={reason} "
         f"retries={retries + 1}")
     return "requeued", newest, retries + 1
@@ -1170,6 +1188,7 @@ def cancel_local_work(tombstone=None):
                     del _att[_k]; _changed=True
             if _changed: _write_claim_attempts(qdir,_att)
     if ids:
+        _timing_record("cancelled", ids)
         os.makedirs(os.path.dirname(os.path.abspath(REPLIED_PATH)),exist_ok=True)
         with open(REPLIED_PATH+".lock","a+") as _lock:
             fcntl.flock(_lock,fcntl.LOCK_EX)

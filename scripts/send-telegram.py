@@ -68,6 +68,50 @@ import time
 import urllib.request
 import uuid
 
+try:
+    import bridge_timing as _timing
+except Exception:  # timing must never break sending
+    _timing = None
+
+
+def _timing_record(stage, for_id, retry=0):
+    if _timing is None or for_id is None:
+        return
+    try:
+        base = str(for_id).removesuffix("-file")
+        ids, found_retry = [base], retry
+        import glob as _glob
+        for pat in ("claimed-*.jsonl", "processing-*.jsonl"):
+            for path in _glob.glob(os.path.join(_state_dir(), pat)):
+                batch, bretry = [], 0
+                try:
+                    for line in open(path):
+                        if not line.strip():
+                            continue
+                        rec = json.loads(line)
+                        if not isinstance(rec, dict):
+                            continue
+                        key = rec.get("reply_for")
+                        if key is None or str(key) == "":
+                            key = rec.get("message_id")
+                        if key is not None:
+                            batch.append(str(key))
+                        stamp = rec.get("_recovery")
+                        if isinstance(stamp, dict):
+                            bretry = max(bretry,
+                                         int(stamp.get("retries") or 0))
+                except Exception:
+                    continue
+                if batch and batch[-1] == base:
+                    ids, found_retry = batch, bretry
+                    break
+            if len(ids) > 1 or found_retry:
+                break
+        _timing.record(stage, ids, retry=found_retry,
+                       state_dir=_state_dir())
+    except Exception:
+        pass
+
 
 # Token never appears here: it lives in Muse Secure Vault as a custom API
 # connection (host api.telegram.org, path template /bot{}) and the egress
@@ -272,6 +316,8 @@ def _sweep_orphans(chat_id, through_id=None):
         try:
             os.unlink(path)
             swept += 1
+            if path == STATUS_PATH and mid is not None:
+                _timing_record("status_deleted", mid)
         except OSError:
             pass
     return swept
@@ -1397,10 +1443,65 @@ def _record_worker_failure(for_id):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, marker)
+            if _timing is not None:
+                try:
+                    _timing.record("worker_failed", ids, state_dir=qdir)
+                except Exception:
+                    pass
             return {"ok": True, "for": str(for_id),
                     "reason": "worker_failed", "ids": ids}
     return {"ok": False,
             "error": "no claimed batch with that --for; nothing marked"}
+
+
+def _record_first_action(for_id):
+    """1.9.12: worker's first execute action. Records first_action
+    for the claimed batch whose newest key is --for. The gap from
+    claim to this record is the unknown wake-acceptance/execute-start
+    window, never model time. No-op if already replied; refuses an
+    unknown --for so timing rows cannot be forged for other batches."""
+    import glob as _glob
+    if not for_id:
+        return {"ok": False,
+                "error": "timing-first-action needs --for <reply_for>"}
+    if _for_replied(for_id):
+        return {"ok": True, "stale": True, "for": str(for_id)}
+    state_dir = _state_dir()
+    for path in sorted(_glob.glob(os.path.join(state_dir,
+                                               "claimed-*.jsonl"))):
+        ids = []
+        retry = 0
+        try:
+            for line in open(path):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                key = rec.get("reply_for")
+                if key is None or str(key) == "":
+                    key = rec.get("message_id")
+                if key is not None:
+                    ids.append(str(key))
+                stamp = rec.get("_recovery")
+                if isinstance(stamp, dict):
+                    retry = max(retry, int(stamp.get("retries") or 0))
+        except Exception:
+            continue
+        if ids and ids[-1] == str(for_id):
+            if _timing is not None:
+                try:
+                    _timing.record("first_action", ids, retry=retry,
+                                   state_dir=state_dir)
+                except Exception:
+                    pass
+            return {"ok": True, "for": str(for_id), "ids": ids,
+                    "retry": retry}
+    return {"ok": False,
+            "error": "no claimed batch with that --for; nothing recorded"}
 
 
 def main():
@@ -1441,6 +1542,10 @@ def main():
     if not _allowed_chat(chat_id):
         _emit({"ok": False, "error": "refusing: chat_id is not the allowlisted owner"})
         return 2
+    if kind == "timing-first-action":
+        out = _record_first_action(for_id)
+        _emit(out)
+        return 0 if out.get("ok") else 1
     if kind == "worker-failed":
         out = _record_worker_failure(for_id)
         _emit(out)
@@ -1757,6 +1862,7 @@ def main():
         _wait_fallback_notice(notice_state)
     # Reserve only now: request fully built/validated above.
     _record_attempt(replied_path, for_id, "sending")
+    _timing_record("reserve", for_id)
     try:
         tinfo = json.load(open(typing_path))
         tmid = tinfo.get("message_id")
@@ -1827,6 +1933,7 @@ def main():
             ) + "\n")
             f.flush(); os.fsync(f.fileno())
         _record_attempt(replied_path, for_id, "sent")
+        _timing_record("telegram_sent", for_id)
         _sweep_orphans(chat_id, for_id)
         _emit({"ok": True,
                "message_id": (out.get("result") or {}).get("message_id"),

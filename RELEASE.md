@@ -254,3 +254,6 @@ python3 scripts/release-manifest.py --verify   # راستی‌آزمایی؛ ن�
 `v<نسخه>` (مثلاً `v1.5.4`) روی همان کامیت زده می‌شود و هش کامیت و
 تگ در گزارش انتشار می‌آید. تاریخچه گذشته بازنویسی نمی‌شود؛ این
 قانون از انتشار بعدی به بعد است.
+
+### زمان‌سنجی مرحله‌ای (1.9.12)
+هر دسته در `telegram-timing.jsonl` کنار صف با رکورد `{"ids", "retry", "stage", "ts", "dt"}` زمان‌سنجی می‌شود: enqueue، claim، wake_sent، first_action، reserve، status_deleted، telegram_sent، worker_failed، requeue، held، cancelled. worker در اولین اقدام execute فرمان `send-telegram.py timing-first-action <chat_id> --for <reply_for>` را صدا می‌زند. پذیرش wake و شروع execute از بیرون قابل ثبت نیست؛ فاصله claim تا first_action پنجره نامشخص پذیرش/شروع است و هرگز «زمان مدل» نیست. فقط شناسه/مرحله/زمان ثبت می‌شود، متن و راز هرگز؛ خرابی لاگ جواب را متوقف نمی‌کند و لاگ در ~۲MB با ۵۰۰۰ رکورد آخر می‌چرخد. نصب‌ها این را از خود ریپو می‌گیرند، نه پیاده‌سازی محلی جدا. انحراف شناخته‌شده: فیکس بن‌بست آوا (قفل status/outbox) در ریپو معادل ندارد و جداگانه باید وارد شود.
