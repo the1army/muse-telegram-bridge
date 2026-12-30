@@ -139,11 +139,11 @@ def main():
               "FIRST ACTION when you start executing" in worker
               and "Timing is fail-open" in worker
               and "do NOT retry or debug it" in worker)
-        check("worker version 1.9.14",
-              'BRIDGE_VERSION = "1.9.14"' in worker)
-        check("VERSION 1.9.14",
+        check("worker version 1.9.15",
+              'BRIDGE_VERSION = "1.9.15"' in worker)
+        check("VERSION 1.9.15",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.14")
+              == "1.9.15")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"RESULT {PASS}/{FAIL}")
