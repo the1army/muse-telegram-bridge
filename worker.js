@@ -197,7 +197,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.13";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.14";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -316,6 +316,7 @@ async function wakeEmail(env, opts = {}) {
         "صف را از پل کلودفلر بردار و جواب را فقط در تلگرام بده.",
       ];
     }
+    lines.unshift("FIRST ACTION when you start executing (before any other tool call, file/memory/queue read or search): run the send script timing-first-action <chat_id> --for <reply_for> exactly once for the claimed batch. Timing is fail-open: whatever it returns, do NOT retry or debug it and do NOT read config/env/files to fix it; answer immediately, a timing failure must never delay the reply.");
     let out;
     try {
       out = await smtpSend(env, subject, lines.join("\n"));

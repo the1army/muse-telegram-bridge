@@ -41,6 +41,7 @@ FILES = [
     "scripts/test_stage_timing.py",
     "scripts/bridge_locks.py",
     "scripts/test_deadlock_locks.py",
+    "scripts/test_config_autoload.py",
     "scripts/stt-worker/worker.js",
     "scripts/stt-worker/deploy.py",
     "scripts/bridge.env.example",

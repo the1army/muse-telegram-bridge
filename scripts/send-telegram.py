@@ -68,6 +68,67 @@ import time
 import urllib.request
 import uuid
 
+# --- 1.9.14: self-load config.env before any allowlist/env read ---
+# Root cause of the 127s Ava delay (msg 646): timing-first-action was
+# invoked with an empty environment, ALLOWED_USER_ID was missing, the
+# allowlist refused, and the model burned ~120s debugging timing.
+# The send script now loads the install's own config.env itself,
+# located relative to this file (beside it, or one level up for the
+# repo layout scripts/..), or $BRIDGE_DIR/config.env when set.
+# Existing environment values always win and are never overwritten;
+# nothing is printed or logged. Fail-open: a missing/unreadable
+# config never blocks sending by itself.
+def _load_bridge_config():
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = []
+    bd = os.environ.get("BRIDGE_DIR", "").strip()
+    if bd:
+        cands.append(os.path.join(os.path.expanduser(bd), "config.env"))
+    cands += [os.path.join(here, "config.env"),
+              os.path.join(here, "..", "config.env")]
+    seen = set()
+    for cand in cands:
+        cand = os.path.normpath(cand)
+        if cand in seen or not os.path.isfile(cand):
+            continue
+        seen.add(cand)
+        try:
+            lines = open(cand, encoding="utf-8", errors="replace").readlines()
+        except Exception:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                continue
+            if key in os.environ:
+                continue  # real environment wins, never overwrite
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                val = val[1:-1]
+            # Expand $VAR/${VAR}/~ from env + values loaded so far
+            # (config.env uses $HOME and $BRIDGE_DIR). Unknown vars
+            # stay literal rather than silently becoming empty paths.
+            def _exp(m):
+                name = m.group(1) or m.group(2)
+                return os.environ.get(name, m.group(0))
+            val = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                         _exp, val)
+            os.environ[key] = os.path.expanduser(val)
+        break  # first existing config.env is the install's config
+
+try:
+    _load_bridge_config()
+except Exception:
+    pass  # fail-open: config autoload must never break sending
+
 try:
     import bridge_timing as _timing
 except Exception:  # timing must never break sending
