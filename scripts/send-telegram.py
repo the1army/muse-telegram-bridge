@@ -72,6 +72,10 @@ try:
     import bridge_timing as _timing
 except Exception:  # timing must never break sending
     _timing = None
+try:
+    import bridge_locks as _locks
+except Exception:  # lock discipline must never break sending
+    _locks = None
 
 
 def _timing_record(stage, for_id, retry=0):
@@ -160,8 +164,16 @@ def call(method, payload=None, files=None):
         req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                      method="POST",
                                      headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return read_json_response(r)
+    # 1.9.13 deadlock discipline: outbox lock only around the real
+    # send call; status lock for status edits/deletes; fixed order
+    # status -> outbox, never reverse.
+    ctx = (_locks.lock_for_method(
+        method, STATUS_PATH,
+        os.path.dirname(os.path.abspath(REPLIED_PATH)))
+        if _locks is not None else __import__("contextlib").nullcontext())
+    with ctx:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return read_json_response(r)
 
 
 

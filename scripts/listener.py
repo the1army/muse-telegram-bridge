@@ -65,6 +65,10 @@ try:
     import bridge_timing as _timing
 except Exception:  # timing must never break the listener
     _timing = None
+try:
+    import bridge_locks as _locks
+except Exception:  # lock discipline must never break the listener
+    _locks = None
 
 
 def _timing_record(stage, ids, retry=0, ts=None):
@@ -237,10 +241,18 @@ def log(msg):
 
 
 def api(method, params=None, timeout=70):
+    # 1.9.13 deadlock discipline: sends hold the outbox lock only for
+    # the real call; status edits/deletes hold the status lock. Fixed
+    # order status -> outbox; never the reverse (no AB-BA).
     data = urllib.parse.urlencode(params or {}).encode()
     req = urllib.request.Request(api_url(method), data=data)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return read_json_response(resp)
+    ctx = (_locks.lock_for_method(
+        method, STATUS_PATH,
+        os.path.dirname(os.path.abspath(QUEUE_PATH)))
+        if _locks is not None else __import__("contextlib").nullcontext())
+    with ctx:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return read_json_response(resp)
 
 
 def load_offset():
@@ -375,6 +387,28 @@ def _message_replied(message_id):
     return _is_replied(str(message_id), replied, through)
 
 
+def _owner_batch_active(base):
+    """True while base is in the local queue or a claimed batch
+    (unanswered owner: its status bubble must be retained, 1.9.13)."""
+    try:
+        import glob as _g
+        state = os.path.dirname(os.path.abspath(QUEUE_PATH))
+        for pat in (QUEUE_PATH, os.path.join(state, "claimed-*.jsonl")):
+            for path in _g.glob(pat):
+                try:
+                    for line in open(path):
+                        if not line.strip():
+                            continue
+                        item = _loads(line)
+                        if _item_key(item) == str(base):
+                            return True
+                except Exception:
+                    continue
+    except Exception:
+        return True  # fail safe: retain the bubble
+    return False
+
+
 def _sweep_orphan_indicators(chat_id=None, through_id=None):
     """Delete typing/status indicators whose message is already replied
     (or at/below through_id, the final reply just sent). Indicators for
@@ -396,7 +430,15 @@ def _sweep_orphan_indicators(chat_id=None, through_id=None):
         if mid is None:
             continue
         base = str(mid).removesuffix("-file")
-        if _message_replied(base) or (through is not None and base.isdigit()
+        # 1.9.13: an unanswered owner's bubble is retained while its
+        # batch is queued/claimed; a true orphan (owner in neither,
+        # nor replied) is swept only after the 120s grace.
+        _orphan = False
+        if (path == STATUS_PATH and _locks is not None
+                and not _message_replied(base)):
+            _owner_active = _owner_batch_active(base)
+            _orphan = _locks.orphan_due(path, _owner_active)
+        if _orphan or _message_replied(base) or (through is not None and base.isdigit()
                                       and int(base) <= through) or (
                 through_id is not None and base == str(through_id)):
             if path == STATUS_PATH and info.get("status_message_id"):
