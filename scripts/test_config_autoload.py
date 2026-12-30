@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Dry test for 1.9.14 config.env autoload + fail-open timing.
 
-Regression: Ava msg 646 took 127.084s; execute started 0.046s after
+Regression: Msg 646 on one install took 127.084s; execute started 0.046s after
 wake but timing-first-action ran with an empty environment (no
 config.env loaded, no ALLOWED_USER_ID), the allowlist refused, and
 the model spent ~120s (wake->first_action 119.784s) debugging timing.
@@ -139,11 +139,11 @@ def main():
               "FIRST ACTION when you start executing" in worker
               and "Timing is fail-open" in worker
               and "do NOT retry or debug it" in worker)
-        check("worker version 1.9.15",
-              'BRIDGE_VERSION = "1.9.15"' in worker)
-        check("VERSION 1.9.15",
+        check("worker version 1.9.16",
+              'BRIDGE_VERSION = "1.9.16"' in worker)
+        check("VERSION 1.9.16",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.15")
+              == "1.9.16")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"RESULT {PASS}/{FAIL}")

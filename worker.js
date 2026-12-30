@@ -190,14 +190,14 @@ async function smtpSend(env, subject, bodyText) {
 // next message retries immediately.
 let wakeInFlight = false;
 
-// Claimed-work wake state (Nila P0/P1, verified 2026-12-28): the count
+// Claimed-work wake state (independent-review P0/P1, verified 2026-12-28): the count
 // alone had no timestamp, no TTL and only a 30s debounce, so a stale
 // unanswered_claimed woke the model every cron tick forever (61 emails
 // in 61 ticks reproduced with mocks). Now: heartbeat stamps
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.15";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.16";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -1352,7 +1352,7 @@ async function watchdogTick(env, ctx, source) {
         "INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
       ).bind(k, v)));
     } catch (e) {}
-    // Claimed-but-unanswered wake (Ava pattern, 2026-12-28): a batch
+    // Claimed-but-unanswered wake (observed on one install, 2026-12-28): a batch
     // can be claimed locally, then the environment sleeps before the
     // reply lands; cloud pending is 0, so nobody woke the model again.
     // The listener reports unanswered_claimed (+timestamp) in every

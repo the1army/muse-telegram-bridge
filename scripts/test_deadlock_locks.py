@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dry test for 1.9.13 status/outbox lock discipline (Ava deadlock fix)."""
+"""Dry test for 1.9.13 status/outbox lock discipline (status/outbox deadlock fix)."""
 import fcntl
 import os
 import sys

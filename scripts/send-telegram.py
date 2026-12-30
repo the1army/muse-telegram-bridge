@@ -69,7 +69,7 @@ import urllib.request
 import uuid
 
 # --- 1.9.14: self-load config.env before any allowlist/env read ---
-# Root cause of the 127s Ava delay (msg 646): timing-first-action was
+# Root cause of the 127s delay on one install (msg 646): timing-first-action was
 # invoked with an empty environment, ALLOWED_USER_ID was missing, the
 # allowlist refused, and the model burned ~120s debugging timing.
 # The send script now loads the install's own config.env itself,

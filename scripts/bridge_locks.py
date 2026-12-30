@@ -1,6 +1,6 @@
-"""Status/outbox lock discipline (1.9.13, Ava deadlock fix ported).
+"""Status/outbox lock discipline (1.9.13, status/outbox deadlock fix ported).
 
-Rules, root-cause for the AB-BA deadlock Ava hit locally:
+Rules, root-cause for the AB-BA deadlock hit on one install:
 - Two independent file locks: status lock and outbox lock.
 - Fixed acquisition order whenever both are needed: status, then outbox.
   Never outbox, then status.

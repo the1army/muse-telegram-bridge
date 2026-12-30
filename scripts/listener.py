@@ -737,7 +737,7 @@ def unanswered_claimed_count():
 
     Reported in every heartbeat so the Worker watchdog can wake the
     model again if the environment sleeps after a batch was claimed
-    but before its reply landed (Ava pattern, 2026-12-28). A recorded
+    but before its reply landed (observed on one install, 2026-12-28). A recorded
     reply (or superseded partial answer) removes the batch from the
     count on the next heartbeat; send.py still guarantees exactly one
     final reply, and the 15-minute claim lease is unchanged.
@@ -881,7 +881,7 @@ def _terminal_attempt_ids(state_dir):
         pass
     return {k for k,v in last.items() if v in ("sending","ambiguous","failed-terminal")}
 
-# --- 1.9.11: worker timeout / lease-gap recovery (Ava pattern) ---
+# --- 1.9.11: worker timeout / lease-gap recovery (observed on one install) ---
 # A claimed batch whose worker dies or hard-times-out used to wait for
 # the full 900s lease before requeue, leaving a ~5-minute dead gap
 # after the 600s execute timeout. Now: an explicit failure marker
@@ -1395,7 +1395,7 @@ def _remaining_billions(value, unit):
 def parse_usage_text(text):
     """Parse subscription-status output in English, Chinese or Persian.
 
-    Line-aware (Nila fixtures): an Additional/extra line before the
+    Line-aware (independent-review fixtures): an Additional/extra line before the
     Weekly line must not be mistaken for weekly (its "usage" word
     matched the old bare-Usage alternative); a fullwidth colon in
     the Chinese weekly line must not be swallowed by [^:] (it
@@ -2242,7 +2242,7 @@ def drain_cf_queue():
         # are answered in the Worker and never queued). An awake listener
         # must still reclaim Telegram, or getUpdates stays on 409, poll
         # health never refreshes, and heartbeat age grows while claimed
-        # work waits (Ava pattern, 2026-12-28).
+        # work waits (observed on one install, 2026-12-28).
         try:
             info = _bridge_req("/webhook-info")
             if info.get("url"):
