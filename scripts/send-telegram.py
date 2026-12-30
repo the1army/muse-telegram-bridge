@@ -11,8 +11,9 @@ Exactly-once: the final reply to an incoming message MUST carry
 messages). CONTRACT (1.5.4): a file-only final answer MUST use the
 numeric --for <id>; "<id>-file" is ONLY a companion/partial send
 alongside a final text that is still owed — a lone "<id>-file" never
-counts as the final reply (batch stays unanswered, requeues after the
-900s lease, and a later numeric final is not blocked as duplicate). A second send with
+counts as the final reply (batch stays unanswered, is recovered by
+the 600s worker-timeout / failure-marker path with the 900s lease as
+backstop, and a later numeric final is not blocked as duplicate). A second send with
 the same --for — e.g. a duplicate worker wake answering the same
 message — is refused under a file lock held across check+send+record
 (REPLIED_PATH, default ./telegram-replied.jsonl). Text/file WITHOUT
@@ -1333,6 +1334,75 @@ def _record_replied(replied_path, for_id, kind):
             f.flush(); os.fsync(f.fileno())
 
 
+def _record_worker_failure(for_id):
+    """1.9.11: record a definite worker failure for the claimed batch
+    whose newest key is --for, so the listener claimer requeues it
+    within one 2s cycle instead of waiting out the 600s timeout /
+    900s lease. The marker (claimed-*.jsonl.failed.json, atomic) is
+    validated by the claimer against the exact batch ids; this
+    command refuses when no such claimed batch exists, and is a
+    no-op when the final reply already landed. Reason is fixed to
+    worker_failed: no free-text reason ever reaches disk."""
+    import glob as _glob
+    if not for_id:
+        return {"ok": False,
+                "error": "worker-failed needs --for <reply_for>"}
+    if _for_replied(for_id):
+        return {"ok": True, "stale": True, "for": str(for_id)}
+    state_dir = _state_dir()
+    queue_path = os.environ.get("QUEUE_PATH") or ""
+    if not queue_path:
+        for cand in (os.path.join(state_dir, "queue.jsonl"),
+                     os.path.join(state_dir, "telegram-queue.jsonl")):
+            if os.path.exists(cand) or _glob.glob(
+                    os.path.join(os.path.dirname(cand),
+                                 "claimed-*.jsonl")):
+                queue_path = cand
+                break
+        else:
+            queue_path = os.path.join(state_dir, "queue.jsonl")
+    qdir = os.path.dirname(os.path.abspath(queue_path))
+    os.makedirs(qdir, exist_ok=True)
+    with open(queue_path + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for path in sorted(_glob.glob(os.path.join(qdir,
+                                                   "claimed-*.jsonl"))):
+            ids = []
+            try:
+                for line in open(path):
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    key = rec.get("reply_for")
+                    if key is None or str(key) == "":
+                        key = rec.get("message_id")
+                    if key is not None:
+                        ids.append(str(key))
+            except Exception:
+                continue
+            if not ids or ids[-1] != str(for_id):
+                continue
+            marker = path + ".failed.json"
+            tmp = f"{marker}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            with open(tmp, "w") as f:
+                json.dump({"ids": ids, "reason": "worker_failed",
+                           "ts": int(time.time()),
+                           "claimed_file": os.path.basename(path)},
+                          f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, marker)
+            return {"ok": True, "for": str(for_id),
+                    "reason": "worker_failed", "ids": ids}
+    return {"ok": False,
+            "error": "no claimed batch with that --for; nothing marked"}
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--mana-synth":
         sys.stdout.buffer.write(_mana_wav(sys.stdin.read()))
@@ -1371,6 +1441,10 @@ def main():
     if not _allowed_chat(chat_id):
         _emit({"ok": False, "error": "refusing: chat_id is not the allowlisted owner"})
         return 2
+    if kind == "worker-failed":
+        out = _record_worker_failure(for_id)
+        _emit(out)
+        return 0 if out.get("ok") else 1
     if kind == "typing-stop":
         try:
             os.unlink(typing_path)

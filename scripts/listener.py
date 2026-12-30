@@ -574,11 +574,28 @@ def cleanup_retention(now=None):
     older than 30d are removed; queue/claimed work never is."""
     now=now or time.time(); cutoff=now-30*86400; removed=0
     qdir=_state_dir()
-    for pat in ("processing-*.jsonl","pending-*.json"):
+    for pat in ("processing-*.jsonl","pending-*.json","held-*.jsonl"):
         for path in glob.glob(os.path.join(qdir,pat)):
             try:
-                if os.path.getmtime(path)<cutoff: os.unlink(path); removed+=1
+                if os.path.getmtime(path)<cutoff:
+                    os.unlink(path); removed+=1
+                    for _side in (path+".held.json",path+".failed.json",path+".lease"):
+                        try: os.unlink(_side)
+                        except OSError: pass
             except OSError: pass
+    # Prune stale retry counters (1.9.11) under the queue lock, the
+    # only lock they are ever written under.
+    try:
+        with open(QUEUE_PATH+".lock","a+") as _qlock:
+            fcntl.flock(_qlock,fcntl.LOCK_EX)
+            _att=_read_claim_attempts(qdir)
+            _keep={k:v for k,v in _att.items()
+                   if float((v or {}).get("ts") or now)>=cutoff}
+            if len(_keep)!=len(_att):
+                removed+=len(_att)-len(_keep)
+                _write_claim_attempts(qdir,_keep)
+    except Exception:
+        pass
     for base in (INBOX,):
         try:
             for name in os.listdir(base):
@@ -806,6 +823,302 @@ def _terminal_attempt_ids(state_dir):
         pass
     return {k for k,v in last.items() if v in ("sending","ambiguous","failed-terminal")}
 
+# --- 1.9.11: worker timeout / lease-gap recovery (Ava pattern) ---
+# A claimed batch whose worker dies or hard-times-out used to wait for
+# the full 900s lease before requeue, leaving a ~5-minute dead gap
+# after the 600s execute timeout. Now: an explicit failure marker
+# (send-telegram.py worker-failed) or claimed_at+600 (worker_timeout)
+# returns the batch to the queue within one 2s claimer cycle, the hook
+# re-wakes within its 5s poll, at most MAX_CLAIM_RETRIES requeues
+# happen, and after that the batch is held (held-*.jsonl + reason on
+# the same status bubble) so later batches are never gated by it.
+# The 900s lease remains only as the backstop for unmarked death
+# (listener itself down, marker never written): lease_expired.
+WORKER_TIMEOUT_SECONDS = 600
+MAX_CLAIM_RETRIES = 2
+LEASE_SECONDS = 900
+_FAILURE_REASONS = ("worker_failed", "worker_timeout", "lease_expired")
+_HELD_REASON_FA = {
+    "worker_failed": "پردازشگر اعلام کرد نمی‌تواند جواب نهایی بفرستد",
+    "worker_timeout": "پردازشگر در مهلت ۶۰۰ ثانیه‌ای جواب نداد",
+    "lease_expired": "مهلت ۹۰۰ ثانیه‌ای دسته تمام شد",
+}
+
+
+def _atomic_write_json(path, obj):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _read_jsonl_items(path):
+    items = []
+    try:
+        for line in open(path):
+            if line.strip():
+                items.append(_loads(line))
+    except Exception:
+        pass
+    return items
+
+
+def _batch_ids(items):
+    return [k for k in (_item_key(i) for i in items) if k is not None]
+
+
+def _batch_key_sorted(ids):
+    def _sort_key(k):
+        return (0, int(k), "") if str(k).isdigit() else (1, 0, str(k))
+    return ",".join(sorted((str(i) for i in ids), key=_sort_key))
+
+
+def _failure_marker_path(claimed_path):
+    return claimed_path + ".failed.json"
+
+
+def _read_failure_marker(claimed_path, ids):
+    """Validated failure marker for exactly this claimed batch, or
+    None. A corrupt marker, a marker for another batch, or an unknown
+    reason is ignored (never an immediate requeue); the 600s timeout
+    path still applies and the claimer stays alive."""
+    try:
+        rec = json.load(open(_failure_marker_path(claimed_path)))
+    except Exception:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    if rec.get("reason") not in _FAILURE_REASONS:
+        return None
+    if rec.get("claimed_file") != os.path.basename(claimed_path):
+        return None
+    marker_ids = rec.get("ids")
+    if not isinstance(marker_ids, list) or not marker_ids:
+        return None
+    if _batch_key_sorted(marker_ids) != _batch_key_sorted(ids):
+        return None
+    return rec
+
+
+def _claim_attempts_path(state_dir):
+    return os.path.join(state_dir, "telegram-claim-attempts.json")
+
+
+def _read_claim_attempts(state_dir):
+    try:
+        data = json.load(open(_claim_attempts_path(state_dir)))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _claim_retries(state_dir, ids):
+    rec = _read_claim_attempts(state_dir).get(_batch_key_sorted(ids)) or {}
+    try:
+        return max(0, int(rec.get("retries") or 0))
+    except Exception:
+        return 0
+
+
+def _write_claim_attempts(state_dir, attempts):
+    _atomic_write_json(_claim_attempts_path(state_dir), attempts)
+
+
+def _clear_claim_attempts(state_dir, ids):
+    """Drop the retry counter for a finished batch. Caller holds the
+    queue lock (the counter is only written under it)."""
+    attempts = _read_claim_attempts(state_dir)
+    if attempts.pop(_batch_key_sorted(ids), None) is not None:
+        _write_claim_attempts(state_dir, attempts)
+
+
+def _attempt_states(state_dir):
+    last = {}
+    try:
+        for line in open(os.path.join(state_dir, "send-attempts.jsonl")):
+            if line.strip():
+                rec = _loads(line)
+                if rec.get("for") is not None:
+                    last[str(rec.get("for"))] = rec.get("state")
+    except Exception:
+        pass
+    return last
+
+
+def _batch_terminal(newest, replied, through, attempt_states):
+    """True when the batch must never be requeued: exact final reply,
+    compaction sentinel, superseded <id>-file, a locked-final send
+    attempt (sending/ambiguous/failed-terminal/sent/reserved/
+    cancelled), or a cancel tombstone covering the newest id. A lone
+    <id>-file and a definite-but-retryable "failed" attempt (<3) are
+    NOT terminal: final text is still owed."""
+    if newest is None:
+        return True
+    if _is_replied(newest, replied, through):
+        return True
+    if _is_superseded_file(newest, replied, through):
+        return True
+    if attempt_states.get(str(newest)) in (
+            "sending", "ambiguous", "failed-terminal", "sent",
+            "reserved", "cancelled"):
+        return True
+    if str(newest).isdigit() and int(newest) < cancel_before_message_id():
+        return True
+    return False
+
+
+def claim_recovery_due(claimed_path, items, now, replied):
+    """(due, reason, claimed_at) for one claimed batch. Due on a
+    validated failure marker immediately, else at base+600
+    (worker_timeout), else at base+900 (lease_expired backstop).
+    base is claimed_at (lease sidecar or filename epoch, never
+    mtime), raised to a lone <newest>-file send time: the worker was
+    provably alive then. No lease and no filename epoch -> not due;
+    the claimer stamps a real lease instead of expiring on mtime."""
+    ids = _batch_ids(items)
+    newest = _batch_key(items)
+    claimed_at = _claim_lease_start(claimed_path)
+    marker = _read_failure_marker(claimed_path, ids)
+    if marker is not None:
+        return True, marker["reason"], claimed_at
+    if claimed_at is None:
+        return False, None, None
+    base = claimed_at
+    if newest is not None:
+        base = max(base, replied.get(f"{newest}-file", 0))
+    if now - base >= LEASE_SECONDS:
+        return True, "lease_expired", claimed_at
+    if now - base >= WORKER_TIMEOUT_SECONDS:
+        return True, "worker_timeout", claimed_at
+    return False, None, claimed_at
+
+
+def held_status_text(reason, retries):
+    why = _HELD_REASON_FA.get(reason, reason)
+    return (f"⚠️ پاسخ این پیام بعد از {retries + 1} تلاش کامل نشد و "
+            f"نگه داشته شد ({why}). پیام‌های بعدی ادامه پیدا می‌کنند؛ "
+            "اگر هنوز لازمش داری، دوباره بفرستش.")
+
+
+def _stop_held_indicators(newest, reason, retries):
+    """After a batch is held (outside every lock): stop its typing
+    and put the reason on its own status bubble. A newer message's
+    typing/status is never touched; a missing/deleted bubble is not
+    retried (held is already recorded on disk)."""
+    try:
+        info = json.load(open(TYPING_PATH))
+        mid = info.get("message_id")
+        if mid is not None and (str(mid) == str(newest) or (
+                str(mid).removesuffix("-file").isdigit()
+                and str(newest).isdigit()
+                and int(str(mid).removesuffix("-file")) <= int(newest))):
+            os.unlink(TYPING_PATH)
+    except Exception:
+        pass
+    try:
+        info = json.load(open(STATUS_PATH))
+    except Exception:
+        return
+    if str(info.get("for_message_id")) != str(newest):
+        return  # not this batch's bubble (newer or older): leave it
+    if not info.get("status_message_id"):
+        return
+    try:
+        api("editMessageText",
+            {"chat_id": info.get("chat_id"),
+             "message_id": info["status_message_id"],
+             "text": held_status_text(reason, retries)},
+            timeout=10)
+    except Exception:
+        pass
+
+
+def recover_claim(claimed_path, reason, claimed_at, now):
+    """Requeue or hold one due claimed batch. Caller holds the queue
+    lock AND the replied lock (non-blocking), so replied/attempts/
+    cancel state cannot change between check and move; no network,
+    wake or wait happens here. Returns (action, newest, retries)
+    with action in requeued/held/terminal/gone."""
+    state_dir = _state_dir()
+    if not os.path.exists(claimed_path):
+        return "gone", None, 0
+    items = _read_jsonl_items(claimed_path)
+    ids = _batch_ids(items)
+    newest = _batch_key(items)
+    if newest is None:
+        return "gone", None, 0
+    replied, through = _read_replied(REPLIED_PATH)
+    if _batch_terminal(newest, replied, through,
+                       _attempt_states(state_dir)):
+        return "terminal", newest, _claim_retries(state_dir, ids)
+    retries = _claim_retries(state_dir, ids)
+    if retries >= MAX_CLAIM_RETRIES:
+        epoch = int(claimed_at or now)
+        held_path = os.path.join(
+            state_dir, f"held-{int(now)}-{epoch}.jsonl")
+        os.replace(claimed_path, held_path)
+        _atomic_write_json(held_path + ".held.json", {
+            "ids": ids, "retries": retries, "reason": reason,
+            "ts": int(now),
+            "claimed_file": os.path.basename(claimed_path)})
+        _drop_lease(claimed_path)
+        try:
+            os.unlink(_failure_marker_path(claimed_path))
+        except OSError:
+            pass
+        log(f"claim held after {retries} retries: newest={newest} "
+            f"reason={reason}")
+        return "held", newest, retries
+    # Requeue ahead of newer queued work (arrival order), deduped by
+    # id, with the quiet meta rewound to now-4 so the hook does not
+    # re-impose the 4s batching wait, and a _recovery stamp that
+    # changes the queue signature so the hook's last_local_sig dedupe
+    # cannot eat the legitimate re-wake.
+    queued_items = _read_jsonl_items(QUEUE_PATH)
+    queued_ids = set(_batch_ids(queued_items))
+    recovered = []
+    for item in items:
+        key = _item_key(item)
+        if key is None or key in queued_ids:
+            continue
+        item = dict(item)
+        item["arrived_at"] = now - 4
+        item["_recovery"] = {"retries": retries + 1, "reason": reason,
+                             "ts": int(now)}
+        recovered.append(item)
+    merged = recovered + queued_items
+    parent = os.path.dirname(os.path.abspath(QUEUE_PATH))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{QUEUE_PATH}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    with open(tmp, "w") as f:
+        for item in merged:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, QUEUE_PATH)
+    attempts = _read_claim_attempts(state_dir)
+    attempts[_batch_key_sorted(ids)] = {
+        "retries": retries + 1, "reason": reason, "ts": int(now),
+        "ids": ids}
+    _write_claim_attempts(state_dir, attempts)
+    try:
+        os.unlink(claimed_path)
+    except OSError:
+        pass
+    _drop_lease(claimed_path)
+    try:
+        os.unlink(_failure_marker_path(claimed_path))
+    except OSError:
+        pass
+    log(f"claim requeued: newest={newest} reason={reason} "
+        f"retries={retries + 1}")
+    return "requeued", newest, retries + 1
+
+
 def cancel_local_work(tombstone=None):
     """Cancel queued/claimed ids below tombstone under the queue lock.
     Malformed/id-less and newer lines are preserved verbatim; indicators
@@ -819,7 +1132,7 @@ def cancel_local_work(tombstone=None):
     os.makedirs(qdir,exist_ok=True)
     with open(QUEUE_PATH+".lock","a+") as _qlock:
         fcntl.flock(_qlock,fcntl.LOCK_EX)
-        for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl")):
+        for path in [QUEUE_PATH]+glob.glob(os.path.join(qdir,"claimed-*.jsonl"))+glob.glob(os.path.join(qdir,"held-*.jsonl")):
             if not os.path.exists(path): continue
             keep=[]; cancelled=[]
             try:
@@ -844,8 +1157,18 @@ def cancel_local_work(tombstone=None):
                 os.replace(tmp,path)
             elif cancelled:
                 _drop_lease(path)
+                for _side in (_failure_marker_path(path), path+".held.json"):
+                    try: os.unlink(_side)
+                    except OSError: pass
                 try: os.unlink(path)
                 except OSError: pass
+        if ids:
+            _att=_read_claim_attempts(qdir)
+            _changed=False
+            for _k in list(_att):
+                if set(str(_k).split(",")) & set(ids):
+                    del _att[_k]; _changed=True
+            if _changed: _write_claim_attempts(qdir,_att)
     if ids:
         os.makedirs(os.path.dirname(os.path.abspath(REPLIED_PATH)),exist_ok=True)
         with open(REPLIED_PATH+".lock","a+") as _lock:
@@ -896,73 +1219,98 @@ def check_cancel_requested(health=None):
         log(f"cancel check failed: {e}")
     return False
 
-def queue_claimer():
-    """Archive/recover claimed batches (the hook claims the queue itself
-    when it wakes an agent). A claimed batch whose newest message has a
-    recorded reply is archived as processing-*.jsonl; an unanswered one
-    returns to the queue after 15 minutes so the hook wakes again.
-    """
-    queue_dir = os.path.dirname(os.path.abspath(QUEUE_PATH))
-    _last_cleanup=[0.0]
-    while True:
-        if time.time()-_last_cleanup[0]>=3600:
-            _last_cleanup[0]=time.time(); cleanup_retention()
-        try:
-            now = time.time()
-            replied, through = _read_replied(REPLIED_PATH)
-            for lease in glob.glob(os.path.join(queue_dir, "claimed-*.jsonl.lease")):
-                if not os.path.exists(lease[:-6]):
-                    _drop_lease(lease[:-6])
-            for path in glob.glob(os.path.join(queue_dir, "claimed-*.jsonl")):
-                items = []
+def _claimer_cycle(now=None):
+    """One archive/recover pass over claimed batches (see
+    queue_claimer). Split out so dry tests can drive exact times."""
+    now = time.time() if now is None else now
+    state_dir = _state_dir()
+    for lease in glob.glob(os.path.join(state_dir, "claimed-*.jsonl.lease")):
+        if not os.path.exists(lease[:-6]):
+            _drop_lease(lease[:-6])
+    held_events = []
+    for path in sorted(glob.glob(os.path.join(state_dir, "claimed-*.jsonl"))):
+        items = _read_jsonl_items(path)
+        ids = _batch_ids(items)
+        newest = _batch_key(items) if ids else None
+        if newest is None:
+            continue
+        replied, through = _read_replied(REPLIED_PATH)
+        terminal = _batch_terminal(newest, replied, through,
+                                   _attempt_states(state_dir))
+        due, reason, claimed_at = (False, None, None)
+        if not terminal:
+            due, reason, claimed_at = claim_recovery_due(path, items, now, replied)
+            if claimed_at is None and not due:
                 try:
-                    for line in open(path):
-                        if line.strip():
-                            items.append(_loads(line))
+                    _atomic_write_json(path + ".lease", {
+                        "claimed_at": int(now), "lease_secs": LEASE_SECONDS})
                 except Exception:
                     pass
-                ids = [k for k in (_item_key(i) for i in items) if k is not None]
-                # Archive only once the batch's newest message has its
-                # reply (one reply answers the batch under the max id);
-                # "any replied" could archive unanswered later messages.
+                continue
+        if not terminal and not due:
+            continue
+        with open(QUEUE_PATH + ".lock", "a+") as _qlock:
+            fcntl.flock(_qlock, fcntl.LOCK_EX)
+            if not os.path.exists(path):
+                continue
+            with open(REPLIED_PATH + ".lock", "a+") as _rlock:
+                try:
+                    fcntl.flock(_rlock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                items = _read_jsonl_items(path)
+                ids = _batch_ids(items)
                 newest = _batch_key(items) if ids else None
-                # Superseded partial answer: the file went out first
-                # ("<newest>-file") and a newer message has since been
-                # answered, so returning this batch would only re-wake
-                # stale work out of order. Archive it.
-                superseded = (newest is not None and _is_superseded_file(newest, replied, through))
-                if newest is not None and (_is_replied(newest, replied, through) or superseded or newest in _terminal_attempt_ids(queue_dir)):
+                if newest is None:
+                    continue
+                replied, through = _read_replied(REPLIED_PATH)
+                if _batch_terminal(newest, replied, through,
+                                   _attempt_states(state_dir)):
                     _drop_lease(path)
+                    try:
+                        os.unlink(_failure_marker_path(path))
+                    except OSError:
+                        pass
+                    _clear_claim_attempts(state_dir, ids)
                     os.replace(path, os.path.join(
-                        queue_dir,
+                        state_dir,
                         f"processing-{int(now)}-{os.path.basename(path)[8:]}"))
-                else:
-                    # Recovery deadline runs from the last sign of work,
-                    # not the claim: a file sent first means the worker
-                    # was alive then, and long work after it must not be
-                    # re-woken mid-flight.
-                    base = _claim_lease_start(path)
-                    if base is None:
-                        # Legacy claimed file with no lease/filename epoch:
-                        # start the lease now instead of expiring on an
-                        # inherited queue mtime.
-                        base = now
-                        try:
-                            with open(path + ".lease", "w") as lf:
-                                json.dump({"claimed_at": int(now),
-                                           "lease_secs": 900}, lf)
-                        except Exception:
-                            pass
-                    if newest is not None:
-                        base = max(base, replied.get(f"{newest}-file", 0))
-                    if now - base >= 900:  # claim lease expired
-                        with open(QUEUE_PATH + ".lock", "a+") as _lock:
-                            fcntl.flock(_lock, fcntl.LOCK_EX)
-                            with open(path) as src, open(QUEUE_PATH, "a") as dst:
-                                dst.write(src.read())
-                            os.unlink(path)
-                        _drop_lease(path)
-                        os.utime(QUEUE_PATH, None)
+                    continue
+                due, reason, claimed_at = claim_recovery_due(
+                    path, items, now, replied)
+                if not due:
+                    continue
+                action, newest, retries = recover_claim(
+                    path, reason, claimed_at, now)
+                if action == "held":
+                    held_events.append((newest, reason, retries))
+    for newest, reason, retries in held_events:
+        _stop_held_indicators(newest, reason, retries)
+    return held_events
+
+
+def queue_claimer():
+    """Archive/recover claimed batches every 2s (the hook claims the
+    queue itself when it wakes an agent). A claimed batch whose newest
+    message is terminal (exact reply / superseded partial / locked
+    send attempt / cancelled) is archived as processing-*.jsonl and
+    its failure marker + retry counter are cleared. An unanswered
+    batch is recovered fast (1.9.11): validated failure marker or
+    claimed_at+600 requeues it for a hook re-wake within seconds, at
+    most MAX_CLAIM_RETRIES times, then it is held with the reason on
+    its status bubble; the 900s lease is only the unmarked-death
+    backstop. Every move happens under the queue lock with the
+    replied lock taken non-blocking inside it (fixed lock order
+    queue -> replied; a busy replied lock means a final send is in
+    flight, so recovery defers one cycle instead of racing it).
+    Held-bubble edits run after both locks are released."""
+    _last_cleanup = [0.0]
+    while True:
+        if time.time() - _last_cleanup[0] >= 3600:
+            _last_cleanup[0] = time.time()
+            cleanup_retention()
+        try:
+            _claimer_cycle()
         except Exception:
             pass
         time.sleep(2)
@@ -1299,6 +1647,7 @@ def handle_command(msg, update_id=None):
                 fcntl.flock(_slock,fcntl.LOCK_EX)
                 queued=_effective(QUEUE_PATH)
                 claimed=sum(_effective(path) for path in glob.glob(os.path.join(qdir,"claimed-*.jsonl")))
+                held=len(glob.glob(os.path.join(qdir,"held-*.jsonl")))
             try:
                 typing=1 if time.time() < float(json.load(open(TYPING_PATH)).get("expires") or 0) else 0
             except Exception:
@@ -1309,7 +1658,7 @@ def handle_command(msg, update_id=None):
             listener_age=max(0,int(time.time()-LISTENER_STARTED_AT))
             reply=("📊 وضعیت پل\n"
                    f"شنونده: {'فعال' if awake else 'خواب'} (از {listener_age} ثانیه پیش)\n"
-                   f"صف محلی: {queued} | claimed: {claimed} | تایپینگ: {typing}\n"
+                   f"صف محلی: {queued} | claimed: {claimed} | held: {held} | تایپینگ: {typing}\n"
                    f"pending ابری: {pending_text} | وب‌هوک مسلح: {webhook_text} | سن ضربان: {_seconds_text(heartbeat_age)}\n"
                    "برای امنیت، فقط پیام‌های همین گفت‌وگو پردازش می‌شوند.")
     else:

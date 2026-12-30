@@ -36,6 +36,7 @@ FILES = [
     "scripts/transcribe-cf.py",
     "scripts/transcribe-voice.py",
     "scripts/release-manifest.py",
+    "scripts/test_worker_timeout_recovery.py",
     "scripts/stt-worker/worker.js",
     "scripts/stt-worker/deploy.py",
     "scripts/bridge.env.example",
