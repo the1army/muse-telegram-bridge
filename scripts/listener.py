@@ -1077,13 +1077,38 @@ def _stop_held_indicators(newest, reason, retries):
             os.unlink(TYPING_PATH)
     except Exception:
         pass
+    # Stamp the held marker atomically BEFORE editing the bubble
+    # (1.9.17): the held batch is no longer queued/claimed, so the
+    # orphan sweep must measure its 120s grace from held_at, never
+    # from the status file's old mtime — otherwise the sweep deletes
+    # the held notice almost immediately. The status lock is held
+    # only for the read+write and released before the API call,
+    # which takes the same lock itself (status -> outbox order and
+    # exactly-once are untouched; no network under any lock here).
+    info = None
     try:
-        info = json.load(open(STATUS_PATH))
+        ctx = (_locks.status_lock(STATUS_PATH)
+               if _locks is not None
+               else __import__("contextlib").nullcontext())
+        with ctx:
+            try:
+                cur = json.load(open(STATUS_PATH))
+            except Exception:
+                return
+            if str(cur.get("for_message_id")) != str(newest):
+                return  # not this batch's bubble (newer or older)
+            if not cur.get("status_message_id"):
+                return
+            cur = dict(cur)
+            cur["held"] = True
+            cur["held_at"] = time.time()
+            cur["held_reason"] = reason
+            cur["held_retries"] = retries
+            _atomic_write_json(STATUS_PATH, cur)
+            info = cur
     except Exception:
         return
-    if str(info.get("for_message_id")) != str(newest):
-        return  # not this batch's bubble (newer or older): leave it
-    if not info.get("status_message_id"):
+    if info is None:
         return
     try:
         api("editMessageText",
@@ -2647,14 +2672,14 @@ def main():
                 if "message_reaction" in upd:
                     try:
                         with HANDLE_LOCK:
-                            handle_reaction(upd["message_reaction"], st, upd.get("update_id"))
+                            handle_reaction(upd["message_reaction"], None, upd.get("update_id"))
                     except Exception as e:
                         log(f"handle_reaction error (update {upd.get('update_id')}): {e}")
                         _dead_letter(upd.get("message_reaction") or upd, e)
                 elif "callback_query" in upd:
                     try:
                         with HANDLE_LOCK:
-                            handle_callback(upd["callback_query"], st, upd.get("update_id"))
+                            handle_callback(upd["callback_query"], None, upd.get("update_id"))
                     except Exception as e:
                         log(f"handle_callback error (update {upd.get('update_id')}): {e}")
                         _dead_letter(upd.get("callback_query") or upd, e)

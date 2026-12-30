@@ -10,6 +10,10 @@ Rules, root-cause for the AB-BA deadlock hit on one install:
   deletes a bubble whose owner batch is still queued/claimed.
 - A true orphan (owner neither queued, claimed nor replied) is swept
   only after a 120-second grace period, never before.
+- A held batch's bubble (1.9.17) carries held/held_at in the status
+  file, stamped atomically when the batch is held; its grace runs
+  from held_at, never from the status file's older mtime, so the
+  held notice stays visible instead of being swept at once.
 No network or waiting happens under the queue lock; these locks are
 separate from it and are never taken while holding it in reverse order.
 """
@@ -88,15 +92,29 @@ def orphan_due(status_path, owner_active, now=None):
 
     owner_active: True while the owner batch is queued or claimed
     (unanswered) — such a bubble is always retained. Otherwise the
-    bubble is swept only once the status file is at least
-    ORPHAN_GRACE_SECONDS old."""
+    bubble is swept only once it is at least ORPHAN_GRACE_SECONDS
+    old. A held bubble (held marker in the status file, 1.9.17)
+    measures that age from held_at — the moment the batch was set
+    aside and the notice was put on the bubble — never from the
+    status file's mtime, which predates the hold and would sweep
+    the notice almost immediately. A held marker without a usable
+    held_at is retained (fail safe): the notice is intentional and
+    the next status/reply/cancel replaces it."""
     if owner_active:
         return False
+    moment = now if now is not None else time.time()
+    info = read_status(status_path)
+    if info.get("held"):
+        try:
+            held_at = float(info.get("held_at"))
+        except (TypeError, ValueError):
+            return False
+        return moment - held_at >= ORPHAN_GRACE_SECONDS
     try:
         mtime = os.path.getmtime(status_path)
     except OSError:
         return False
-    return (now if now is not None else time.time()) - mtime >= ORPHAN_GRACE_SECONDS
+    return moment - mtime >= ORPHAN_GRACE_SECONDS
 
 
 def read_status(status_path):
