@@ -35,6 +35,14 @@ def timing_path(state_dir=None):
     env = os.environ.get("TIMING_PATH")
     if env:
         return env
+    # Canonical state dir (1.9.19, P2-6): one directory for queue,
+    # claimed batches, outbox.lock and timing, whichever env a given
+    # process was started with. BRIDGE_STATE_DIR wins, then the queue
+    # directory (claimed batches live beside the queue), then the
+    # caller's state_dir.
+    canonical = os.environ.get("BRIDGE_STATE_DIR") or ""
+    if canonical:
+        return os.path.join(canonical, "telegram-timing.jsonl")
     if state_dir:
         return os.path.join(state_dir, "telegram-timing.jsonl")
     q = os.environ.get("QUEUE_PATH") or ""

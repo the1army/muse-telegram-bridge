@@ -135,15 +135,15 @@ def main():
               in hook)
         worker = open(os.path.join(ROOT, "worker.js"),
                       encoding="utf-8").read()
-        check("worker wake payload FIRST ACTION + fail-open",
-              "FIRST ACTION when you start executing" in worker
-              and "Timing is fail-open" in worker
-              and "do NOT retry or debug it" in worker)
-        check("worker version 1.9.18",
-              'BRIDGE_VERSION = "1.9.18"' in worker)
-        check("VERSION 1.9.18",
+        check("worker wake email timing points at hook payload",
+              "do not run timing-first-action from this email" in worker
+              and "timing-first-action <chat_id>" not in worker
+              and "fail-open" in worker)
+        check("worker version 1.9.19",
+              'BRIDGE_VERSION = "1.9.19"' in worker)
+        check("VERSION 1.9.19",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.18")
+              == "1.9.19")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"RESULT {PASS}/{FAIL}")

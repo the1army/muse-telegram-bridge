@@ -15,8 +15,11 @@ counts as the final reply (batch stays unanswered, is recovered by
 the 600s worker-timeout / failure-marker path with the 900s lease as
 backstop, and a later numeric final is not blocked as duplicate). A second send with
 the same --for — e.g. a duplicate worker wake answering the same
-message — is refused under a file lock held across check+send+record
-(REPLIED_PATH, default ./telegram-replied.jsonl). Text/file WITHOUT
+message — is refused by a file-lock gate checked before synthesis
+and again atomically with the durable "sending" reservation after
+it; the replied lock itself is never held across synthesis or the
+Telegram network call (1.9.19) (REPLIED_PATH, default
+./telegram-replied.jsonl). Text/file WITHOUT
 --for is refused outright: inferring the id from STATUS_PATH would
 misattribute a stale duplicate worker's late send to whatever newer
 message is live by then, deliver the old answer again, and block the
@@ -139,40 +142,102 @@ except Exception:  # lock discipline must never break sending
     _locks = None
 
 
+_BATCH_CACHE = {}
+_VOICE_WANT_CACHE = {}
+_STYLE_CACHE = {}
+
+
+def _batch_files(include_queue=True):
+    """Batch files for --for lookups, active first (1.9.19, P2-7).
+    The batch being answered is claimed (or still queued); archived
+    processing-* files are only a fallback and are capped to the 50
+    newest, so a long-lived install does not glob+read its whole
+    archive on every send, inside the replied lock."""
+    import glob as _glob
+    state = _state_dir()
+    files = []
+    pats = ["claimed-*.jsonl"]
+    if include_queue:
+        pats.append("queue.jsonl")
+        pats.append("telegram-queue.jsonl")
+    for pat in pats:
+        try:
+            files += _glob.glob(os.path.join(state, pat))
+        except Exception:
+            pass
+    try:
+        archived = _glob.glob(os.path.join(state, "processing-*.jsonl"))
+    except Exception:
+        archived = []
+    def _mt(path):
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0
+    files += sorted(archived, key=_mt, reverse=True)[:50]
+    return sorted(files, key=_mt, reverse=True)
+
+
+def _find_batch(for_id):
+    """(rows, ids, retry) for the --for batch, cached per process:
+    one send asks for the same batch several times (voice decision,
+    style, reserve/status/sent timing) and the batch cannot change
+    under it. Rows are the parsed dict lines of the matching file."""
+    base = str(for_id).removesuffix("-file")
+    if base in _BATCH_CACHE:
+        return _BATCH_CACHE[base]
+    target = int(base) if base.isdigit() else None
+    found = ([], [base], 0)
+    for path in _batch_files():
+        rows = []
+        try:
+            with open(path) as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(rec, dict):
+                        rows.append(rec)
+        except OSError:
+            continue
+        if not rows:
+            continue
+        ids = []
+        retry = 0
+        for rec in rows:
+            key = rec.get("reply_for")
+            if key is None or str(key) == "":
+                key = rec.get("message_id")
+            if key is not None:
+                ids.append(str(key))
+            stamp = rec.get("_recovery")
+            if isinstance(stamp, dict):
+                try:
+                    retry = max(retry, int(stamp.get("retries") or 0))
+                except Exception:
+                    pass
+        if target is not None:
+            mids = [r.get("message_id") for r in rows
+                    if isinstance(r.get("message_id"), int)]
+            if not mids or target not in mids or max(mids) != target:
+                continue
+        elif not ids or ids[-1] != base:
+            continue
+        found = (rows, ids or [base], retry)
+        break
+    _BATCH_CACHE[base] = found
+    return found
+
+
 def _timing_record(stage, for_id, retry=0):
     if _timing is None or for_id is None:
         return
     try:
-        base = str(for_id).removesuffix("-file")
-        ids, found_retry = [base], retry
-        import glob as _glob
-        for pat in ("claimed-*.jsonl", "processing-*.jsonl"):
-            for path in _glob.glob(os.path.join(_state_dir(), pat)):
-                batch, bretry = [], 0
-                try:
-                    for line in open(path):
-                        if not line.strip():
-                            continue
-                        rec = json.loads(line)
-                        if not isinstance(rec, dict):
-                            continue
-                        key = rec.get("reply_for")
-                        if key is None or str(key) == "":
-                            key = rec.get("message_id")
-                        if key is not None:
-                            batch.append(str(key))
-                        stamp = rec.get("_recovery")
-                        if isinstance(stamp, dict):
-                            bretry = max(bretry,
-                                         int(stamp.get("retries") or 0))
-                except Exception:
-                    continue
-                if batch and batch[-1] == base:
-                    ids, found_retry = batch, bretry
-                    break
-            if len(ids) > 1 or found_retry:
-                break
-        _timing.record(stage, ids, retry=found_retry,
+        _rows, ids, found_retry = _find_batch(for_id)
+        _timing.record(stage, ids, retry=found_retry or retry,
                        state_dir=_state_dir())
     except Exception:
         pass
@@ -185,7 +250,23 @@ def _timing_record(stage, for_id, retry=0):
 # Never put the raw bot token in env, files, chat or logs.
 import sys as _sys
 _sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-from dynamic_credentials import dynamic_credential_entry, ensure_allowed_url, read_json_response
+try:
+    from dynamic_credentials import (dynamic_credential_entry,
+                                     ensure_allowed_url, read_json_response)
+except Exception:  # outside Muse (tests, fresh checkout): import must
+    # still work; only a real Telegram call needs the credential helper.
+    def dynamic_credential_entry(name):
+        raise RuntimeError(
+            "dynamic_credentials helper is unavailable in this "
+            "environment; run inside Muse with the Secure Vault "
+            "connection configured")
+    def ensure_allowed_url(url, hosts):
+        from urllib.parse import urlparse
+        if urlparse(url).hostname not in hosts:
+            raise RuntimeError("URL host is not allowlisted")
+        return url
+    def read_json_response(resp):
+        return json.loads(resp.read().decode("utf-8", "replace"))
 
 TELEGRAM_CRED = os.environ.get("TELEGRAM_CRED", "custom.telegram-bridge")
 TELEGRAM_HOST = "api.telegram.org"
@@ -228,9 +309,7 @@ def call(method, payload=None, files=None):
     # 1.9.13 deadlock discipline: outbox lock only around the real
     # send call; status lock for status edits/deletes; fixed order
     # status -> outbox, never reverse.
-    ctx = (_locks.lock_for_method(
-        method, STATUS_PATH,
-        os.path.dirname(os.path.abspath(REPLIED_PATH)))
+    ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
         if _locks is not None else __import__("contextlib").nullcontext())
     with ctx:
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -314,6 +393,21 @@ class _GeminiError(RuntimeError):
         return self.code in (400, 401, 403)
 
 def _state_dir():
+    """Canonical bridge state directory (1.9.19, P2-6): queue, claimed
+    batches, outbox.lock and the timing log all live in ONE directory,
+    whichever env this process was started with. BRIDGE_STATE_DIR
+    wins; otherwise the queue directory (claimed batches sit beside
+    the queue); REPLIED_PATH's directory is only the last fallback.
+    The listener derives the same directory, so a split QUEUE_PATH /
+    REPLIED_PATH layout can no longer create two outbox locks or two
+    timing logs."""
+    env = os.environ.get("BRIDGE_STATE_DIR") or ""
+    if env:
+        return os.path.dirname(os.path.abspath(
+            os.path.join(env, "queue.jsonl")))
+    queue = os.environ.get("QUEUE_PATH") or ""
+    if queue:
+        return os.path.dirname(os.path.abspath(queue))
     return os.path.dirname(os.path.abspath(REPLIED_PATH))
 
 def ensure_refresher():
@@ -452,30 +546,32 @@ def clear_status(chat_id, for_id=None):
 
 
 
+def _voice_reply_enabled():
+    """Text-only switch (1.9.19, B-6): BRIDGE_VOICE_REPLY=off turns
+    every voice reply off, including voice-to-voice and an explicit
+    voice command (it is sent as text instead). Unset = enabled, so
+    existing installs that already have voice keep it untouched; a
+    fresh install that answers "text only" sets it to off and needs
+    no Gemini key at all."""
+    val = (os.environ.get("BRIDGE_VOICE_REPLY") or "").strip().lower()
+    if not val:
+        val = (_bridge_config_value("BRIDGE_VOICE_REPLY")
+               or "").strip().lower()
+    return val not in ("off", "0", "false", "no", "text", "text-only",
+                       "text_only", "never")
+
+
 def _reply_wants_voice(for_id):
     """Incoming voice/audio/video_note or explicit voice ask => voice
     reply (1.2.5, hardened 1.3.1): target must be the batch max id,
-    every state file is checked, corrupt/non-dict rows are skipped,
-    negative intent ("ویس نفرست") wins, more ask phrases."""
+    negative intent ("ویس نفرست") wins. Cached per process and read
+    from the shared batch lookup (1.9.19, P2-7)."""
+    if not _voice_reply_enabled():
+        return False
     base = str(for_id).removesuffix("-file")
-    target = int(base) if base.isdigit() else None
-    state = _state_dir()
-    import glob as _g
-    pats = [os.path.join(state, "claimed-*.jsonl"),
-            os.path.join(state, "queue.jsonl"),
-            os.path.join(state, "processing-*.jsonl")]
-    files = []
-    for p in pats:
-        try:
-            files += _g.glob(p)
-        except Exception:
-            pass
-    def _mt(p):
-        try:
-            return os.path.getmtime(p)
-        except OSError:
-            return 0
-    files = sorted(files, key=_mt, reverse=True)
+    if base in _VOICE_WANT_CACHE:
+        return _VOICE_WANT_CACHE[base]
+    rows, _ids, _retry = _find_batch(for_id)
     ask = re.compile(
         r"(با صدا|صوتی جواب|ویس بده|ویس بفرست|صداتو بفرست|صدا بفرست|"
         r"با ویس جواب بده|ویس جواب بده|voice please|reply (?:with )?voice|"
@@ -484,46 +580,26 @@ def _reply_wants_voice(for_id):
         r"(ویس نفرست|صدا نفرست|با صدا جواب نده|ویس نده|متن بفرست|"
         r"متنی جواب بده|نوشته بفرست|no voice|don'?t send voice|text only)",
         re.I)
-    for path in files:
-        try:
-            rows = []
-            with open(path) as fh:
-                for line in fh:
-                    if not line.strip():
-                        continue
-                    try:
-                        r = json.loads(line)
-                    except Exception:
-                        continue
-                    if isinstance(r, dict):
-                        rows.append(r)
-        except OSError:
-            continue
-        keys = [str(r.get("reply_for") or r.get("message_id")) for r in rows
-                if r.get("reply_for") is not None or r.get("message_id") is not None]
-        if target is not None:
-            ids = [r.get("message_id") for r in rows
-                   if isinstance(r.get("message_id"), int)]
-            if target not in ids or not ids or max(ids) != target:
-                continue
-        elif not keys or keys[-1] != base:
-            continue
-        for r in rows:
-            txt = ((r.get("text") or "") + " " +
-                   (r.get("transcript") or "") + " " +
-                   (r.get("caption") or ""))
-            if neg.search(txt):
-                return False
-        for r in rows:
-            if r.get("attachment") in ("voice", "audio", "video_note"):
-                return True
-            txt = ((r.get("text") or "") + " " +
-                   (r.get("transcript") or "") + " " +
-                   (r.get("caption") or ""))
-            if ask.search(txt):
-                return True
-        return False
-    return False
+    result = False
+    for r in rows:
+        txt = ((r.get("text") or "") + " " +
+               (r.get("transcript") or "") + " " +
+               (r.get("caption") or ""))
+        if neg.search(txt):
+            _VOICE_WANT_CACHE[base] = False
+            return False
+    for r in rows:
+        if r.get("attachment") in ("voice", "audio", "video_note"):
+            result = True
+            break
+        txt = ((r.get("text") or "") + " " +
+               (r.get("transcript") or "") + " " +
+               (r.get("caption") or ""))
+        if ask.search(txt):
+            result = True
+            break
+    _VOICE_WANT_CACHE[base] = result
+    return result
 
 
 # Per-reply requested voice style (1.9.9): when the owner asks for a
@@ -565,65 +641,54 @@ def _style_from_text(txt):
     if m and _VOICE_STYLE_CTX.search(txt):
         found.append(f"با لهجه {m.group(1)} حرف بزن")
     if not found:
-        m = (re.search(r"صدا(?:ت|تو|ی)?\s+(.{2,40}?)\s+کن", txt)
-             or re.search(r"با\s+(.{2,40}?)\s+(?:حرف بزن|جواب بده|بگو)", txt)
-             or re.search(r"لحن\s+(.{2,40}?)\s+(?:داشته باش|بگیر|باشه)", txt))
-        if m:
+        # Generic patterns need a tone hint (1.9.19, P2-5): ordinary
+        # sentences like "با من حرف بزن" / "با سعید حرف بزن" /
+        # "صداتو قطع کن" are conversation, not a requested tone, and
+        # must not become "لحن: من" in the synthesis style.
+        _stop = {"من", "تو", "شما", "او", "ما", "خودت", "خودم", "باهام",
+                 "باهات", "صدا", "ویس", "متن", "قطع", "وصل", "زیاد",
+                 "کم", "همه", "کسی", "اونا", "این", "اون"}
+        _hint = re.compile(
+            r"(لحن|صدا|لهجه|ترنم|ناز|شیطنت|عشوه|محبت|مهربون|آرامش|"
+            r"هیجان|غم|شادی|شاد|خنده|گریه|زمزمه|آواز|بچه|دختر|مردانه|"
+            r"زنانه|رسمی|خودمونی|محاوره|کتابی|شاعرانه|لالایی|خواب|"
+            r"خسته|عصبانی|جدی|شوخی|طنز|بلند|آروم|آهسته|یواش|تند|سریع|"
+            r"گونه|طور|وار|انه|لوس|بغض|پرانرژی|احساسی|گرم|سرد|خشک)")
+        for pat, need_hint in (
+                (r"صدا(?:ت|تو|ی)?\s+(.{2,40}?)\s+کن", True),
+                (r"با\s+(.{2,40}?)\s+(?:حرف بزن|جواب بده|بگو)", True),
+                (r"لحن\s+(.{2,40}?)\s+(?:داشته باش|بگیر|باشه)", False)):
+            m = re.search(pat, txt)
+            if not m:
+                continue
             desc = m.group(1).strip(" ،.")
-            if desc and desc not in ("صدا", "ویس", "متن") and "خاص" not in desc:
-                found.append(f"دقیقاً با این لحن درخواستی کاربر بخون: {desc}")
+            words = desc.split()
+            if (not desc or desc in _stop or "خاص" in desc
+                    or (words and words[0] in _stop)
+                    or (need_hint and not _hint.search(desc))):
+                continue
+            found.append(f"دقیقاً با این لحن درخواستی کاربر بخون: {desc}")
+            break
     return "؛ ".join(found)
 
 def _requested_voice_style(for_id):
-    """Tone the owner asked for in the --for batch, or '' (1.9.9)."""
+    """Tone the owner asked for in the --for batch, or '' (1.9.9).
+    Cached, shared batch lookup (1.9.19, P2-7)."""
     base = str(for_id).removesuffix("-file")
-    target = int(base) if base.isdigit() else None
-    state = _state_dir()
-    import glob as _g
-    files = []
-    for p in (os.path.join(state, "claimed-*.jsonl"),
-              os.path.join(state, "queue.jsonl"),
-              os.path.join(state, "processing-*.jsonl")):
-        try:
-            files += _g.glob(p)
-        except Exception:
-            pass
-    files = sorted(files, key=lambda p: os.path.getmtime(p)
-                   if os.path.exists(p) else 0, reverse=True)
-    for path in files:
-        try:
-            rows = []
-            with open(path) as fh:
-                for line in fh:
-                    if line.strip():
-                        try:
-                            r = json.loads(line)
-                        except Exception:
-                            continue
-                        if isinstance(r, dict):
-                            rows.append(r)
-        except OSError:
-            continue
-        ids = [r.get("message_id") for r in rows
-               if isinstance(r.get("message_id"), int)]
-        if target is not None:
-            if target not in ids or not ids or max(ids) != target:
-                continue
-        else:
-            keys = [str(r.get("reply_for") or r.get("message_id"))
-                    for r in rows]
-            if not keys or keys[-1] != base:
-                continue
-        styles = []
-        for r in rows:
-            txt = ((r.get("text") or "") + " " +
-                   (r.get("transcript") or "") + " " +
-                   (r.get("caption") or ""))
-            s = _style_from_text(txt)
-            if s and s not in styles:
-                styles.append(s)
-        return "؛ ".join(styles)
-    return ""
+    if base in _STYLE_CACHE:
+        return _STYLE_CACHE[base]
+    rows, _ids, _retry = _find_batch(for_id)
+    styles = []
+    for r in rows:
+        txt = ((r.get("text") or "") + " " +
+               (r.get("transcript") or "") + " " +
+               (r.get("caption") or ""))
+        st = _style_from_text(txt)
+        if st and st not in styles:
+            styles.append(st)
+    result = "؛ ".join(styles)
+    _STYLE_CACHE[base] = result
+    return result
 
 
 def _replied_done(path):
@@ -873,7 +938,8 @@ def _bridge_config_value(key):
     used to fall back to the female Aoede default on a male (Puck)
     install. Env wins; config.env beside the script / in BRIDGE_DIR
     is the persisted choice. Only voice/style keys are read."""
-    if key not in ("BRIDGE_GEMINI_VOICE", "BRIDGE_GEMINI_STYLE"):
+    if key not in ("BRIDGE_GEMINI_VOICE", "BRIDGE_GEMINI_STYLE",
+                   "BRIDGE_VOICE_REPLY"):
         return ""
     cands = []
     bd = os.environ.get("BRIDGE_DIR", "").strip()
@@ -1259,14 +1325,63 @@ def _edit_live_status(chat_id, for_id, text):
             out = call("editMessageText",
                        {"chat_id": chat_id,
                         "message_id": info["status_message_id"],
-                        "text": text})
+                        "text": text,
+                        "reply_markup": STATUS_CANCEL_MARKUP})
+            if not out.get("ok"):
+                # 1.9.19 (P2-4): the 1.9.3 changelog promised a fresh
+                # bubble with the same text + glass cancel when the
+                # edit fails because the bubble is gone; that was
+                # never implemented and STATUS_CANCEL_MARKUP sat
+                # unused. Recreate only on a definite not-found (a
+                # "message is not modified" or a network ambiguity
+                # must never spawn a second bubble), and only while
+                # the status file still points at that same dead
+                # bubble for this same message.
+                desc = str(out.get("description") or "").lower()
+                if not any(k in desc for k in (
+                        "message to edit not found", "message_id_invalid",
+                        "message not found", "message can't be edited",
+                        "message can not be edited")):
+                    return False
+                try:
+                    cur = json.load(open(STATUS_PATH))
+                except Exception:
+                    cur = None
+                if (cur is not None
+                        and str(cur.get("for_message_id")) == str(for_id)
+                        and cur.get("status_message_id")
+                        != info.get("status_message_id")):
+                    return False  # someone already recreated it
+                if (cur is not None
+                        and str(cur.get("for_message_id")).isdigit()
+                        and str(for_id).isdigit()
+                        and int(cur["for_message_id"]) > int(for_id)):
+                    return False  # newer message's bubble now
+                out = call("sendMessage",
+                           {"chat_id": chat_id, "text": text,
+                            "reply_markup": STATUS_CANCEL_MARKUP})
+                if out.get("ok"):
+                    parent = os.path.dirname(os.path.abspath(STATUS_PATH))
+                    os.makedirs(parent, exist_ok=True)
+                    tmp = STATUS_PATH + ".tmp"
+                    with open(tmp, "w") as f:
+                        json.dump(
+                            {"chat_id": int(chat_id),
+                             "status_message_id":
+                                 (out.get("result") or {}).get("message_id"),
+                             "for_message_id":
+                                 int(for_id) if str(for_id).isdigit()
+                                 else for_id}, f)
+                    os.replace(tmp, STATUS_PATH)
         else:
             done, through = _replied_done(REPLIED_PATH)
             if _is_done(for_id, done, through) or (
                     str(for_id).isdigit() and (through > int(for_id) or any(
                         d.isdigit() and int(d) > int(for_id) for d in done))):
                 return False
-            out = call("sendMessage", {"chat_id": chat_id, "text": text})
+            out = call("sendMessage",
+                       {"chat_id": chat_id, "text": text,
+                        "reply_markup": STATUS_CANCEL_MARKUP})
             if out.get("ok"):
                 parent = os.path.dirname(os.path.abspath(STATUS_PATH))
                 os.makedirs(parent, exist_ok=True)
@@ -1430,8 +1545,16 @@ def _tg_file(method, fields, field, filename, ctype, payload):
     req = urllib.request.Request(
         api_url(method), data=body, method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return read_json_response(resp)
+    # 1.9.19 (P1-2): the real file/voice send takes the outbox lock
+    # exactly like call() does for sendMessage; before this the lock
+    # covered only text sends and the long multipart upload ran
+    # unserialized. Lock is held only around the network call itself.
+    ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
+           if _locks is not None
+           else __import__("contextlib").nullcontext())
+    with ctx:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return read_json_response(resp)
 
 def _allowed_chat(chat_id):
     allowed = os.environ.get("ALLOWED_USER_ID", "").strip()
@@ -1850,6 +1973,15 @@ def main():
         if not text:
             _emit({"ok": False, "error": "text is empty; nothing sent, --for not consumed"})
             return 2
+        if len(text) > MAX_TEXT_LEN:
+            # 1.9.19 (P2-1): checked before the voice/intro branch, so
+            # a >4096 answer to a voice message is refused up front
+            # instead of sending the spoken intro and then having
+            # Telegram reject the text with --for already consumed.
+            _emit({"ok": False, "error": f"text {len(text)} chars over {MAX_TEXT_LEN}; shorten/split is not possible in one bubble, resend shorter with same --for; nothing sent, --for not consumed"})
+            return 2
+        if kind == "voice" and not _voice_reply_enabled():
+            kind = "text"  # text-only install (B-6): voice command = text
         if kind == "text" and not force_text and _reply_wants_voice(for_id):
             kind = "voice"
         if force_text:
@@ -1865,31 +1997,52 @@ def main():
                 _emit({"ok": False, "error": verr[0], "detail": verr[1],
                        "for": for_id, "attempt_recorded": False})
                 return 2
-        elif len(text) > MAX_TEXT_LEN:
-            _emit({"ok": False, "error": f"text {len(text)} chars over {MAX_TEXT_LEN}; shorten/split is not possible in one bubble, resend shorter with same --for; nothing sent, --for not consumed"})
-            return 2
-    # Duplicate / attempt gate under lock (after validation).
+    # Duplicate / attempt gate (after validation). 1.9.19 (P1-2/P2-7):
+    # the replied lock is held only for the gate checks, the durable
+    # "sending" reservation and the final record — never across
+    # synthesis, sleeps or the Telegram network call, where it used
+    # to block every other send/recovery for the whole upload. The
+    # gate is checked before synthesis (fast duplicate refusal) and
+    # again after it, atomically with the reservation, so a racing
+    # duplicate worker still cannot produce a second final reply:
+    # whoever reserves "sending" first wins, the other sees the
+    # locked attempt and returns duplicate. A process dying during
+    # synthesis has reserved nothing, so recovery can still requeue.
+    style_extra = voice_style or _requested_voice_style(for_id) or None
     parent = os.path.dirname(os.path.abspath(replied_path))
     os.makedirs(parent, exist_ok=True)
     lock_f = open(replied_path + ".lock", "a+")
-    fcntl.flock(lock_f, fcntl.LOCK_EX)
-    done, through = _replied_done(replied_path)
-    if _is_done(for_id, done, through):
+
+    def _replied_lock():
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+
+    def _replied_unlock():
+        fcntl.flock(lock_f, fcntl.LOCK_UN)
+
+    def _final_gate():
+        """Caller holds the replied lock. None = proceed; otherwise
+        (emit_obj, exit_code) for a refused duplicate/locked final."""
+        done, through = _replied_done(replied_path)
+        if _is_done(for_id, done, through):
+            return ({"ok": True, "duplicate": True, "for": for_id}, 0)
+        attempts = _read_attempts(replied_path, for_id)
+        if attempts and attempts[-1].get("state") in (
+                "sending", "ambiguous", "failed-terminal"):
+            return ({"ok": True, "duplicate": True,
+                     "locked_final": True, "for": for_id}, 0)
+        if sum(1 for r in attempts if r.get("state") == "failed") >= 3:
+            _record_attempt(replied_path, for_id, "failed-terminal")
+            return ({"ok": False, "locked_final": True,
+                     "for": for_id}, 1)
+        return None
+
+    _replied_lock()
+    _blocked = _final_gate()
+    _replied_unlock()
+    if _blocked is not None:
         _sweep_orphans(chat_id, for_id)
-        _emit({"ok": True, "duplicate": True, "for": for_id})
-        return 0
-    attempts = _read_attempts(replied_path, for_id)
-    if attempts and attempts[-1].get("state") in (
-            "sending", "ambiguous", "failed-terminal"):
-        _sweep_orphans(chat_id, for_id)
-        _emit({"ok": True, "duplicate": True, "locked_final": True,
-               "for": for_id})
-        return 0
-    if sum(1 for r in attempts if r.get("state") == "failed") >= 3:
-        _record_attempt(replied_path, for_id, "failed-terminal")
-        _emit({"ok": False, "locked_final": True, "for": for_id})
-        return 1
-    style_extra = voice_style or _requested_voice_style(for_id) or None
+        _emit(_blocked[0])
+        return _blocked[1]
     voice_bytes = None
     intro_bytes = None
     intro_message_id = None
@@ -1933,8 +2086,18 @@ def main():
             synth_error = type(_intro_e).__name__
             intro_bytes = None  # text still goes, exactly once
         _wait_fallback_notice(notice_state)
-    # Reserve only now: request fully built/validated above.
-    _record_attempt(replied_path, for_id, "sending")
+    # Reserve only now: request fully built/validated/synthesized
+    # above. Re-check the gate and write the durable reservation in
+    # the same replied-lock hold, then release before any network.
+    _replied_lock()
+    _blocked = _final_gate()
+    if _blocked is None:
+        _record_attempt(replied_path, for_id, "sending")
+    _replied_unlock()
+    if _blocked is not None:
+        _sweep_orphans(chat_id, for_id)
+        _emit(_blocked[0])
+        return _blocked[1]
     _timing_record("reserve", for_id)
     try:
         tinfo = json.load(open(typing_path))
@@ -1986,12 +2149,15 @@ def main():
                           {"chat_id": chat_id, "text": text,
                            "reply_markup": buttons_markup or KEYBOARD_MARKUP})
     except Exception as e:
+        _replied_lock()
         _record_attempt(replied_path, for_id, "ambiguous")
+        _replied_unlock()
         _sweep_orphans(chat_id, for_id)
         _emit({"ok": False, "ambiguous": True, "locked_final": True,
                "for": for_id, "error": _safe_error(e)})
         return 1
     if out.get("ok"):
+        _replied_lock()
         with open(replied_path, "a") as f:
             f.write(json.dumps(
                 {"for": for_id, "ts": int(time.time()),
@@ -2006,16 +2172,19 @@ def main():
             ) + "\n")
             f.flush(); os.fsync(f.fileno())
         _record_attempt(replied_path, for_id, "sent")
+        _replied_unlock()
         _timing_record("telegram_sent", for_id)
         _sweep_orphans(chat_id, for_id)
         _emit({"ok": True,
                "message_id": (out.get("result") or {}).get("message_id"),
                **({"voice_fallback_text": True} if voice_fallback else {})})
         return 0
+    _replied_lock()
     fails = sum(1 for r in _read_attempts(replied_path, for_id)
                 if r.get("state") == "failed") + 1
     _record_attempt(replied_path, for_id,
                     "failed-terminal" if fails >= 3 else "failed")
+    _replied_unlock()
     if fails >= 3:
         _sweep_orphans(chat_id, for_id)
     _emit({"ok": False, "for": for_id,

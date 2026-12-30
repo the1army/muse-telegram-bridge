@@ -197,7 +197,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.18";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.19";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -316,7 +316,13 @@ async function wakeEmail(env, opts = {}) {
         "صف را از پل کلودفلر بردار و جواب را فقط در تلگرام بده.",
       ];
     }
-    lines.unshift("FIRST ACTION when you start executing (before any other tool call, file/memory/queue read or search): run the send script timing-first-action <chat_id> --for <reply_for> exactly once for the claimed batch. Timing is fail-open: whatever it returns, do NOT retry or debug it and do NOT read config/env/files to fix it; answer immediately, a timing failure must never delay the reply.");
+    // 1.9.19 (P2-2): this email carries no chat_id/reply_for and, in
+    // the pending (sleep) path, no claimed batch exists yet — the
+    // old FIRST ACTION line told the agent to run timing-first-action
+    // with placeholders it could not fill before reading anything.
+    // The executable instruction lives in the hook payload, which
+    // has the real ids; the email only points at it.
+    lines.unshift("TIMING: do not run timing-first-action from this email — it has no chat_id/reply_for and no batch is claimed yet. When the hook payload arrives, its FIRST ACTION instruction carries the real chat_id and reply_for; run exactly that, once, fail-open (never retry/debug it, never delay the reply for it).");
     let out;
     try {
       out = await smtpSend(env, subject, lines.join("\n"));
@@ -804,14 +810,32 @@ async function storeReaction(env, upd) {
 // now pulses a Durable Object alarm set exactly SLEEP_AFTER after that
 // beat; the alarm runs the same watchdogTick the cron runs. Cron stays
 // as fallback (binding absent / alarm failure). Constants unchanged:
-// AWAKE_WINDOW=45, SLEEP_AFTER=60, poll gate 45 (safe margins kept).
+// AWAKE_WINDOW=SLEEP_AFTER=LEASE_TTL=35 (aligned 1.9.5), poll gate 45.
 async function pulseWatchdog(env) {
   if (!env.WATCHDOG) return "no-binding";
   try {
     const stub = env.WATCHDOG.get(env.WATCHDOG.idFromName("watchdog"));
     const r = await stub.fetch("https://watchdog/beat", { method: "POST" });
-    return r && r.ok ? "alarm-set" : "alarm-fail";
-  } catch (e) { return "alarm-fail"; }
+    if (r && r.ok) {
+      // Clear a recorded pulse failure once pulses work again
+      // (1.9.19, P2-8: the failure used to be swallowed whole).
+      try {
+        if (await getMeta(env, "watchdog_pulse_error"))
+          await deleteMeta(env, ["watchdog_pulse_error"]);
+      } catch (e) {}
+      return "alarm-set";
+    }
+    throw new Error("watchdog beat HTTP " + (r && r.status));
+  } catch (e) {
+    // Observable, not swallowed: health exposes watchdog_pulse_error
+    // and the cron fallback still arms the webhook meanwhile.
+    try { console.error("pulseWatchdog failed:", safeErr(e, "watchdog")); } catch (e2) {}
+    try {
+      await setMeta(env, "watchdog_pulse_error",
+        Math.floor(Date.now() / 1000) + ":" + safeErr(e, "watchdog"));
+    } catch (e2) {}
+    return "alarm-fail";
+  }
 }
 async function watchdogStatus(env) {
   if (!env.WATCHDOG) return null;
@@ -896,6 +920,7 @@ export default {
                   wake_email: !!env.WAKE_EMAIL, from_email: !!env.FROM_EMAIL },
         last_poll_age_secs: heartbeatAge,
         watchdog_last_beat_age_secs: await (async () => { const wd = await watchdogStatus(env); return wd && wd.last_beat ? Math.max(0, Math.floor((Date.now() - wd.last_beat) / 1000)) : null; })(),
+        watchdog_pulse_error: await getMeta(env, "watchdog_pulse_error").catch(() => null),
         commands: await (async () => { try {
           const g = await tg(env, "getMyCommands",
             { scope: { type: "all_private_chats" } });
@@ -1465,14 +1490,25 @@ export class WatchdogAlarm {
     const last = Number(await this.state.storage.get("last_beat")) || 0;
     const now = Date.now();
     if (last && now - last < (SLEEP_AFTER - 2) * 1000) {
-      await this.state.storage.setAlarm(last + SLEEP_AFTER * 1000);
+      // Early alarm (a newer beat already pushed the deadline out):
+      // reschedule to the lease expiry, but never overwrite an
+      // earlier alarm a beat set in the meantime (1.9.19, P2-8).
+      const target = last + SLEEP_AFTER * 1000;
+      const existing = await this.state.storage.getAlarm();
+      if (!existing || existing > target)
+        await this.state.storage.setAlarm(target);
       return;
     }
     await ensureSchema(this.env);
     await watchdogTick(this.env, null, "alarm");
     // Keep ticking every 60s while asleep (arm backoff / wake retries),
-    // anchored to the transition, not the cron phase. A heartbeat
-    // fetch pushes this alarm out again.
-    await this.state.storage.setAlarm(Date.now() + 60000);
+    // anchored to the transition, not the cron phase. But a heartbeat
+    // that landed DURING the tick already set its own alarm at
+    // last_beat+35s; overwriting it with now+60s delayed the exact
+    // transition by up to ~25s (P2-8). Keep any sooner future alarm.
+    const existing = await this.state.storage.getAlarm();
+    const target = Date.now() + 60000;
+    if (!existing || existing <= Date.now() || existing > target)
+      await this.state.storage.setAlarm(target);
   }
 }

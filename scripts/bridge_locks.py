@@ -29,7 +29,9 @@ _SEND_METHODS = {
     "sendMessage", "sendPhoto", "sendVoice", "sendAudio", "sendDocument",
     "sendVideo", "sendAnimation", "sendSticker", "sendMediaGroup",
 }
-_STATUS_METHODS = {"editMessageText", "editMessageCaption", "deleteMessage"}
+_STATUS_METHODS = {"editMessageText", "editMessageCaption",
+                   "editMessageReplyMarkup", "editMessageMedia",
+                   "deleteMessage"}
 
 
 def status_lock_path(status_path):

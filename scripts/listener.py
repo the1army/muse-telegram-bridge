@@ -76,7 +76,7 @@ def _timing_record(stage, ids, retry=0, ts=None):
         return
     try:
         _timing.record(stage, ids, retry=retry, ts=ts,
-                       state_dir=os.path.dirname(os.path.abspath(QUEUE_PATH)))
+                       state_dir=_state_dir())
     except Exception:
         pass
 
@@ -88,7 +88,23 @@ def _timing_record(stage, ids, retry=0, ts=None):
 # Never put the raw bot token in env, files, chat or logs.
 import sys as _sys
 _sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-from dynamic_credentials import dynamic_credential_entry, ensure_allowed_url, read_json_response
+try:
+    from dynamic_credentials import (dynamic_credential_entry,
+                                     ensure_allowed_url, read_json_response)
+except Exception:  # outside Muse (tests, fresh checkout): import must
+    # still work; only a real Telegram call needs the credential helper.
+    def dynamic_credential_entry(name):
+        raise RuntimeError(
+            "dynamic_credentials helper is unavailable in this "
+            "environment; run inside Muse with the Secure Vault "
+            "connection configured")
+    def ensure_allowed_url(url, hosts):
+        from urllib.parse import urlparse
+        if urlparse(url).hostname not in hosts:
+            raise RuntimeError("URL host is not allowlisted")
+        return url
+    def read_json_response(resp):
+        return json.loads(resp.read().decode("utf-8", "replace"))
 
 TELEGRAM_CRED = os.environ.get("TELEGRAM_CRED", "custom.telegram-bridge")
 TELEGRAM_HOST = "api.telegram.org"
@@ -246,9 +262,7 @@ def api(method, params=None, timeout=70):
     # order status -> outbox; never the reverse (no AB-BA).
     data = urllib.parse.urlencode(params or {}).encode()
     req = urllib.request.Request(api_url(method), data=data)
-    ctx = (_locks.lock_for_method(
-        method, STATUS_PATH,
-        os.path.dirname(os.path.abspath(QUEUE_PATH)))
+    ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
         if _locks is not None else __import__("contextlib").nullcontext())
     with ctx:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -574,6 +588,15 @@ def bridge_secret():
 
 # --- 1.1.1: cancel tombstone, replied sentinel, 30d retention ---
 def _state_dir():
+    """Canonical bridge state directory (1.9.19, P2-6): the same
+    directory send-telegram.py derives — BRIDGE_STATE_DIR wins,
+    otherwise the queue directory. Outbox lock, timing log, claimed
+    batches and retry counters all live here, so a split QUEUE_PATH /
+    REPLIED_PATH layout cannot create two locks or two logs."""
+    env = os.environ.get("BRIDGE_STATE_DIR") or ""
+    if env:
+        return os.path.dirname(os.path.abspath(
+            os.path.join(env, "queue.jsonl")))
     return os.path.dirname(os.path.abspath(QUEUE_PATH))
 def _cancel_tombstone_path():
     return os.path.join(_state_dir(),"cancel-tombstone.json")
@@ -974,12 +997,38 @@ def _read_claim_attempts(state_dir):
         return {}
 
 
-def _claim_retries(state_dir, ids):
-    rec = _read_claim_attempts(state_dir).get(_batch_key_sorted(ids)) or {}
-    try:
-        return max(0, int(rec.get("retries") or 0))
-    except Exception:
-        return 0
+def _claim_retries(state_dir, ids, items=None):
+    """Retry count for this batch (1.9.19, P2-3). The counter used to
+    be keyed by the exact sorted id set, so a returned batch merging
+    with a newer queued message changed the key and reset retries
+    to zero — more than 2 retries with a steady stream of new
+    messages. Now the count is the max over: the exact key, any
+    recorded batch whose ids are a subset of this one (the returned
+    part of a merge), and the _recovery stamps the items themselves
+    carry. Merging can never lower it."""
+    idset = {str(i) for i in ids}
+    best = 0
+    for key, rec in _read_claim_attempts(state_dir).items():
+        if not isinstance(rec, dict):
+            continue
+        rec_ids = rec.get("ids")
+        if isinstance(rec_ids, list) and rec_ids:
+            rec_set = {str(i) for i in rec_ids}
+        else:
+            rec_set = {k for k in str(key).split(",") if k}
+        if rec_set and rec_set <= idset:
+            try:
+                best = max(best, int(rec.get("retries") or 0))
+            except Exception:
+                pass
+    for item in items or []:
+        stamp = item.get("_recovery") if isinstance(item, dict) else None
+        if isinstance(stamp, dict):
+            try:
+                best = max(best, int(stamp.get("retries") or 0))
+            except Exception:
+                pass
+    return best
 
 
 def _write_claim_attempts(state_dir, attempts):
@@ -987,10 +1036,22 @@ def _write_claim_attempts(state_dir, attempts):
 
 
 def _clear_claim_attempts(state_dir, ids):
-    """Drop the retry counter for a finished batch. Caller holds the
-    queue lock (the counter is only written under it)."""
+    """Drop retry counters for a finished batch, including subset
+    records left by a merge (1.9.19, P2-3). Caller holds the queue
+    lock (the counter is only written under it)."""
+    idset = {str(i) for i in ids}
     attempts = _read_claim_attempts(state_dir)
-    if attempts.pop(_batch_key_sorted(ids), None) is not None:
+    changed = False
+    for key in list(attempts):
+        rec = attempts.get(key) or {}
+        rec_ids = rec.get("ids") if isinstance(rec, dict) else None
+        rec_set = ({str(i) for i in rec_ids}
+                   if isinstance(rec_ids, list) and rec_ids
+                   else {k for k in str(key).split(",") if k})
+        if rec_set and rec_set & idset:
+            del attempts[key]
+            changed = True
+    if changed:
         _write_claim_attempts(state_dir, attempts)
 
 
@@ -1137,8 +1198,8 @@ def recover_claim(claimed_path, reason, claimed_at, now):
     replied, through = _read_replied(REPLIED_PATH)
     if _batch_terminal(newest, replied, through,
                        _attempt_states(state_dir)):
-        return "terminal", newest, _claim_retries(state_dir, ids)
-    retries = _claim_retries(state_dir, ids)
+        return "terminal", newest, _claim_retries(state_dir, ids, items)
+    retries = _claim_retries(state_dir, ids, items)
     if retries >= MAX_CLAIM_RETRIES:
         epoch = int(claimed_at or now)
         held_path = os.path.join(

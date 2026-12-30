@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Cloudflare Workers AI speech-to-text for Telegram bridge voice messages.
 
-Primary path; local faster-whisper
-(transcribe-voice.py) stays as fallback. Audio goes only to the owner's own
+Fallback path (TinyASR local is primary since 1.6.0; local
+faster-whisper in transcribe-voice.py is the last fallback). Audio
+goes only to the owner's own
 Cloudflare account; the shared STT secret is read from the mode-600
 secret.local.json beside the STT worker and sent as a header.
 
@@ -27,8 +28,45 @@ import os
 
 WORKER_URL = os.environ.get(
     "STT_WORKER_URL", "https://muse-stt.<your-subdomain>.workers.dev")
-SECRET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "stt-worker", "secret.local.json")
+SECRET_FILE = os.environ.get("STT_SECRET_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "stt-worker", "secret.local.json")
+
+
+def _load_secret():
+    """STT secret from secret.local.json (mode 600), with a clear,
+    actionable error instead of a traceback when the optional STT
+    worker was never set up (1.9.19, B-4). The same value must be the
+    STT_SECRET secret on the muse-stt Worker; see README/FOR-MUSE
+    "stt-worker" setup. Returns the secret or None after printing
+    exactly what is missing."""
+    if "<" in WORKER_URL or "your-subdomain" in WORKER_URL:
+        print("[cf-stt] STT_WORKER_URL is not set to your muse-stt "
+              "worker URL (still the placeholder); set it in "
+              "config.env — see the stt-worker setup in README.md",
+              file=sys.stderr)
+        return None
+    try:
+        with open(SECRET_FILE) as f:
+            secret = json.load(f)["STT_SECRET"]
+    except FileNotFoundError:
+        print(f"[cf-stt] {SECRET_FILE} does not exist: the optional "
+              "Cloudflare STT fallback is not set up. Create it "
+              '(mode 600) with {"STT_SECRET": "<same value as the '
+              'muse-stt Worker secret>"} — see the stt-worker setup '
+              "in README.md. TinyASR local transcription is "
+              "unaffected.", file=sys.stderr)
+        return None
+    except Exception as e:
+        print(f"[cf-stt] cannot read STT_SECRET from {SECRET_FILE}: "
+              f"{type(e).__name__}; expected JSON "
+              '{"STT_SECRET": "..."} with mode 600', file=sys.stderr)
+        return None
+    if not secret or not isinstance(secret, str):
+        print(f"[cf-stt] STT_SECRET in {SECRET_FILE} is empty",
+              file=sys.stderr)
+        return None
+    return secret
 
 
 def main() -> int:
@@ -36,6 +74,9 @@ def main() -> int:
     ap.add_argument("audio")
     ap.add_argument("--language", default="fa")
     args = ap.parse_args()
+    secret = _load_secret()
+    if secret is None:
+        return 2
 
     t0 = time.time()
     # Normalize to 16kHz mono wav so any Telegram voice format works.
@@ -57,8 +98,6 @@ def main() -> int:
         "language": args.language,
         "vad_filter": True,
     }).encode()
-    import json as _json
-    secret = _json.load(open(SECRET_FILE))["STT_SECRET"]
     req = urllib.request.Request(WORKER_URL + "/transcribe",
                                  data=payload, method="POST")
     req.add_header("Content-Type", "application/json")

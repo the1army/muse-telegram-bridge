@@ -50,7 +50,22 @@ import urllib.request
 # Never put the raw bot token in env, files, chat or logs.
 import sys as _sys
 _sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-from dynamic_credentials import dynamic_credential_entry, ensure_allowed_url, read_json_response
+try:
+    from dynamic_credentials import (dynamic_credential_entry,
+                                     ensure_allowed_url, read_json_response)
+except Exception:  # outside Muse: import must still work (1.9.19)
+    def dynamic_credential_entry(name):
+        raise RuntimeError(
+            "dynamic_credentials helper is unavailable in this "
+            "environment; run inside Muse with the Secure Vault "
+            "connection configured")
+    def ensure_allowed_url(url, hosts):
+        from urllib.parse import urlparse
+        if urlparse(url).hostname not in hosts:
+            raise RuntimeError("URL host is not allowlisted")
+        return url
+    def read_json_response(resp):
+        return json.loads(resp.read().decode("utf-8", "replace"))
 
 TELEGRAM_CRED = os.environ.get("TELEGRAM_CRED", "custom.telegram-bridge")
 TELEGRAM_HOST = "api.telegram.org"
