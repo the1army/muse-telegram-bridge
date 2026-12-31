@@ -290,7 +290,7 @@ worker = open(os.path.join(ROOT, "worker.js")).read()
 check("wake email has no placeholder FIRST ACTION ids",
       "timing-first-action <chat_id> --for <reply_for>" not in worker)
 check("wake email points timing at hook payload",
-      "do not run timing-first-action from this email" in worker)
+      "do not run timing-first-action or timing-mark from this email" in worker)
 check("alarm keeps sooner beat alarm (getAlarm guard)",
       worker.count("getAlarm()") >= 2)
 check("pulse failure is recorded for health",

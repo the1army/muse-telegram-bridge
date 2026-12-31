@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage timing for the Telegram bridge (1.9.12).
+"""Stage timing for the Telegram bridge (1.9.12; checkpoints 1.9.20).
 
 One JSONL record per stage: {"ids": [...], "retry": n, "stage": str,
 "ts": float, "dt": float|null}. dt is seconds since the previous
@@ -17,6 +17,18 @@ runtime, so they are NOT recorded: the worker records first_action
 itself (send-telegram.py timing-first-action) as its first execute
 action, and the claim->first_action gap is explicitly the unknown
 acceptance/start window, never "model time".
+
+Inside answer preparation (1.9.20) the worker records three more
+checkpoints with send-telegram.py timing-mark: context_ready (needed
+context read / decided), tools_done (last non-send tool finished) and
+answer_ready (final text/file/voice ready, just before the send call).
+So first_action->context_ready is context/initial decision,
+context_ready->tools_done is tool work, tools_done->answer_ready is
+composing the answer and answer_ready->reserve is send-call overhead.
+Checkpoints are first-wins and order-guarded: a duplicate, or an
+earlier checkpoint arriving after a later one, is skipped instead of
+polluting the timeline. Only the stage name is stored — never tool
+names, arguments, text or secrets.
 """
 import fcntl
 import json
@@ -24,9 +36,18 @@ import os
 import sys
 import time
 
-STAGES = ("enqueue", "claim", "wake_sent", "first_action", "reserve",
+STAGES = ("enqueue", "claim", "wake_sent", "first_action",
+          "context_ready", "tools_done", "answer_ready", "reserve",
           "status_deleted", "telegram_sent", "worker_failed",
           "requeue", "held", "cancelled")
+# Worker checkpoints inside answer preparation, in order (1.9.20).
+# first_action is included so a duplicate/late checkpoint sequence
+# cannot rewrite the start of the window either.
+CHECKPOINT_STAGES = ("first_action", "context_ready", "tools_done",
+                     "answer_ready")
+# Stages the timing-mark subcommand may record (first_action has its
+# own timing-first-action subcommand).
+MARK_STAGES = ("context_ready", "tools_done", "answer_ready")
 MAX_BYTES = 2_000_000
 KEEP_LINES = 5000
 
@@ -89,6 +110,30 @@ def _prev_ts(path, ids, retry, stage=None):
     return best
 
 
+def _existing_stages(path, ids, retry):
+    """Stage names already recorded for this exact batch+retry."""
+    idset = {str(i) for i in ids}
+    found = set()
+    try:
+        with open(path) as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = _loads(line)
+                if rec.get("retry") != retry:
+                    continue
+                rids = rec.get("ids")
+                if not isinstance(rids, list):
+                    continue
+                if {str(i) for i in rids} == idset:
+                    stage = rec.get("stage")
+                    if isinstance(stage, str):
+                        found.add(stage)
+    except Exception:
+        pass
+    return found
+
+
 def _rotate(path):
     try:
         if os.path.getsize(path) <= MAX_BYTES:
@@ -123,8 +168,22 @@ def record(stage, ids, retry=0, ts=None, state_dir=None, path=None):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 return False  # busy: skip, never block the bridge
+            if stage in CHECKPOINT_STAGES:
+                # First-wins + order guard (1.9.20): a duplicate
+                # checkpoint, or an earlier one arriving after a
+                # later checkpoint (or after reserve, i.e. the send
+                # already started), is skipped. Timing stays
+                # fail-open: skipping never blocks the reply.
+                existing = _existing_stages(path, ids, retry)
+                idx = CHECKPOINT_STAGES.index(stage)
+                if any(st in existing
+                       for st in CHECKPOINT_STAGES[idx:]) \
+                        or "reserve" in existing:
+                    return False
             prev = _prev_ts(path, ids, retry, stage)
             dt = round(ts - prev, 3) if prev is not None else None
+            if dt is not None and dt < 0:
+                dt = 0.0  # clock step: never record a negative gap
             with open(path, "a") as f:
                 f.write(json.dumps({"ids": ids, "retry": retry,
                                     "stage": stage, "ts": round(ts, 3),

@@ -197,7 +197,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.19";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.20";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -322,7 +322,7 @@ async function wakeEmail(env, opts = {}) {
     // with placeholders it could not fill before reading anything.
     // The executable instruction lives in the hook payload, which
     // has the real ids; the email only points at it.
-    lines.unshift("TIMING: do not run timing-first-action from this email — it has no chat_id/reply_for and no batch is claimed yet. When the hook payload arrives, its FIRST ACTION instruction carries the real chat_id and reply_for; run exactly that, once, fail-open (never retry/debug it, never delay the reply for it).");
+    lines.unshift("TIMING: do not run timing-first-action or timing-mark from this email — it has no chat_id/reply_for and no batch is claimed yet. When the hook payload arrives, its FIRST ACTION and TIMING CHECKPOINTS instructions carry the real chat_id and reply_for; run exactly those, once each, fail-open (never retry/debug them, never delay the reply for them).");
     let out;
     try {
       out = await smtpSend(env, subject, lines.join("\n"));

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dry test for 1.9.14 config.env autoload + fail-open timing.
+"""Dry test for config.env autoload + fail-open timing (1.9.14; checkpoints 1.9.20).
 
 Regression: Msg 646 on one install took 127.084s; execute started 0.046s after
 wake but timing-first-action ran with an empty environment (no
@@ -97,6 +97,52 @@ def main():
         check("first_action stage recorded", "first_action" in stages,
               f"stages={stages}")
 
+        # 1b: 1.9.20 checkpoints via timing-mark, empty environment
+        for stage in ("context_ready", "tools_done", "answer_ready"):
+            r, dt = run(script, ["timing-mark", "111222333", "--for", "646",
+                                 "--stage", stage], empty_env)
+            out = {}
+            try:
+                out = json.loads(r.stdout.strip().splitlines()[-1])
+            except Exception:
+                pass
+            check(f"empty-env timing-mark {stage} ok+recorded",
+                  r.returncode == 0 and out.get("ok") is True
+                  and out.get("recorded") is True and dt < 5,
+                  f"rc={r.returncode} out={r.stdout!r} dt={dt:.2f}")
+        stages = [json.loads(l).get("stage")
+                  for l in open(timing_log) if l.strip()]
+        check("checkpoint stages in order",
+              stages == ["first_action", "context_ready", "tools_done",
+                         "answer_ready"], f"stages={stages}")
+        # duplicate checkpoint: ok (fail-open) but not recorded again
+        r, _ = run(script, ["timing-mark", "111222333", "--for", "646",
+                            "--stage", "context_ready"], empty_env)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        check("duplicate timing-mark ok, recorded=false",
+              r.returncode == 0 and out.get("ok") is True
+              and out.get("recorded") is False, f"out={out!r}")
+        # invalid stage refused fast; first_action not a mark stage
+        for bad in ("bogus", "first_action", "reserve"):
+            r, dt = run(script, ["timing-mark", "111222333", "--for", "646",
+                                 "--stage", bad], empty_env)
+            check(f"timing-mark --stage {bad} refused fast",
+                  r.returncode != 0 and dt < 5 and "timing-mark" in r.stdout,
+                  f"rc={r.returncode} out={r.stdout!r}")
+        # non-owner + unknown --for stay closed for timing-mark
+        r, _ = run(script, ["timing-mark", "555000111", "--for", "646",
+                            "--stage", "tools_done"], empty_env)
+        check("timing-mark non-owner refused",
+              r.returncode != 0 and "allowlisted" in r.stdout)
+        r, dt = run(script, ["timing-mark", "111222333", "--for", "424242",
+                             "--stage", "tools_done"], empty_env)
+        check("timing-mark unknown --for fails fast",
+              r.returncode != 0 and dt < 5)
+        recs = [json.loads(l) for l in open(timing_log) if l.strip()]
+        check("timing log has no text/tool fields",
+              all(set(x) == {"ids", "retry", "stage", "ts", "dt"}
+                  for x in recs))
+
         # 2: real environment wins over config.env
         env2 = dict(empty_env, ALLOWED_USER_ID="999888777")
         r, _ = run(script, ["timing-first-action", "111222333",
@@ -133,17 +179,29 @@ def main():
         check("hook instruction before any tool/file/memory/search",
               "before any other tool call, file/memory/queue read or search"
               in hook)
+        i_first = hook.find("timing-first-action")
+        i_ctx = hook.find("--stage context_ready")
+        i_tools = hook.find("--stage tools_done")
+        i_ans = hook.find("--stage answer_ready")
+        i_then = hook.find("Then: Voice items")
+        check("hook checkpoints after first_action, in order, before Then",
+              0 < i_first < i_ctx < i_tools < i_ans < i_then,
+              f"{i_first} {i_ctx} {i_tools} {i_ans} {i_then}")
+        check("hook checkpoints fail-open once, simple message too",
+              "TIMING CHECKPOINTS, each exactly once and fail-open" in hook
+              and "even for a simple message" in hook
+              and "only the stage name is stored" in hook)
         worker = open(os.path.join(ROOT, "worker.js"),
                       encoding="utf-8").read()
         check("worker wake email timing points at hook payload",
-              "do not run timing-first-action from this email" in worker
+              "do not run timing-first-action or timing-mark from this email" in worker
               and "timing-first-action <chat_id>" not in worker
               and "fail-open" in worker)
-        check("worker version 1.9.19",
-              'BRIDGE_VERSION = "1.9.19"' in worker)
-        check("VERSION 1.9.19",
+        check("worker version 1.9.20",
+              'BRIDGE_VERSION = "1.9.20"' in worker)
+        check("VERSION 1.9.20",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.19")
+              == "1.9.20")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"RESULT {PASS}/{FAIL}")

@@ -1650,16 +1650,29 @@ def _record_worker_failure(for_id):
             "error": "no claimed batch with that --for; nothing marked"}
 
 
-def _record_first_action(for_id):
-    """1.9.12: worker's first execute action. Records first_action
-    for the claimed batch whose newest key is --for. The gap from
-    claim to this record is the unknown wake-acceptance/execute-start
-    window, never model time. No-op if already replied; refuses an
-    unknown --for so timing rows cannot be forged for other batches."""
+TIMING_MARK_STAGES = ("context_ready", "tools_done", "answer_ready")
+
+
+def _record_timing_stage(for_id, stage, allow_first=False):
+    """Record one worker timing checkpoint for the claimed batch whose
+    newest key is --for (first_action 1.9.12; context_ready /
+    tools_done / answer_ready 1.9.20). The gap from claim to
+    first_action is the unknown wake-acceptance/execute-start window,
+    never model time; the checkpoints split first_action->reserve
+    into context, tool work and composing the answer. No-op if
+    already replied; refuses an unknown --for so timing rows cannot
+    be forged for other batches, and refuses any stage outside the
+    hard allowlist. Fail-open: a timing failure is reported in the
+    JSON result and must never delay or retry the reply."""
     import glob as _glob
+    if stage not in TIMING_MARK_STAGES and not (
+            allow_first and stage == "first_action"):
+        return {"ok": False,
+                "error": "timing-mark --stage must be one of "
+                         + "/".join(TIMING_MARK_STAGES)}
     if not for_id:
         return {"ok": False,
-                "error": "timing-first-action needs --for <reply_for>"}
+                "error": "timing needs --for <reply_for>"}
     if _for_replied(for_id):
         return {"ok": True, "stale": True, "for": str(for_id)}
     state_dir = _state_dir()
@@ -1688,14 +1701,16 @@ def _record_first_action(for_id):
         except Exception:
             continue
         if ids and ids[-1] == str(for_id):
+            recorded = False
             if _timing is not None:
                 try:
-                    _timing.record("first_action", ids, retry=retry,
-                                   state_dir=state_dir)
+                    recorded = bool(_timing.record(
+                        stage, ids, retry=retry, state_dir=state_dir))
                 except Exception:
-                    pass
+                    recorded = False
             return {"ok": True, "for": str(for_id), "ids": ids,
-                    "retry": retry}
+                    "retry": retry, "stage": stage,
+                    "recorded": recorded}
     return {"ok": False,
             "error": "no claimed batch with that --for; nothing recorded"}
 
@@ -1716,6 +1731,7 @@ def main():
     buttons_raw = None
     voice_style = None
     remove_buttons = False
+    stage_raw = None
     rest = []
     i = 0
     while i < len(args):
@@ -1729,6 +1745,8 @@ def main():
             voice_style = args[i + 1].strip() or None; i += 2
         elif args[i] == "--remove-buttons":
             remove_buttons = True; i += 1
+        elif args[i] == "--stage" and i + 1 < len(args):
+            stage_raw = args[i + 1]; i += 2
         else:
             rest.append(args[i]); i += 1
     args = rest
@@ -1739,7 +1757,12 @@ def main():
         _emit({"ok": False, "error": "refusing: chat_id is not the allowlisted owner"})
         return 2
     if kind == "timing-first-action":
-        out = _record_first_action(for_id)
+        out = _record_timing_stage(for_id, "first_action",
+                                   allow_first=True)
+        _emit(out)
+        return 0 if out.get("ok") else 1
+    if kind == "timing-mark":
+        out = _record_timing_stage(for_id, stage_raw or "")
         _emit(out)
         return 0 if out.get("ok") else 1
     if kind == "worker-failed":

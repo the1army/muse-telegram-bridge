@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dry tests for 1.9.12 stage timing. No Telegram, no network."""
+"""Dry tests for stage timing (1.9.12; checkpoints 1.9.20). No Telegram, no network."""
 import fcntl
 import json
 import os
@@ -58,6 +58,55 @@ with tempfile.TemporaryDirectory() as d:
         set(x) == {"ids", "retry", "stage", "ts", "dt"} for x in r))
     raw = open(path).read()
     check("no private text fields", "text" not in raw and "caption" not in raw)
+
+    # 1.9.20 checkpoints inside answer preparation: the 36.017s
+    # first_action->reserve window splits into context / tools /
+    # composing, each dt from the previous recorded stage.
+    bt.record("enqueue", ["40"], ts=1000, path=path)
+    bt.record("claim", ["40"], ts=1004, path=path)
+    bt.record("wake_sent", ["40"], ts=1006, path=path)
+    bt.record("first_action", ["40"], ts=1018, path=path)
+    check("context_ready", bt.record("context_ready", ["40"], ts=1028, path=path))
+    check("tools_done", bt.record("tools_done", ["40"], ts=1050, path=path))
+    check("answer_ready", bt.record("answer_ready", ["40"], ts=1054, path=path))
+    bt.record("reserve", ["40"], ts=1054.5, path=path)
+    r40 = [x for x in rows(path) if x["ids"] == ["40"]]
+    check("checkpoint order", [x["stage"] for x in r40] == [
+        "enqueue", "claim", "wake_sent", "first_action", "context_ready",
+        "tools_done", "answer_ready", "reserve"])
+    check("context dt = context/decision", r40[4]["dt"] == 10)
+    check("tools dt = tool work", r40[5]["dt"] == 22)
+    check("answer dt = composing", r40[6]["dt"] == 4)
+    check("reserve dt = send-call overhead", r40[7]["dt"] == 0.5)
+    check("checkpoint sum = first_action->reserve",
+          r40[4]["dt"] + r40[5]["dt"] + r40[6]["dt"] + r40[7]["dt"] == 36.5)
+    # duplicate + late/out-of-order checkpoints are skipped, first wins
+    check("duplicate context_ready skipped",
+          not bt.record("context_ready", ["40"], ts=1060, path=path))
+    check("duplicate first_action skipped",
+          not bt.record("first_action", ["40"], ts=1061, path=path))
+    check("checkpoint after reserve skipped",
+          not bt.record("answer_ready", ["40"], ts=1062, path=path))
+    check("no extra checkpoint rows",
+          len([x for x in rows(path) if x["ids"] == ["40"]]) == 8)
+    # out-of-order: tools_done first, late context_ready must not rewrite
+    bt.record("first_action", ["41"], ts=1100, path=path)
+    check("tools before context recorded",
+          bt.record("tools_done", ["41"], ts=1110, path=path))
+    check("late context_ready skipped",
+          not bt.record("context_ready", ["41"], ts=1111, path=path))
+    check("answer after out-of-order ok",
+          bt.record("answer_ready", ["41"], ts=1113, path=path))
+    r41 = [x for x in rows(path) if x["ids"] == ["41"]]
+    check("out-of-order timeline clean",
+          [x["stage"] for x in r41] ==
+          ["first_action", "tools_done", "answer_ready"]
+          and r41[1]["dt"] == 10 and r41[2]["dt"] == 3)
+    check("invalid checkpoint stage refused",
+          not bt.record("tool_name_secret", ["41"], path=path))
+    raw = open(path).read()
+    check("no tool name/argument fields",
+          "tool_name" not in raw and "arguments" not in raw)
 
     # retry separation
     bt.record("requeue", ["10", "11"], retry=1, ts=200, path=path)
