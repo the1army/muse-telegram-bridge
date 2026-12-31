@@ -60,14 +60,20 @@ remains. `delete
 <chat_id> <message_id>` deletes a status message by id (sleep path, where
 the id comes from the queue row's status_message_id).
 """
+import contextlib
+import errno
 import fcntl
+import http.client
 import json
 import mimetypes
 import os
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -284,37 +290,340 @@ STATUS_PATH = os.environ.get("STATUS_PATH", "./telegram-status.json")
 REPLIED_PATH = os.environ.get("REPLIED_PATH", "./telegram-replied.jsonl")
 
 
-def call(method, payload=None, files=None):
-    url = api_url(method)
-    if files:
-        boundary = uuid.uuid4().hex
-        body = b""
-        for k, v in (payload or {}).items():
-            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
-                     f'name="{k}"\r\n\r\n{v}\r\n').encode()
-        for field, path in files.items():
-            name = os.path.basename(path).replace(chr(34), "_")
-            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
-            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
-                     f'name="{field}"; filename="{name}"\r\n'
-                     f"Content-Type: {ctype}\r\n\r\n").encode()
-            body += open(path, "rb").read() + b"\r\n"
-        body += f"--{boundary}--\r\n".encode()
-        req = urllib.request.Request(url, data=body, method="POST", headers={
-            "Content-Type": f"multipart/form-data; boundary={boundary}"})
-    else:
-        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                     method="POST",
-                                     headers={"Content-Type": "application/json"})
-    # 1.9.13 deadlock discipline: outbox lock only around the real
-    # send call; status lock for status edits/deletes; fixed order
-    # status -> outbox, never reverse.
-    ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
-        if _locks is not None else __import__("contextlib").nullcontext())
-    with ctx:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return read_json_response(r)
+# --- final-send recovery: normalized transport + delete tracking ---
+# Every Telegram call returns one dict shape. HTTPError bodies are
+# read (bounded, redacted) instead of raised, so a definite 403/429
+# can never again masquerade as an ambiguous locked final (msgs
+# 790/796). Pre-dispatch failures (credential/DNS/refused/TLS) are
+# definite; timeout/reset/EOF/invalid-JSON after dispatch and 5xx
+# are ambiguous and are never auto-retried.
+def _now():
+    return time.time()
 
+def _redact_text(value, limit=300):
+    text = str(value or "")
+    text = re.sub(r"hsurr:[A-Za-z0-9_\-.]+", "[redacted]", text)
+    text = re.sub(r"bot\d+:[A-Za-z0-9_\-]+", "bot[redacted]", text)
+    text = re.sub(r"\b\d{8,}:[A-Za-z0-9_\-]{20,}\b", "[redacted]", text)
+    text = text.encode("utf-8", "replace").decode("utf-8", "replace")
+    return text[:limit]
+
+def _retry_after_of(obj):
+    try:
+        params = (obj or {}).get("parameters") or {}
+        val = params.get("retry_after")
+        return float(val) if val is not None else None
+    except Exception:
+        return None
+
+def _normalize_tg_dict(obj, http_code=None):
+    if not isinstance(obj, dict):
+        return _transport_dict("invalid_json", "post_dispatch", True,
+                               "Telegram response was not a JSON object")
+    out = dict(obj)
+    out["ok"] = bool(obj.get("ok"))
+    params = obj.get("parameters")
+    out["parameters"] = dict(params) if isinstance(params, dict) else {}
+    ra = _retry_after_of(out)
+    if ra is not None:
+        out["parameters"]["retry_after"] = ra
+    if out["ok"]:
+        out.pop("_transport", None)
+        if "description" in out:
+            out["description"] = _redact_text(out.get("description"))
+        return out
+    code = obj.get("error_code", http_code)
+    try:
+        code = int(code) if code is not None else None
+    except Exception:
+        code = http_code
+    out["error_code"] = code
+    out["description"] = _redact_text(
+        obj.get("description") or (f"HTTP {code}" if code else "send failed"))
+    out["_transport"] = {"kind": "http", "phase": "response",
+                         "ambiguous": bool(code and code >= 500)}
+    return out
+
+def _transport_dict(kind, phase, ambiguous, description,
+                    error_code=None, retry_after=None):
+    params = {}
+    if retry_after is not None:
+        params["retry_after"] = float(retry_after)
+    return {"ok": False, "error_code": error_code,
+            "description": _redact_text(description),
+            "parameters": params,
+            "_transport": {"kind": kind, "phase": phase,
+                           "ambiguous": bool(ambiguous)}}
+
+def _http_error_dict(e):
+    code = getattr(e, "code", None)
+    body = b""
+    try:
+        body = e.read(65537) or b""
+    except Exception:
+        body = b""
+    if isinstance(body, str):
+        body = body.encode("utf-8", "replace")
+    text = body[:65536].decode("utf-8", "replace").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            return _normalize_tg_dict(parsed, http_code=code)
+        return _normalize_tg_dict(
+            {"ok": False, "error_code": code,
+             "description": text or f"HTTP {code}"}, http_code=code)
+    return _normalize_tg_dict(
+        {"ok": False, "error_code": code,
+         "description": f"HTTP {code}"}, http_code=code)
+
+def _exception_dict(e):
+    """Classify a transport exception pre- vs post-dispatch."""
+    if isinstance(e, urllib.error.HTTPError):
+        return _http_error_dict(e)
+    reason = getattr(e, "reason", e)
+    if isinstance(reason, urllib.error.HTTPError):
+        return _http_error_dict(reason)
+    msg = _redact_text(f"{type(reason).__name__}: {reason}")
+    if isinstance(reason, socket.gaierror):
+        return _transport_dict("dns", "pre_dispatch", False, msg)
+    if isinstance(reason, ConnectionRefusedError):
+        return _transport_dict("refused", "pre_dispatch", False, msg)
+    if isinstance(reason, ssl.SSLError):
+        return _transport_dict("tls", "pre_dispatch", False, msg)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return _transport_dict("timeout", "post_dispatch", True, msg)
+    if isinstance(reason, (ConnectionResetError, ConnectionAbortedError,
+                           BrokenPipeError)):
+        return _transport_dict("reset", "post_dispatch", True, msg)
+    if isinstance(reason, (EOFError, http.client.RemoteDisconnected,
+                           http.client.IncompleteRead)):
+        return _transport_dict("eof", "post_dispatch", True, msg)
+    if isinstance(reason, (json.JSONDecodeError, UnicodeDecodeError)) or \
+            "not valid JSON" in str(reason) or \
+            "not a JSON" in str(reason):
+        return _transport_dict("invalid_json", "post_dispatch", True, msg)
+    err_no = getattr(reason, "errno", None)
+    if err_no in (errno.ECONNREFUSED,):
+        return _transport_dict("refused", "pre_dispatch", False, msg)
+    if err_no in (errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED):
+        return _transport_dict("reset", "post_dispatch", True, msg)
+    if err_no in (errno.ETIMEDOUT,):
+        return _transport_dict("timeout", "post_dispatch", True, msg)
+    return _transport_dict("unknown", "post_dispatch", True, msg)
+
+def _execute_tg_request(req, method, timeout):
+    ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
+           if _locks is not None else contextlib.nullcontext())
+    try:
+        ctx.__enter__()
+    except Exception as e:
+        return _transport_dict("lock", "pre_dispatch", False,
+                               f"{type(e).__name__}: {e}")
+    try:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return _normalize_tg_dict(read_json_response(resp))
+        except urllib.error.HTTPError as e:
+            return _http_error_dict(e)
+        except Exception as e:
+            return _exception_dict(e)
+    finally:
+        try:
+            ctx.__exit__(None, None, None)
+        except Exception:
+            pass
+
+DELETE_BACKOFF = (5, 15, 60, 300)
+
+def _delete_pending_path():
+    return os.path.join(_state_dir(), "delete-pending.json")
+
+def _read_delete_pending():
+    try:
+        data = json.load(open(_delete_pending_path()))
+    except Exception:
+        return []
+    rows = data.get("entries") if isinstance(data, dict) else data
+    return [r for r in rows if isinstance(r, dict)] \
+        if isinstance(rows, list) else []
+
+def _write_delete_pending(entries):
+    path = _delete_pending_path()
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    with open(tmp, "w") as f:
+        json.dump({"entries": entries}, f, ensure_ascii=False)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        dfd = os.open(parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except Exception:
+        pass
+
+def _delete_pending_locked(mutator):
+    path = _delete_pending_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = _read_delete_pending()
+        new_entries, result = mutator(entries)
+        if new_entries is not None:
+            _write_delete_pending(new_entries)
+        return result
+
+def _delete_key(chat_id, message_id):
+    return (str(chat_id), str(message_id))
+
+def _delete_message_tracked(chat_id, message_id, for_id=None,
+                            now=None, force=False, timeout=10):
+    """Central deleteMessage: failure is durably tracked in
+    delete-pending.json BEFORE the caller overwrites tracking or
+    acks, with backoff 5/15/60/300. Only ok / not-found clears the
+    pending entry, and status_deleted is recorded only after that
+    clear (never the false 0.019s deletion of msg 790)."""
+    now = _now() if now is None else float(now)
+    if isinstance(chat_id, str) and chat_id.lstrip("-").isdigit():
+        chat_id = int(chat_id)
+    if isinstance(message_id, str) and message_id.isdigit():
+        message_id = int(message_id)
+    if chat_id is None or message_id is None:
+        return {"ok": False, "error_code": None,
+                "description": "delete needs chat_id and message_id",
+                "parameters": {}, "delete_pending": False}
+    key = _delete_key(chat_id, message_id)
+    existing = [r for r in _read_delete_pending()
+                if _delete_key(r.get("chat_id"),
+                               r.get("message_id")) == key]
+    if existing and not force:
+        try:
+            next_retry = float(existing[0].get("next_retry") or 0)
+        except Exception:
+            next_retry = 0
+        if now < next_retry:
+            return {"ok": False,
+                    "error_code": existing[0].get("last_error_code"),
+                    "description": "delete pending (backoff)",
+                    "parameters": {}, "delete_pending": True,
+                    "pending": existing[0], "skipped": True}
+    try:
+        out = call("deleteMessage",
+                   {"chat_id": chat_id, "message_id": message_id},
+                   timeout=timeout)
+        if not isinstance(out, dict):
+            out = _transport_dict("invalid_json", "post_dispatch",
+                                  True, "delete response not an object")
+    except Exception as e:
+        out = _exception_dict(e)
+    desc = str(out.get("description") or "").lower()
+    if out.get("ok") or "not found" in desc:
+        def _clear(entries):
+            kept = [r for r in entries
+                    if _delete_key(r.get("chat_id"),
+                                   r.get("message_id")) != key]
+            return (kept if len(kept) != len(entries) else None), True
+        _delete_pending_locked(_clear)
+        if for_id is not None:
+            _timing_record("status_deleted", for_id)
+        result = dict(out)
+        result["ok"] = True
+        result["delete_pending"] = False
+        return result
+    retry_after = _retry_after_of(out)
+    def _upsert(entries):
+        kept = []
+        prior = None
+        for r in entries:
+            if _delete_key(r.get("chat_id"),
+                           r.get("message_id")) == key:
+                prior = r
+            else:
+                kept.append(r)
+        attempts = int((prior or {}).get("attempts") or 0) + 1
+        backoff = DELETE_BACKOFF[min(attempts - 1,
+                                     len(DELETE_BACKOFF) - 1)]
+        wait = max(backoff, retry_after or 0)
+        entry = {"chat_id": chat_id, "message_id": message_id,
+                 "for": (str(for_id) if for_id is not None
+                         else (prior or {}).get("for")),
+                 "attempts": attempts,
+                 "next_retry": now + wait,
+                 "last_error_code": out.get("error_code"),
+                 "created_ts": (prior or {}).get("created_ts", now),
+                 "updated_ts": now}
+        kept.append(entry)
+        return kept, entry
+    entry = _delete_pending_locked(_upsert)
+    result = dict(out)
+    result["ok"] = False
+    result["delete_pending"] = True
+    result["pending"] = entry
+    return result
+
+def _sweep_delete_pending(now=None, exclude=None):
+    """Retry due delete-pending entries; returns successes."""
+    now = _now() if now is None else float(now)
+    exclude = exclude or set()
+    done = 0
+    for entry in list(_read_delete_pending()):
+        key = _delete_key(entry.get("chat_id"),
+                          entry.get("message_id"))
+        if key in exclude:
+            continue
+        try:
+            if now < float(entry.get("next_retry") or 0):
+                continue
+        except Exception:
+            pass
+        out = _delete_message_tracked(
+            entry.get("chat_id"), entry.get("message_id"),
+            for_id=entry.get("for"), now=now)
+        if out.get("ok"):
+            done += 1
+    return done
+
+
+def call(method, payload=None, files=None, timeout=60):
+    try:
+        url = api_url(method)
+    except Exception as e:
+        return _transport_dict(
+            "credential", "pre_dispatch", False,
+            f"{type(e).__name__}: {e}", error_code=403)
+    try:
+        if files:
+            boundary = uuid.uuid4().hex
+            body = b""
+            for k, v in (payload or {}).items():
+                body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                         f'name="{k}"\r\n\r\n{v}\r\n').encode()
+            for field, path in files.items():
+                name = os.path.basename(path).replace(chr(34), "_")
+                ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                         f'name="{field}"; filename="{name}"\r\n'
+                         f"Content-Type: {ctype}\r\n\r\n").encode()
+                with open(path, "rb") as fh:
+                    body += fh.read() + b"\r\n"
+            body += f"--{boundary}--\r\n".encode()
+            req = urllib.request.Request(url, data=body, method="POST", headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        else:
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode(), method="POST",
+                headers={"Content-Type": "application/json"})
+    except Exception as e:
+        return _transport_dict("local", "pre_dispatch", False,
+                               f"{type(e).__name__}: {e}",
+                               error_code=400)
+    return _execute_tg_request(req, method, timeout)
 
 
 # --- 1.3.1 audit helpers ---
@@ -334,12 +643,7 @@ STATUS_CANCEL_MARKUP = json.dumps({"inline_keyboard": [[{"text": "🛑 لغو", 
 
 def _safe_error(e, limit=120):
     """Redacted, surrogate-free error text for stdout (1.3.1)."""
-    s = str(e)
-    s = re.sub(r"hsurr:[A-Za-z0-9_\-.]+", "[redacted]", s)
-    s = re.sub(r"bot\d+:[A-Za-z0-9_\-]+", "bot[redacted]", s)
-    s = re.sub(r"\b\d{8,}:[A-Za-z0-9_\-]{20,}\b", "[redacted]", s)
-    s = s.encode("utf-8", "replace").decode("utf-8", "replace")
-    return s[:limit]
+    return _redact_text(e, limit)
 
 def _emit(obj):
     print(json.dumps(obj, ensure_ascii=False).encode(
@@ -448,15 +752,18 @@ def _for_replied(for_id):
 
 def _sweep_orphans(chat_id, through_id=None):
     """Orphan sweep (1.2.3): delete typing/status indicators whose
-    message is replied or at/below through_id (the final reply just
-    sent/refused as duplicate). A newer message's indicators survive.
-    Returns the number of indicator files removed."""
+    message is replied or at/below through_id. A failed status
+    delete is durably tracked (delete-pending) and the tracking
+    file is kept; status_deleted is recorded by the central helper
+    only after a real ok/not-found. Due pending deletes for other
+    (already overwritten) bubbles are retried."""
     through = None
     if through_id is not None and not str(through_id).endswith("-file"):
         base = str(through_id)
         if base.isdigit():
             through = int(base)
     swept = 0
+    exclude = set()
     for path, key in ((TYPING_PATH, "message_id"),
                       (STATUS_PATH, "for_message_id")):
         try:
@@ -474,21 +781,24 @@ def _sweep_orphans(chat_id, through_id=None):
                     or (through_id is not None and base == str(through_id))):
                 continue
         if path == STATUS_PATH and info.get("status_message_id"):
-            try:
-                call("deleteMessage",
-                     {"chat_id": chat_id,
-                      "message_id": info["status_message_id"]})
-            except Exception:
-                pass
+            exclude.add(_delete_key(
+                info.get("chat_id") or chat_id,
+                info["status_message_id"]))
+            _out = _delete_message_tracked(
+                info.get("chat_id") or chat_id,
+                info["status_message_id"], for_id=mid)
+            if not _out.get("ok"):
+                continue
         try:
             os.unlink(path)
             swept += 1
-            if path == STATUS_PATH and mid is not None:
-                _timing_record("status_deleted", mid)
         except OSError:
             pass
+    try:
+        _sweep_delete_pending(exclude=exclude)
+    except Exception:
+        pass
     return swept
-
 
 def renew_typing(chat_id, for_id, seconds=900):
     """Extend typing while work is provably ongoing.
@@ -743,12 +1053,186 @@ def _read_attempts(replied_path, for_id):
                 rows.append(r)
     return rows
 
-def _record_attempt(replied_path, for_id, state):
-    path=_attempts_path(replied_path)
+ATTEMPT_DEADLINE_SECONDS = 180
+ACCESS_COOLDOWN_SECONDS = 30
+RETRYABLE_BACKOFF = (5, 15, 60, 300)
+FAILED_CAP = 3
+
+def _record_attempt(replied_path, for_id, state, attempt_id=None,
+                    phase=None, error_code=None, retry_after=None,
+                    next_retry=None, deadline=None,
+                    intro_message_id=None, error_kind=None,
+                    resolution=None, now=None, **extra):
+    """Backward-compatible attempt record: old readers see for/ts/
+    state; new fields carry attempt_id/phase/error/retry/owner/
+    deadline/intro so a dead or held attempt can be recovered
+    without guessing."""
+    ts = _now() if now is None else float(now)
+    rec = {"for": for_id, "ts": ts, "state": state,
+           "attempt_id": attempt_id, "phase": phase,
+           "error_code": error_code, "retry_after": retry_after,
+           "next_retry": next_retry, "owner_pid": os.getpid(),
+           "deadline": deadline,
+           "intro_message_id": intro_message_id}
+    if error_kind is not None:
+        rec["error_kind"] = error_kind
+    if resolution is not None:
+        rec["resolution"] = resolution
+    rec.update(extra)
+    path = _attempts_path(replied_path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path,"a") as f:
-        f.write(json.dumps({"for":for_id,"ts":int(time.time()),"state":state})+"\n")
+    with open(path, "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         f.flush(); os.fsync(f.fileno())
+    return rec
+
+def _failed_count(attempts):
+    return sum(1 for r in attempts if r.get("state") == "failed")
+
+def _effective_attempt_state(rec, now=None):
+    if not rec:
+        return None
+    state = rec.get("state")
+    if state == "ambiguous":
+        return "ambiguous_held"
+    if state != "sending":
+        return state
+    now = _now() if now is None else float(now)
+    deadline = rec.get("deadline")
+    try:
+        deadline = float(deadline) if deadline is not None else \
+            float(rec.get("ts") or 0) + ATTEMPT_DEADLINE_SECONDS
+    except Exception:
+        deadline = 0
+    if now < deadline:
+        return "sending"
+    if rec.get("phase") == "reserved":
+        return "reserved_expired"
+    return "ambiguous_held"
+
+def _prior_intro_id(attempts):
+    for rec in reversed(attempts or []):
+        if rec.get("intro_message_id") is not None:
+            return rec.get("intro_message_id")
+    return None
+
+def _prior_voice_fallback(attempts):
+    for rec in reversed(attempts or []):
+        if rec.get("state") in ("held_access", "rate_limited",
+                                "failed", "failed_retryable",
+                                "resolved_not_sent"):
+            return bool(rec.get("voice_fallback"))
+        if rec.get("state") in ("sent", "failed-terminal"):
+            return False
+    return False
+
+def _classify_final_outcome(out, attempts, now=None):
+    """400/404 count toward cap 3; 401/403/credential held_access
+    with cooldown, never count/lock; 429 rate_limited exact
+    retry_after, never counts; pre-dispatch network
+    failed_retryable with backoff; ambiguous/5xx ambiguous_held
+    with zero automatic retries."""
+    now = _now() if now is None else float(now)
+    if out.get("ok"):
+        return {"state": "sent", "phase": "response",
+                "error_code": None, "retry_after": None,
+                "next_retry": None, "error_kind": None}
+    code = out.get("error_code")
+    transport = out.get("_transport") or {}
+    kind = transport.get("kind")
+    phase = transport.get("phase") or "response"
+    if kind == "credential" or code in (401, 403):
+        return {"state": "held_access", "phase": phase,
+                "error_code": code if code is not None else 403,
+                "retry_after": ACCESS_COOLDOWN_SECONDS,
+                "next_retry": now + ACCESS_COOLDOWN_SECONDS,
+                "error_kind": kind or "http"}
+    if code == 429:
+        ra = _retry_after_of(out)
+        if ra is None:
+            ra = 5.0
+        return {"state": "rate_limited", "phase": phase,
+                "error_code": 429, "retry_after": ra,
+                "next_retry": now + ra, "error_kind": kind or "http"}
+    if transport.get("ambiguous") or (code is not None and code >= 500):
+        return {"state": "ambiguous_held", "phase": phase,
+                "error_code": code, "retry_after": None,
+                "next_retry": None, "error_kind": kind or "http"}
+    if phase == "pre_dispatch":
+        prior = sum(1 for r in attempts
+                    if r.get("state") == "failed_retryable")
+        wait = RETRYABLE_BACKOFF[min(prior, len(RETRYABLE_BACKOFF) - 1)]
+        return {"state": "failed_retryable", "phase": phase,
+                "error_code": code, "retry_after": wait,
+                "next_retry": now + wait,
+                "error_kind": kind or "network"}
+    fails = _failed_count(attempts) + 1
+    if fails >= FAILED_CAP:
+        return {"state": "failed-terminal", "phase": phase,
+                "error_code": code, "retry_after": None,
+                "next_retry": None, "error_kind": kind or "http"}
+    return {"state": "failed", "phase": phase, "error_code": code,
+            "retry_after": 5, "next_retry": now + 5,
+            "error_kind": kind or "http"}
+
+def _resolve_final(replied_path, for_id, resolution):
+    """Manual resolution of an ambiguous final, exact --for only.
+    confirmed-sent: 0 sends, terminal. confirmed-not-sent: exactly
+    one new attempt granted. abandon: failed-terminal."""
+    if resolution not in ("confirmed-sent", "confirmed-not-sent",
+                          "abandon"):
+        return {"ok": False, "for": for_id,
+                "error": "resolution must be confirmed-sent, "
+                         "confirmed-not-sent or abandon"}
+    if not for_id:
+        return {"ok": False, "error": "resolve-final needs --for <id>"}
+    parent = os.path.dirname(os.path.abspath(replied_path))
+    os.makedirs(parent, exist_ok=True)
+    now = _now()
+    with open(replied_path + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done, through = _replied_done(replied_path)
+        if _is_done(for_id, done, through):
+            return {"ok": True, "duplicate": True, "for": for_id,
+                    "resolution": resolution}
+        attempts = _read_attempts(replied_path, for_id)
+        latest = attempts[-1] if attempts else None
+        effective = _effective_attempt_state(latest, now)
+        if effective != "ambiguous_held":
+            return {"ok": False, "for": for_id,
+                    "state": effective,
+                    "error": "no ambiguous final for that exact --for; "
+                             "nothing resolved, nothing sent"}
+        intro_id = _prior_intro_id(attempts)
+        if resolution == "confirmed-sent":
+            _record_attempt(replied_path, for_id, "sent",
+                            attempt_id=latest.get("attempt_id"),
+                            phase="resolution", resolution=resolution,
+                            intro_message_id=intro_id, now=now)
+            result = {"ok": True, "for": for_id, "state": "sent",
+                      "resolution": resolution, "sent_count": 0}
+        elif resolution == "confirmed-not-sent":
+            _record_attempt(replied_path, for_id, "resolved_not_sent",
+                            attempt_id=latest.get("attempt_id"),
+                            phase="resolution", resolution=resolution,
+                            intro_message_id=intro_id, now=now,
+                            voice_fallback=_prior_voice_fallback(attempts))
+            result = {"ok": True, "for": for_id,
+                      "state": "resolved_not_sent",
+                      "resolution": resolution,
+                      "granted_attempts": 1}
+        else:
+            _record_attempt(replied_path, for_id, "failed-terminal",
+                            attempt_id=latest.get("attempt_id"),
+                            phase="resolution", resolution=resolution,
+                            intro_message_id=intro_id, now=now)
+            result = {"ok": True, "for": for_id,
+                      "state": "failed-terminal",
+                      "resolution": resolution, "sent_count": 0}
+    if resolution == "confirmed-sent":
+        _record_replied(replied_path, for_id,
+                        "resolution-confirmed-sent")
+    return result
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -1533,6 +2017,12 @@ def _tg(method, params):
     return call(method, params)
 
 def _tg_file(method, fields, field, filename, ctype, payload):
+    try:
+        url = api_url(method)
+    except Exception as e:
+        return _transport_dict(
+            "credential", "pre_dispatch", False,
+            f"{type(e).__name__}: {e}", error_code=403)
     boundary = uuid.uuid4().hex
     body = b""
     for name, value in fields.items():
@@ -1543,18 +2033,9 @@ def _tg_file(method, fields, field, filename, ctype, payload):
              f"Content-Type: {ctype}\r\n\r\n").encode()
     body += payload + f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request(
-        api_url(method), data=body, method="POST",
+        url, data=body, method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    # 1.9.19 (P1-2): the real file/voice send takes the outbox lock
-    # exactly like call() does for sendMessage; before this the lock
-    # covered only text sends and the long multipart upload ran
-    # unserialized. Lock is held only around the network call itself.
-    ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
-           if _locks is not None
-           else __import__("contextlib").nullcontext())
-    with ctx:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            return read_json_response(resp)
+    return _execute_tg_request(req, method, 120)
 
 def _allowed_chat(chat_id):
     allowed = os.environ.get("ALLOWED_USER_ID", "").strip()
@@ -1885,12 +2366,19 @@ def main():
         if not args or not str(args[0]).isdigit():
             _emit({"ok": False, "error": "delete needs a numeric message_id"})
             return 2
-        try:
-            out = _tg("deleteMessage", {"chat_id": chat_id, "message_id": args[0]})
-        except Exception as e:
-            _emit({"ok": False, "error": _safe_error(e)})
-            return 1
-        _emit({"ok": bool(out.get("ok"))})
+        out = _delete_message_tracked(chat_id, args[0],
+                                      for_id=for_id, force=True)
+        _emit({"ok": bool(out.get("ok")),
+               "error_code": out.get("error_code"),
+               "delete_pending": bool(out.get("delete_pending"))})
+        return 0 if out.get("ok") else 1
+    if kind == "resolve-final":
+        resolution = args[0] if args else None
+        out = _resolve_final(replied_path, for_id, resolution)
+        if out.get("ok") and resolution in ("confirmed-sent",
+                                            "abandon"):
+            _sweep_orphans(chat_id, for_id)
+        _emit(out)
         return 0 if out.get("ok") else 1
     if kind == "status":
         text = " ".join(args).strip()
@@ -2111,6 +2599,14 @@ def main():
     # locked attempt and returns duplicate. A process dying during
     # synthesis has reserved nothing, so recovery can still requeue.
     style_extra = voice_style or _requested_voice_style(for_id) or None
+    _prior_attempts = _read_attempts(replied_path, for_id)
+    _prior_intro = _prior_intro_id(_prior_attempts)
+    if _prior_intro is not None and kind == "text":
+        # Intro already delivered on an earlier attempt: retry sends
+        # only the text, never a second intro bubble.
+        long_voice_intro = True
+    if kind == "voice" and _prior_voice_fallback(_prior_attempts):
+        kind = "text"  # voice already definitively failed (400)
     parent = os.path.dirname(os.path.abspath(replied_path))
     os.makedirs(parent, exist_ok=True)
     lock_f = open(replied_path + ".lock", "a+")
@@ -2123,31 +2619,76 @@ def main():
 
     def _final_gate():
         """Caller holds the replied lock. None = proceed; otherwise
-        (emit_obj, exit_code) for a refused duplicate/locked final."""
+        (emit_obj, exit_code, sweep). An unresolved lock NEVER
+        returns ok:true: fresh sending / ambiguous_held /
+        held_access / rate_limited before next_retry / terminal all
+        refuse with ok:false and zero dispatch. Expired reserved is
+        retryable; expired dispatching becomes ambiguous_held."""
+        now = _now()
         done, through = _replied_done(replied_path)
         if _is_done(for_id, done, through):
-            return ({"ok": True, "duplicate": True, "for": for_id}, 0)
+            return ({"ok": True, "duplicate": True, "for": for_id}, 0, True)
         attempts = _read_attempts(replied_path, for_id)
-        if attempts and attempts[-1].get("state") in (
-                "sending", "ambiguous", "failed-terminal"):
-            return ({"ok": True, "duplicate": True,
-                     "locked_final": True, "for": for_id}, 0)
-        if sum(1 for r in attempts if r.get("state") == "failed") >= 3:
-            _record_attempt(replied_path, for_id, "failed-terminal")
+        latest = attempts[-1] if attempts else None
+        effective = _effective_attempt_state(latest, now)
+        if effective == "sent":
+            return ({"ok": True, "duplicate": True, "for": for_id}, 0, True)
+        if effective == "failed-terminal":
             return ({"ok": False, "locked_final": True,
-                     "for": for_id}, 1)
+                     "state": "failed-terminal", "for": for_id}, 1, True)
+        if effective == "ambiguous_held":
+            if latest.get("state") != "ambiguous_held":
+                _record_attempt(
+                    replied_path, for_id, "ambiguous_held",
+                    attempt_id=latest.get("attempt_id"),
+                    phase=latest.get("phase") or "dispatching",
+                    error_code=latest.get("error_code"),
+                    intro_message_id=_prior_intro_id(attempts),
+                    error_kind="expired_dispatching", now=now)
+            return ({"ok": False, "ambiguous": True,
+                     "locked_final": True,
+                     "resolution_required": True,
+                     "state": "ambiguous_held", "for": for_id}, 1, True)
+        if effective == "sending":
+            return ({"ok": False, "locked_final": True,
+                     "state": "sending", "for": for_id,
+                     "deadline": latest.get("deadline")}, 1, False)
+        if effective in ("held_access", "rate_limited",
+                         "failed_retryable"):
+            next_retry = latest.get("next_retry")
+            try:
+                next_retry = float(next_retry) \
+                    if next_retry is not None else None
+            except Exception:
+                next_retry = None
+            if next_retry is not None and now < next_retry:
+                return ({"ok": False, "locked_final": False,
+                         "retryable": True, "state": effective,
+                         "for": for_id,
+                         "error_code": latest.get("error_code"),
+                         "retry_after": next_retry - now,
+                         "next_retry": next_retry}, 1, False)
+            return None
+        if _failed_count(attempts) >= FAILED_CAP:
+            _record_attempt(replied_path, for_id, "failed-terminal",
+                            phase="resolution",
+                            intro_message_id=_prior_intro_id(attempts),
+                            now=now)
+            return ({"ok": False, "locked_final": True,
+                     "state": "failed-terminal", "for": for_id}, 1, True)
         return None
 
     _replied_lock()
     _blocked = _final_gate()
     _replied_unlock()
     if _blocked is not None:
-        _sweep_orphans(chat_id, for_id)
+        if _blocked[2]:
+            _sweep_orphans(chat_id, for_id)
         _emit(_blocked[0])
         return _blocked[1]
     voice_bytes = None
     intro_bytes = None
-    intro_message_id = None
+    intro_message_id = _prior_intro
     synth_error = None
     if kind == "voice":
         notice_state = {}
@@ -2169,7 +2710,7 @@ def main():
             kind = "text"  # second failure only; same --for, once
             voice_bytes = None
         _wait_fallback_notice(notice_state)
-    if long_voice_intro:
+    if long_voice_intro and intro_message_id is None:
         notice_state = {}
         try:
             intro_bytes = synthesize_voice_with_retry(
@@ -2189,18 +2730,55 @@ def main():
             intro_bytes = None  # text still goes, exactly once
         _wait_fallback_notice(notice_state)
     # Reserve only now: request fully built/validated/synthesized
-    # above. Re-check the gate and write the durable reservation in
-    # the same replied-lock hold, then release before any network.
+    # above. The reservation carries attempt_id/owner/deadline and
+    # phase=reserved; dispatch flips it to phase=dispatching under
+    # the same lock, revalidating ownership, so an expired-reserved
+    # owner that lost the race can never dispatch a duplicate.
+    attempt_id = uuid.uuid4().hex
     _replied_lock()
     _blocked = _final_gate()
     if _blocked is None:
-        _record_attempt(replied_path, for_id, "sending")
+        _record_attempt(
+            replied_path, for_id, "sending", attempt_id=attempt_id,
+            phase="reserved",
+            deadline=_now() + ATTEMPT_DEADLINE_SECONDS,
+            intro_message_id=intro_message_id)
     _replied_unlock()
     if _blocked is not None:
-        _sweep_orphans(chat_id, for_id)
+        if _blocked[2]:
+            _sweep_orphans(chat_id, for_id)
         _emit(_blocked[0])
         return _blocked[1]
     _timing_record("reserve", for_id)
+
+    def _begin_dispatch(detail):
+        _replied_lock()
+        try:
+            rows = _read_attempts(replied_path, for_id)
+            latest = rows[-1] if rows else {}
+            if (latest.get("attempt_id") != attempt_id
+                    or latest.get("state") != "sending"):
+                return False
+            _record_attempt(
+                replied_path, for_id, "sending",
+                attempt_id=attempt_id, phase="dispatching",
+                deadline=_now() + ATTEMPT_DEADLINE_SECONDS,
+                intro_message_id=intro_message_id, detail=detail)
+            return True
+        finally:
+            _replied_unlock()
+
+    def _mark_reserved(detail):
+        _replied_lock()
+        try:
+            _record_attempt(
+                replied_path, for_id, "sending",
+                attempt_id=attempt_id, phase="reserved",
+                deadline=_now() + ATTEMPT_DEADLINE_SECONDS,
+                intro_message_id=intro_message_id, detail=detail)
+        finally:
+            _replied_unlock()
+
     try:
         tinfo = json.load(open(typing_path))
         tmid = tinfo.get("message_id")
@@ -2213,50 +2791,81 @@ def main():
         pass
     # Delete the status bubble BEFORE the final send (1.8.2): deleting
     # any message after the keyboard-bearing final makes clients drop
-    # the 2x2 reply keyboard until the next message. The final message
-    # (text/file/voice, all with KEYBOARD_MARKUP unless inline glass
-    # buttons were explicitly chosen) is then the last keyboard state.
+    # the 2x2 reply keyboard until the next message.
     _sweep_orphans(chat_id, for_id)
     voice_fallback = False
+    out = None
+    superseded = False
     try:
         if kind == "text":
-            if intro_bytes:
-                _intro_out = _tg_file(
-                    "sendVoice",
-                    {"chat_id": chat_id,
-                     "reply_markup": buttons_markup or KEYBOARD_MARKUP},
-                    "voice", "voice.ogg", "audio/ogg", intro_bytes)
-                if _intro_out.get("ok"):
-                    intro_message_id = (_intro_out.get("result") or {}).get(
-                        "message_id")
-            out = _tg("sendMessage", {"chat_id": chat_id, "text": text,
-                                      "reply_markup": buttons_markup or KEYBOARD_MARKUP})
+            if intro_bytes and intro_message_id is None:
+                if not _begin_dispatch("intro"):
+                    superseded = True
+                else:
+                    _intro_out = _tg_file(
+                        "sendVoice",
+                        {"chat_id": chat_id,
+                         "reply_markup": buttons_markup or KEYBOARD_MARKUP},
+                        "voice", "voice.ogg", "audio/ogg", intro_bytes)
+                    if _intro_out.get("ok"):
+                        intro_message_id = (
+                            _intro_out.get("result") or {}).get(
+                                "message_id")
+                        _mark_reserved("intro_sent")
+                    elif _intro_out.get("error_code") in (400, 404):
+                        _mark_reserved("intro_failed_definite")
+                    else:
+                        out = _intro_out
+            if out is None and not superseded:
+                if not _begin_dispatch("final"):
+                    superseded = True
+                else:
+                    out = _tg("sendMessage",
+                              {"chat_id": chat_id, "text": text,
+                               "reply_markup":
+                                   buttons_markup or KEYBOARD_MARKUP})
         elif kind == "file":
-            _fields = {"chat_id": chat_id,
-                       "reply_markup": buttons_markup or KEYBOARD_MARKUP}
-            if file_method != "sendVoice":
-                _fields["caption"] = caption
-            out = _tg_file(file_method, _fields,
-                           file_field, file_name, file_ctype, file_payload)
+            if not _begin_dispatch("final"):
+                superseded = True
+            else:
+                _fields = {"chat_id": chat_id,
+                           "reply_markup":
+                               buttons_markup or KEYBOARD_MARKUP}
+                if file_method != "sendVoice":
+                    _fields["caption"] = caption
+                out = _tg_file(file_method, _fields,
+                               file_field, file_name, file_ctype,
+                               file_payload)
         else:
-            out = _tg_file("sendVoice",
-                           {"chat_id": chat_id,
-                            "reply_markup": buttons_markup or KEYBOARD_MARKUP},
-                           "voice",
-                           "voice.ogg", "audio/ogg", voice_bytes)
-            if not out.get("ok"):
-                # Controlled text fallback, same --for, one bubble.
-                voice_fallback = True
-                out = _tg("sendMessage",
-                          {"chat_id": chat_id, "text": text,
-                           "reply_markup": buttons_markup or KEYBOARD_MARKUP})
+            if not _begin_dispatch("final"):
+                superseded = True
+            else:
+                out = _tg_file("sendVoice",
+                               {"chat_id": chat_id,
+                                "reply_markup":
+                                    buttons_markup or KEYBOARD_MARKUP},
+                               "voice", "voice.ogg", "audio/ogg",
+                               voice_bytes)
+                if (not out.get("ok")
+                        and out.get("error_code") == 400):
+                    # Exactly one controlled text fallback, and only
+                    # on a definite 400: 401/403/429/5xx/ambiguous
+                    # never spawn an immediate second bubble.
+                    _mark_reserved("voice_failed_400")
+                    if not _begin_dispatch("voice_fallback_text"):
+                        superseded = True
+                        out = None
+                    else:
+                        voice_fallback = True
+                        out = _tg("sendMessage",
+                                  {"chat_id": chat_id, "text": text,
+                                   "reply_markup":
+                                       buttons_markup or KEYBOARD_MARKUP})
     except Exception as e:
-        _replied_lock()
-        _record_attempt(replied_path, for_id, "ambiguous")
-        _replied_unlock()
-        _sweep_orphans(chat_id, for_id)
-        _emit({"ok": False, "ambiguous": True, "locked_final": True,
-               "for": for_id, "error": _safe_error(e)})
+        out = _exception_dict(e)
+    if superseded or out is None:
+        _emit({"ok": False, "locked_final": True, "state": "sending",
+               "for": for_id, "superseded": True})
         return 1
     if out.get("ok"):
         _replied_lock()
@@ -2273,26 +2882,48 @@ def main():
                  "voice_style": style_extra}
             ) + "\n")
             f.flush(); os.fsync(f.fileno())
-        _record_attempt(replied_path, for_id, "sent")
+        _record_attempt(replied_path, for_id, "sent",
+                        attempt_id=attempt_id, phase="response",
+                        intro_message_id=intro_message_id,
+                        voice_fallback=voice_fallback)
         _replied_unlock()
         _timing_record("telegram_sent", for_id)
         _sweep_orphans(chat_id, for_id)
         _emit({"ok": True,
                "message_id": (out.get("result") or {}).get("message_id"),
+               "intro_message_id": intro_message_id,
                **({"voice_fallback_text": True} if voice_fallback else {})})
         return 0
+    verdict = _classify_final_outcome(
+        out, _read_attempts(replied_path, for_id))
     _replied_lock()
-    fails = sum(1 for r in _read_attempts(replied_path, for_id)
-                if r.get("state") == "failed") + 1
-    _record_attempt(replied_path, for_id,
-                    "failed-terminal" if fails >= 3 else "failed")
+    _record_attempt(replied_path, for_id, verdict["state"],
+                    attempt_id=attempt_id, phase=verdict["phase"],
+                    error_code=verdict["error_code"],
+                    retry_after=verdict["retry_after"],
+                    next_retry=verdict["next_retry"],
+                    intro_message_id=intro_message_id,
+                    error_kind=verdict["error_kind"],
+                    voice_fallback=voice_fallback)
     _replied_unlock()
-    if fails >= 3:
+    if verdict["state"] in ("ambiguous_held", "failed-terminal"):
         _sweep_orphans(chat_id, for_id)
-    _emit({"ok": False, "for": for_id,
-           "error": _safe_error(out.get("description") or "send failed")})
+    _emit({"ok": False, "for": for_id, "state": verdict["state"],
+           "error_code": verdict["error_code"],
+           "retry_after": verdict["retry_after"],
+           "next_retry": verdict["next_retry"],
+           "intro_message_id": intro_message_id,
+           "locked_final": verdict["state"] in (
+               "ambiguous_held", "failed-terminal"),
+           "ambiguous": verdict["state"] == "ambiguous_held",
+           "resolution_required":
+               verdict["state"] == "ambiguous_held",
+           "retryable": verdict["state"] in (
+               "held_access", "rate_limited", "failed",
+               "failed_retryable"),
+           "error": _safe_error(out.get("description")
+                                or "send failed")})
     return 1
-
 
 if __name__ == "__main__":
     sys.exit(main())

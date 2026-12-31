@@ -46,12 +46,17 @@ Environment:
   BRIDGE_URL      bridge Worker base URL (for the awake heartbeat)
   QUEUE_SECRET    bridge queue secret (heartbeat auth; secret store only)
 """
+import contextlib
+import errno
 import fcntl
 import glob
+import http.client
 import json
 import os
 import re
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -256,18 +261,350 @@ def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
 
+# --- final-send recovery: normalized transport + delete tracking ---
+# api() returns one dict shape; HTTPError bodies are read (bounded,
+# redacted) instead of raised, so definite 403/429 answers are
+# never mistaken for ambiguous locked finals.
+def _now():
+    return time.time()
+
+def _redact_text(value, limit=300):
+    text = str(value or "")
+    text = re.sub(r"hsurr:[A-Za-z0-9_\-.]+", "[redacted]", text)
+    text = re.sub(r"bot\d+:[A-Za-z0-9_\-]+", "bot[redacted]", text)
+    text = re.sub(r"\b\d{8,}:[A-Za-z0-9_\-]{20,}\b", "[redacted]", text)
+    text = text.encode("utf-8", "replace").decode("utf-8", "replace")
+    return text[:limit]
+
+def _retry_after_of(obj):
+    try:
+        params = (obj or {}).get("parameters") or {}
+        val = params.get("retry_after")
+        return float(val) if val is not None else None
+    except Exception:
+        return None
+
+def _normalize_tg_dict(obj, http_code=None):
+    if not isinstance(obj, dict):
+        return _transport_dict("invalid_json", "post_dispatch", True,
+                               "Telegram response was not a JSON object")
+    out = dict(obj)
+    out["ok"] = bool(obj.get("ok"))
+    params = obj.get("parameters")
+    out["parameters"] = dict(params) if isinstance(params, dict) else {}
+    ra = _retry_after_of(out)
+    if ra is not None:
+        out["parameters"]["retry_after"] = ra
+    if out["ok"]:
+        out.pop("_transport", None)
+        if "description" in out:
+            out["description"] = _redact_text(out.get("description"))
+        return out
+    code = obj.get("error_code", http_code)
+    try:
+        code = int(code) if code is not None else None
+    except Exception:
+        code = http_code
+    out["error_code"] = code
+    out["description"] = _redact_text(
+        obj.get("description") or (f"HTTP {code}" if code else "send failed"))
+    out["_transport"] = {"kind": "http", "phase": "response",
+                         "ambiguous": bool(code and code >= 500)}
+    return out
+
+def _transport_dict(kind, phase, ambiguous, description,
+                    error_code=None, retry_after=None):
+    params = {}
+    if retry_after is not None:
+        params["retry_after"] = float(retry_after)
+    return {"ok": False, "error_code": error_code,
+            "description": _redact_text(description),
+            "parameters": params,
+            "_transport": {"kind": kind, "phase": phase,
+                           "ambiguous": bool(ambiguous)}}
+
+def _http_error_dict(e):
+    code = getattr(e, "code", None)
+    body = b""
+    try:
+        body = e.read(65537) or b""
+    except Exception:
+        body = b""
+    if isinstance(body, str):
+        body = body.encode("utf-8", "replace")
+    text = body[:65536].decode("utf-8", "replace").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            return _normalize_tg_dict(parsed, http_code=code)
+        return _normalize_tg_dict(
+            {"ok": False, "error_code": code,
+             "description": text or f"HTTP {code}"}, http_code=code)
+    return _normalize_tg_dict(
+        {"ok": False, "error_code": code,
+         "description": f"HTTP {code}"}, http_code=code)
+
+def _exception_dict(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return _http_error_dict(e)
+    reason = getattr(e, "reason", e)
+    if isinstance(reason, urllib.error.HTTPError):
+        return _http_error_dict(reason)
+    msg = _redact_text(f"{type(reason).__name__}: {reason}")
+    if isinstance(reason, socket.gaierror):
+        return _transport_dict("dns", "pre_dispatch", False, msg)
+    if isinstance(reason, ConnectionRefusedError):
+        return _transport_dict("refused", "pre_dispatch", False, msg)
+    if isinstance(reason, ssl.SSLError):
+        return _transport_dict("tls", "pre_dispatch", False, msg)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return _transport_dict("timeout", "post_dispatch", True, msg)
+    if isinstance(reason, (ConnectionResetError, ConnectionAbortedError,
+                           BrokenPipeError)):
+        return _transport_dict("reset", "post_dispatch", True, msg)
+    if isinstance(reason, (EOFError, http.client.RemoteDisconnected,
+                           http.client.IncompleteRead)):
+        return _transport_dict("eof", "post_dispatch", True, msg)
+    if isinstance(reason, (json.JSONDecodeError, UnicodeDecodeError)) or \
+            "not valid JSON" in str(reason) or \
+            "not a JSON" in str(reason):
+        return _transport_dict("invalid_json", "post_dispatch", True, msg)
+    err_no = getattr(reason, "errno", None)
+    if err_no in (errno.ECONNREFUSED,):
+        return _transport_dict("refused", "pre_dispatch", False, msg)
+    if err_no in (errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED):
+        return _transport_dict("reset", "post_dispatch", True, msg)
+    if err_no in (errno.ETIMEDOUT,):
+        return _transport_dict("timeout", "post_dispatch", True, msg)
+    return _transport_dict("unknown", "post_dispatch", True, msg)
+
+DELETE_BACKOFF = (5, 15, 60, 300)
+
+def _delete_pending_path():
+    return os.path.join(_state_dir(), "delete-pending.json")
+
+def _read_delete_pending():
+    try:
+        data = json.load(open(_delete_pending_path()))
+    except Exception:
+        return []
+    rows = data.get("entries") if isinstance(data, dict) else data
+    return [r for r in rows if isinstance(r, dict)] \
+        if isinstance(rows, list) else []
+
+def _write_delete_pending(entries):
+    path = _delete_pending_path()
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    with open(tmp, "w") as f:
+        json.dump({"entries": entries}, f, ensure_ascii=False)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        dfd = os.open(parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except Exception:
+        pass
+
+def _delete_pending_locked(mutator):
+    path = _delete_pending_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = _read_delete_pending()
+        new_entries, result = mutator(entries)
+        if new_entries is not None:
+            _write_delete_pending(new_entries)
+        return result
+
+def _delete_key(chat_id, message_id):
+    return (str(chat_id), str(message_id))
+
+def _delete_message_tracked(chat_id, message_id, for_id=None,
+                            now=None, force=False, timeout=10):
+    """Central deleteMessage: failure is durably tracked in
+    delete-pending.json BEFORE the caller overwrites tracking or
+    acks, backoff 5/15/60/300. Only ok/not-found clears pending;
+    status_deleted is recorded only after that clear."""
+    now = _now() if now is None else float(now)
+    if isinstance(chat_id, str) and chat_id.lstrip("-").isdigit():
+        chat_id = int(chat_id)
+    if isinstance(message_id, str) and message_id.isdigit():
+        message_id = int(message_id)
+    if chat_id is None or message_id is None:
+        return {"ok": False, "error_code": None,
+                "description": "delete needs chat_id and message_id",
+                "parameters": {}, "delete_pending": False}
+    key = _delete_key(chat_id, message_id)
+    existing = [r for r in _read_delete_pending()
+                if _delete_key(r.get("chat_id"),
+                               r.get("message_id")) == key]
+    if existing and not force:
+        try:
+            next_retry = float(existing[0].get("next_retry") or 0)
+        except Exception:
+            next_retry = 0
+        if now < next_retry:
+            return {"ok": False,
+                    "error_code": existing[0].get("last_error_code"),
+                    "description": "delete pending (backoff)",
+                    "parameters": {}, "delete_pending": True,
+                    "pending": existing[0], "skipped": True}
+    try:
+        out = api("deleteMessage",
+                  {"chat_id": chat_id, "message_id": message_id},
+                  timeout=timeout)
+        if not isinstance(out, dict):
+            out = _transport_dict("invalid_json", "post_dispatch",
+                                  True, "delete response not an object")
+    except Exception as e:
+        out = _exception_dict(e)
+    desc = str(out.get("description") or "").lower()
+    if out.get("ok") or "not found" in desc:
+        def _clear(entries):
+            kept = [r for r in entries
+                    if _delete_key(r.get("chat_id"),
+                                   r.get("message_id")) != key]
+            return (kept if len(kept) != len(entries) else None), True
+        _delete_pending_locked(_clear)
+        if for_id is not None:
+            _timing_record("status_deleted", [str(for_id)])
+        result = dict(out)
+        result["ok"] = True
+        result["delete_pending"] = False
+        return result
+    retry_after = _retry_after_of(out)
+    def _upsert(entries):
+        kept = []
+        prior = None
+        for r in entries:
+            if _delete_key(r.get("chat_id"),
+                           r.get("message_id")) == key:
+                prior = r
+            else:
+                kept.append(r)
+        attempts = int((prior or {}).get("attempts") or 0) + 1
+        backoff = DELETE_BACKOFF[min(attempts - 1,
+                                     len(DELETE_BACKOFF) - 1)]
+        wait = max(backoff, retry_after or 0)
+        entry = {"chat_id": chat_id, "message_id": message_id,
+                 "for": (str(for_id) if for_id is not None
+                         else (prior or {}).get("for")),
+                 "attempts": attempts,
+                 "next_retry": now + wait,
+                 "last_error_code": out.get("error_code"),
+                 "created_ts": (prior or {}).get("created_ts", now),
+                 "updated_ts": now}
+        kept.append(entry)
+        return kept, entry
+    entry = _delete_pending_locked(_upsert)
+    result = dict(out)
+    result["ok"] = False
+    result["delete_pending"] = True
+    result["pending"] = entry
+    return result
+
+def _sweep_delete_pending(now=None, exclude=None):
+    """Retry due delete-pending entries; returns successes."""
+    now = _now() if now is None else float(now)
+    exclude = exclude or set()
+    done = 0
+    for entry in list(_read_delete_pending()):
+        key = _delete_key(entry.get("chat_id"),
+                          entry.get("message_id"))
+        if key in exclude:
+            continue
+        try:
+            if now < float(entry.get("next_retry") or 0):
+                continue
+        except Exception:
+            pass
+        out = _delete_message_tracked(
+            entry.get("chat_id"), entry.get("message_id"),
+            for_id=entry.get("for"), now=now)
+        if out.get("ok"):
+            done += 1
+    return done
+
+ATTEMPT_DEADLINE_SECONDS = 180
+
+def _effective_attempt_state(rec, now=None):
+    if not rec:
+        return None
+    if isinstance(rec, str):
+        rec = {"state": rec}
+    state = rec.get("state")
+    if state == "ambiguous":
+        return "ambiguous_held"
+    if state != "sending":
+        return state
+    now = _now() if now is None else float(now)
+    deadline = rec.get("deadline")
+    try:
+        deadline = float(deadline) if deadline is not None else \
+            float(rec.get("ts") or 0) + ATTEMPT_DEADLINE_SECONDS
+    except Exception:
+        deadline = 0
+    if now < deadline:
+        return "sending"
+    if rec.get("phase") == "reserved":
+        return "reserved_expired"
+    return "ambiguous_held"
+
+def _attempt_records(state_dir):
+    last = {}
+    try:
+        for line in open(os.path.join(state_dir,
+                                      "send-attempts.jsonl")):
+            if line.strip():
+                rec = _loads(line)
+                if rec.get("for") is not None:
+                    last[str(rec.get("for"))] = rec
+    except Exception:
+        pass
+    return last
+
+
 def api(method, params=None, timeout=70):
+    try:
+        url = api_url(method)
+    except Exception as e:
+        return _transport_dict(
+            "credential", "pre_dispatch", False,
+            f"{type(e).__name__}: {e}", error_code=403)
+    data = urllib.parse.urlencode(params or {}).encode()
+    req = urllib.request.Request(url, data=data)
     # 1.9.13 deadlock discipline: sends hold the outbox lock only for
     # the real call; status edits/deletes hold the status lock. Fixed
     # order status -> outbox; never the reverse (no AB-BA).
-    data = urllib.parse.urlencode(params or {}).encode()
-    req = urllib.request.Request(api_url(method), data=data)
     ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
-        if _locks is not None else __import__("contextlib").nullcontext())
-    with ctx:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return read_json_response(resp)
-
+           if globals().get("_locks") is not None
+           else contextlib.nullcontext())
+    try:
+        ctx.__enter__()
+    except Exception as e:
+        return _transport_dict("lock", "pre_dispatch", False,
+                               f"{type(e).__name__}: {e}")
+    try:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return _normalize_tg_dict(read_json_response(resp))
+        except urllib.error.HTTPError as e:
+            return _http_error_dict(e)
+        except Exception as e:
+            return _exception_dict(e)
+    finally:
+        try:
+            ctx.__exit__(None, None, None)
+        except Exception:
+            pass
 
 def load_offset():
     try:
@@ -434,6 +771,7 @@ def _sweep_orphan_indicators(chat_id=None, through_id=None):
         if base.isdigit():
             through = int(base)
     swept = 0
+    _exclude = set()
     for path, key in ((TYPING_PATH, "message_id"),
                       (STATUS_PATH, "for_message_id")):
         try:
@@ -456,18 +794,23 @@ def _sweep_orphan_indicators(chat_id=None, through_id=None):
                                       and int(base) <= through) or (
                 through_id is not None and base == str(through_id)):
             if path == STATUS_PATH and info.get("status_message_id"):
-                try:
-                    api("deleteMessage",
-                        {"chat_id": info.get("chat_id") or chat_id,
-                         "message_id": info["status_message_id"]},
-                        timeout=10)
-                except Exception:
-                    pass
+                _exclude.add(_delete_key(
+                    info.get("chat_id") or chat_id,
+                    info["status_message_id"]))
+                _out = _delete_message_tracked(
+                    info.get("chat_id") or chat_id,
+                    info["status_message_id"], for_id=mid)
+                if not _out.get("ok"):
+                    continue
             try:
                 os.unlink(path)
                 swept += 1
             except OSError:
                 pass
+    try:
+        _sweep_delete_pending(exclude=_exclude)
+    except Exception:
+        pass
     return swept
 
 
@@ -893,16 +1236,14 @@ def _drop_lease(path):
 
 
 def _terminal_attempt_ids(state_dir):
-    """Locked-final send attempts (sending/ambiguous/failed-terminal):
-    never requeue, never count unanswered, never resend."""
-    last={}
-    try:
-        for line in open(os.path.join(state_dir,"send-attempts.jsonl")):
-            if line.strip():
-                rec=_loads(line); last[str(rec.get("for"))]=rec.get("state")
-    except Exception:
-        pass
-    return {k for k,v in last.items() if v in ("sending","ambiguous","failed-terminal")}
+    """Archive-terminal attempts only: sent / failed-terminal /
+    resolution-confirmed-sent / cancelled. held_access,
+    rate_limited, failed (<cap), failed_retryable, fresh sending
+    and ambiguous_held are NOT terminal: their batches are never
+    silently archived and never auto-requeued while unresolved."""
+    return {k for k, rec in _attempt_records(state_dir).items()
+            if rec.get("state") in ("sent", "failed-terminal",
+                                    "cancelled")}
 
 # --- 1.9.11: worker timeout / lease-gap recovery (observed on one install) ---
 # A claimed batch whose worker dies or hard-times-out used to wait for
@@ -1056,41 +1397,35 @@ def _clear_claim_attempts(state_dir, ids):
 
 
 def _attempt_states(state_dir):
-    last = {}
-    try:
-        for line in open(os.path.join(state_dir, "send-attempts.jsonl")):
-            if line.strip():
-                rec = _loads(line)
-                if rec.get("for") is not None:
-                    last[str(rec.get("for"))] = rec.get("state")
-    except Exception:
-        pass
-    return last
+    """Latest attempt record per --for (dict, backward compatible
+    with _batch_terminal accepting records or plain states)."""
+    return _attempt_records(state_dir)
 
 
-def _batch_terminal(newest, replied, through, attempt_states):
-    """True when the batch must never be requeued: exact final reply,
-    compaction sentinel, superseded <id>-file, a locked-final send
-    attempt (sending/ambiguous/failed-terminal/sent/reserved/
-    cancelled), or a cancel tombstone covering the newest id. A lone
-    <id>-file and a definite-but-retryable "failed" attempt (<3) are
-    NOT terminal: final text is still owed."""
+def _batch_terminal(newest, replied, through, attempt_states,
+                    now=None):
+    """True only when the batch may be archived: exact final reply,
+    compaction sentinel, superseded <id>-file, a terminal send
+    attempt (sent/failed-terminal/cancelled, incl. resolution
+    outcomes), or a cancel tombstone. held_access / rate_limited /
+    failed<3 / failed_retryable / fresh sending / ambiguous_held
+    are NOT terminal and must never be silently archived."""
     if newest is None:
         return True
     if _is_replied(newest, replied, through):
         return True
     if _is_superseded_file(newest, replied, through):
         return True
-    if attempt_states.get(str(newest)) in (
-            "sending", "ambiguous", "failed-terminal", "sent",
-            "reserved", "cancelled"):
+    rec = attempt_states.get(str(newest))
+    state = rec.get("state") if isinstance(rec, dict) else rec
+    if state in ("sent", "failed-terminal", "cancelled"):
         return True
     if str(newest).isdigit() and int(newest) < cancel_before_message_id():
         return True
     return False
 
-
-def claim_recovery_due(claimed_path, items, now, replied):
+def claim_recovery_due(claimed_path, items, now, replied,
+                       attempt_rec=None):
     """(due, reason, claimed_at) for one claimed batch. Due on a
     validated failure marker immediately, else at base+600
     (worker_timeout), else at base+900 (lease_expired backstop).
@@ -1102,6 +1437,25 @@ def claim_recovery_due(claimed_path, items, now, replied):
     newest = _batch_key(items)
     claimed_at = _claim_lease_start(claimed_path)
     marker = _read_failure_marker(claimed_path, ids)
+    if attempt_rec is not None:
+        _eff = _effective_attempt_state(attempt_rec, now)
+        if _eff in ("ambiguous_held", "sending"):
+            return False, None, claimed_at
+        if _eff == "reserved_expired":
+            return True, "reserved_expired", claimed_at
+        if _eff in ("held_access", "rate_limited",
+                    "failed_retryable", "failed"):
+            _next = attempt_rec.get("next_retry")
+            try:
+                _next = float(_next) if _next is not None else \
+                    float(attempt_rec.get("ts") or 0) + 5
+            except Exception:
+                _next = 0
+            if now >= _next:
+                return True, _eff + "_retry", claimed_at
+            return False, None, claimed_at
+        if _eff == "resolved_not_sent":
+            return True, "resolution_retry", claimed_at
     if marker is not None:
         return True, marker["reason"], claimed_at
     if claimed_at is None:
@@ -1181,7 +1535,8 @@ def _stop_held_indicators(newest, reason, retries):
         pass
 
 
-def recover_claim(claimed_path, reason, claimed_at, now):
+def recover_claim(claimed_path, reason, claimed_at, now,
+                  attempt_rec=None):
     """Requeue or hold one due claimed batch. Caller holds the queue
     lock AND the replied lock (non-blocking), so replied/attempts/
     cancel state cannot change between check and move; no network,
@@ -1199,8 +1554,30 @@ def recover_claim(claimed_path, reason, claimed_at, now):
     if _batch_terminal(newest, replied, through,
                        _attempt_states(state_dir)):
         return "terminal", newest, _claim_retries(state_dir, ids, items)
+    if attempt_rec is None:
+        attempt_rec = _attempt_records(state_dir).get(str(newest))
+    _eff = _effective_attempt_state(attempt_rec, now)
+    if _eff in ("ambiguous_held", "sending"):
+        return "blocked", newest, _claim_retries(state_dir, ids, items)
+    if _eff in ("held_access", "rate_limited", "failed_retryable",
+                "failed"):
+        _next = (attempt_rec or {}).get("next_retry")
+        try:
+            _next = float(_next) if _next is not None else \
+                float((attempt_rec or {}).get("ts") or 0) + 5
+        except Exception:
+            _next = 0
+        if now < _next:
+            return "blocked", newest, _claim_retries(state_dir, ids, items)
+    # Send-attempt retries (access/rate/pre-dispatch/definite-failed/
+    # reserved-expired/resolution) never consume claim retries and
+    # never hold the batch permanently; pacing is next_retry.
+    _count_retry = reason not in (
+        "held_access_retry", "rate_limited_retry",
+        "failed_retryable_retry", "failed_retry",
+        "reserved_expired", "resolution_retry")
     retries = _claim_retries(state_dir, ids, items)
-    if retries >= MAX_CLAIM_RETRIES:
+    if _count_retry and retries >= MAX_CLAIM_RETRIES:
         epoch = int(claimed_at or now)
         held_path = os.path.join(
             state_dir, f"held-{int(now)}-{epoch}.jsonl")
@@ -1232,8 +1609,9 @@ def recover_claim(claimed_path, reason, claimed_at, now):
             continue
         item = dict(item)
         item["arrived_at"] = now - 4
-        item["_recovery"] = {"retries": retries + 1, "reason": reason,
-                             "ts": int(now)}
+        item["_recovery"] = {
+            "retries": retries + 1 if _count_retry else retries,
+            "reason": reason, "ts": int(now)}
         recovered.append(item)
     merged = recovered + queued_items
     parent = os.path.dirname(os.path.abspath(QUEUE_PATH))
@@ -1245,11 +1623,12 @@ def recover_claim(claimed_path, reason, claimed_at, now):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, QUEUE_PATH)
-    attempts = _read_claim_attempts(state_dir)
-    attempts[_batch_key_sorted(ids)] = {
-        "retries": retries + 1, "reason": reason, "ts": int(now),
-        "ids": ids}
-    _write_claim_attempts(state_dir, attempts)
+    if _count_retry:
+        attempts = _read_claim_attempts(state_dir)
+        attempts[_batch_key_sorted(ids)] = {
+            "retries": retries + 1, "reason": reason, "ts": int(now),
+            "ids": ids}
+        _write_claim_attempts(state_dir, attempts)
     try:
         os.unlink(claimed_path)
     except OSError:
@@ -1259,10 +1638,11 @@ def recover_claim(claimed_path, reason, claimed_at, now):
         os.unlink(_failure_marker_path(claimed_path))
     except OSError:
         pass
-    _timing_record("requeue", ids, retry=retries + 1, ts=now)
+    _new_retries = retries + 1 if _count_retry else retries
+    _timing_record("requeue", ids, retry=_new_retries, ts=now)
     log(f"claim requeued: newest={newest} reason={reason} "
-        f"retries={retries + 1}")
-    return "requeued", newest, retries + 1
+        f"retries={_new_retries}")
+    return "requeued", newest, _new_retries
 
 
 def cancel_local_work(tombstone=None):
@@ -1333,10 +1713,11 @@ def cancel_local_work(tombstone=None):
             if mid is None or str(mid) not in cancelled_set:
                 continue
             if path==STATUS_PATH and info.get("status_message_id"):
-                try:
-                    api("deleteMessage",{"chat_id":info.get("chat_id"),
-                        "message_id":info["status_message_id"]},timeout=10)
-                except Exception: pass
+                _out=_delete_message_tracked(
+                    info.get("chat_id"), info["status_message_id"],
+                    for_id=mid)
+                if not _out.get("ok"):
+                    continue
             try: os.unlink(path)
             except OSError: pass
     return ids
@@ -1371,6 +1752,10 @@ def _claimer_cycle(now=None):
     queue_claimer). Split out so dry tests can drive exact times."""
     now = time.time() if now is None else now
     state_dir = _state_dir()
+    try:
+        _sweep_delete_pending(now=now)
+    except Exception:
+        pass
     for lease in glob.glob(os.path.join(state_dir, "claimed-*.jsonl.lease")):
         if not os.path.exists(lease[:-6]):
             _drop_lease(lease[:-6])
@@ -1382,11 +1767,14 @@ def _claimer_cycle(now=None):
         if newest is None:
             continue
         replied, through = _read_replied(REPLIED_PATH)
+        _attempts = _attempt_states(state_dir)
         terminal = _batch_terminal(newest, replied, through,
-                                   _attempt_states(state_dir))
+                                   _attempts, now=now)
         due, reason, claimed_at = (False, None, None)
         if not terminal:
-            due, reason, claimed_at = claim_recovery_due(path, items, now, replied)
+            due, reason, claimed_at = claim_recovery_due(
+                path, items, now, replied,
+                attempt_rec=_attempts.get(str(newest)))
             if claimed_at is None and not due:
                 try:
                     _atomic_write_json(path + ".lease", {
@@ -1411,8 +1799,9 @@ def _claimer_cycle(now=None):
                 if newest is None:
                     continue
                 replied, through = _read_replied(REPLIED_PATH)
+                _attempts = _attempt_states(state_dir)
                 if _batch_terminal(newest, replied, through,
-                                   _attempt_states(state_dir)):
+                                   _attempts, now=now):
                     _drop_lease(path)
                     try:
                         os.unlink(_failure_marker_path(path))
@@ -1424,11 +1813,13 @@ def _claimer_cycle(now=None):
                         f"processing-{int(now)}-{os.path.basename(path)[8:]}"))
                     continue
                 due, reason, claimed_at = claim_recovery_due(
-                    path, items, now, replied)
+                    path, items, now, replied,
+                    attempt_rec=_attempts.get(str(newest)))
                 if not due:
                     continue
                 action, newest, retries = recover_claim(
-                    path, reason, claimed_at, now)
+                    path, reason, claimed_at, now,
+                    attempt_rec=_attempts.get(str(newest)))
                 if action == "held":
                     held_events.append((newest, reason, retries))
     for newest, reason, retries in held_events:
@@ -1976,8 +2367,10 @@ def handle_callback(cb, st=None, update_id=None):
     try:
         old = json.load(open(STATUS_PATH))
         if old.get("status_message_id"):
-            api("deleteMessage", {"chat_id": chat.get("id"),
-                "message_id": old["status_message_id"]}, timeout=10)
+            # Pending is durable before STATUS_PATH is overwritten.
+            _delete_message_tracked(
+                chat.get("id"), old["status_message_id"],
+                for_id=old.get("for_message_id"))
     except Exception:
         pass
     try:
@@ -2210,9 +2603,9 @@ def handle_message(msg, st=None, update_id=None):
         try:
             old = json.load(open(STATUS_PATH))
             if old.get("status_message_id"):
-                api("deleteMessage",
-                    {"chat_id": msg["chat"]["id"],
-                     "message_id": old["status_message_id"]}, timeout=10)
+                _delete_message_tracked(
+                    msg["chat"]["id"], old["status_message_id"],
+                    for_id=old.get("for_message_id"))
         except Exception:
             pass
         # No reply keyboard on the status bubble (1.8.2, see callback path).
@@ -2223,12 +2616,9 @@ def handle_message(msg, st=None, update_id=None):
         if sid and _message_replied(msg.get("message_id")):
             # The final reply landed while the status was being
             # created: delete the just-created bubble, never record it.
-            try:
-                api("deleteMessage",
-                    {"chat_id": msg["chat"]["id"], "message_id": sid},
-                    timeout=10)
-            except Exception:
-                pass
+            _delete_message_tracked(
+                msg["chat"]["id"], sid,
+                for_id=msg.get("message_id"))
             _sweep_orphan_indicators(msg["chat"]["id"])
             return True
         if not sid:
@@ -2399,22 +2789,17 @@ def drain_cf_queue():
                 # Already local/answered/tombstoned: ack AND drop the CF
                 # status bubble, else it stays in chat forever (1.5.4).
                 if it.get("status_message_id"):
-                    try:
-                        api("deleteMessage",
-                            {"chat_id": it["chat_id"],
-                             "message_id": it["status_message_id"]}, timeout=10)
-                    except Exception:
-                        pass
+                    # Pending durable BEFORE the ack below.
+                    _delete_message_tracked(
+                        it["chat_id"], it["status_message_id"],
+                        for_id=mid)
                 ack_ids.append(it["id"])
                 continue
             # Drop the CF status bubble; handle_message creates the local one.
             if it.get("status_message_id"):
-                try:
-                    api("deleteMessage",
-                        {"chat_id": it["chat_id"],
-                         "message_id": it["status_message_id"]}, timeout=10)
-                except Exception:
-                    pass
+                _delete_message_tracked(
+                    it["chat_id"], it["status_message_id"],
+                    for_id=mid)
             msg = {"message_id": mid, "date": it.get("ts"),
                    "chat": {"id": it["chat_id"]},
                    "from": {"id": it["user_id"], "username": it.get("username")},
@@ -2718,6 +3103,11 @@ def main():
                        timeout=40)
             if not resp.get("ok"):
                 desc = str(resp.get("description") or "")
+                if resp.get("error_code") == 429:
+                    _ra = _retry_after_of(resp) or backoff
+                    log(f"poll 429; retry in {_ra}s")
+                    time.sleep(max(0.0, min(float(_ra), 300.0)))
+                    continue
                 if "Conflict" in desc or "webhook" in desc:
                     raise urllib.error.HTTPError(
                         "getUpdates", 409, desc, None, None)

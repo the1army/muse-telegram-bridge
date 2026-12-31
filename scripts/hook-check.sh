@@ -31,7 +31,7 @@ post_heartbeat() {
   [[ -n "$QS" && -n "${BRIDGE_URL:-}" ]] || return 0
   local count
   count="$(HB_Q="${QUEUE_PATH:-$BRIDGE_DIR/state/queue.jsonl}" HB_REPLIED="${REPLIED_PATH:-$BRIDGE_DIR/state/replied.jsonl}" python3 -c "
-import glob, json, os
+import glob, json, os, time
 def _loads(s):
     try:
         r=json.loads(s)
@@ -47,13 +47,36 @@ try:
             if k=='__compacted_through__': through=max(through,int(r.get('through') or 0))
             else: replied.add(k)
 except Exception: pass
-terminal=set(); last={}
+last={}; failed_counts={}
 try:
     for line in open(os.path.join(os.path.dirname(q),'send-attempts.jsonl')):
         if line.strip():
-            r=_loads(line); last[str(r.get('for'))]=r.get('state')
+            r=_loads(line); k=str(r.get('for')); last[k]=r
+            if r.get('state')=='failed': failed_counts[k]=failed_counts.get(k,0)+1
 except Exception: pass
-terminal={k for k,v in last.items() if v in ('sending','ambiguous','failed-terminal')}
+def _eff(rec):
+    if not rec: return None
+    st=rec.get('state')
+    if st=='ambiguous': return 'ambiguous_held'
+    if st!='sending': return st
+    try: deadline=float(rec.get('deadline')) if rec.get('deadline') is not None else float(rec.get('ts') or 0)+180
+    except Exception: deadline=0
+    if time.time()<deadline: return 'sending'
+    return 'reserved_expired' if rec.get('phase')=='reserved' else 'ambiguous_held'
+def _gate_open(k):
+    # Gate-open (not counted unanswered, next batch may claim):
+    # fresh sending, ambiguous_held (incl. legacy ambiguous and
+    # expired dispatching), failed-terminal, sent/cancelled and
+    # definitive resolution (confirmed-sent/abandon). NOT terminal:
+    # held_access/rate_limited/failed_retryable/failed<3,
+    # resolved_not_sent and expired reserved still owe a retry, so
+    # they keep the single-claim gate closed and count here.
+    rec=last.get(k); eff=_eff(rec)
+    if eff in ('sending','ambiguous_held','failed-terminal','sent','cancelled'): return True
+    if eff=='failed' and failed_counts.get(k,0)>=3: return True
+    if rec and rec.get('resolution') in ('confirmed-sent','abandon'): return True
+    return False
+terminal={k for k in last if _gate_open(k)}
 count=0; best=0
 for path in glob.glob(os.path.join(os.path.dirname(q),'claimed-*.jsonl')):
     items=[]
@@ -142,8 +165,11 @@ fi
 # turn, serialized behind the first answer with typing/status held the
 # whole time (single message fine, burst long). Follow-ups stay queued
 # and merge into ONE next batch once the reply is recorded. Escapes:
-# exact reply / compaction sentinel / superseded -file / terminal send
-# attempt open the gate; an expired lease (>=900s) opens it too, so a
+# exact reply / compaction sentinel / superseded -file / gate-open send
+# attempt (fresh sending, ambiguous_held, failed-terminal, definitive
+# resolution; held_access/rate_limited/failed_retryable/failed<3 are
+# NOT terminal and keep it closed) open the gate; an expired lease
+# (>=900s) opens it too, so a
 # dead/frozen worker can never deadlock the queue (listener requeue
 # merges claimed+queue, or the recovery wake re-reads claimed-*.jsonl).
 # A lone "<id>-file" partial does NOT open it: final text still owed.
@@ -168,15 +194,48 @@ try:
                 replied[k] = float(r.get('ts') or 0)
 except Exception:
     pass
-last = {}
+last = {}; failed_counts = {}
 try:
     for line in open(os.path.join(state, 'send-attempts.jsonl')):
         if line.strip():
-            r = _loads(line); last[str(r.get('for'))] = r.get('state')
+            r = _loads(line); k = str(r.get('for')); last[k] = r
+            if r.get('state') == 'failed':
+                failed_counts[k] = failed_counts.get(k, 0) + 1
 except Exception:
     pass
-terminal = {k for k, v in last.items() if v in ('sending', 'ambiguous', 'failed-terminal')}
 now = time.time()
+def _eff(rec):
+    if not rec:
+        return None
+    st = rec.get('state')
+    if st == 'ambiguous':
+        return 'ambiguous_held'
+    if st != 'sending':
+        return st
+    try:
+        deadline = float(rec.get('deadline')) if rec.get('deadline') is not None else float(rec.get('ts') or 0) + 180
+    except Exception:
+        deadline = 0
+    if now < deadline:
+        return 'sending'
+    return 'reserved_expired' if rec.get('phase') == 'reserved' else 'ambiguous_held'
+def _gate_open(k):
+    # Gate-open: fresh sending / ambiguous_held (incl. legacy
+    # ambiguous, expired dispatching) / failed-terminal / sent /
+    # cancelled / definitive resolution (confirmed-sent, abandon)
+    # / failed at cap 3. NOT terminal, gate stays closed (retry
+    # still owed, listener requeues at next_retry and merges):
+    # held_access, rate_limited, failed_retryable, failed<3,
+    # resolved_not_sent, expired reserved.
+    rec = last.get(k); eff = _eff(rec)
+    if eff in ('sending', 'ambiguous_held', 'failed-terminal', 'sent', 'cancelled'):
+        return True
+    if eff == 'failed' and failed_counts.get(k, 0) >= 3:
+        return True
+    if rec and rec.get('resolution') in ('confirmed-sent', 'abandon'):
+        return True
+    return False
+terminal = {k for k in last if _gate_open(k)}
 for path in glob.glob(os.path.join(state, 'claimed-*.jsonl')):
     items = []
     try:

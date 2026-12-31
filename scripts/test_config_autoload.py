@@ -242,11 +242,11 @@ def main():
               "timing_ids_in_this_email: none" in worker
               and "stage_data_source: local_hook_payload" in worker
               and "timing-first-action <chat_id>" not in worker)
-        check("worker version 1.9.22",
-              'BRIDGE_VERSION = "1.9.22"' in worker)
-        check("VERSION 1.9.22",
+        check("worker version 1.9.23",
+              'BRIDGE_VERSION = "1.9.23"' in worker)
+        check("VERSION 1.9.23",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.22")
+              == "1.9.23")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"RESULT {PASS}/{FAIL}")

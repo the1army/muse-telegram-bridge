@@ -217,8 +217,11 @@ S.urllib.request.urlopen = lambda req, timeout=0: (
     uploads.append(1), FakeResp())[1]
 sys.argv = ["send-telegram.py", "voice", "111", "--for", "20", "جواب"]
 rc = S.main()
-check("racing duplicate after synthesis returns duplicate, no upload",
-      rc == 0 and uploads == [], f"rc={rc} uploads={uploads}")
+# Final-send recovery: an unresolved (legacy sending, long expired)
+# lock must never return ok:true; it becomes ambiguous_held and
+# still uploads nothing.
+check("racing duplicate after synthesis locked ok:false, no upload",
+      rc == 1 and uploads == [], f"rc={rc} uploads={uploads}")
 
 # --- P2-5: tone false positives ---
 check("'با من حرف بزن' is not a tone", S._style_from_text("با من حرف بزن") == "")

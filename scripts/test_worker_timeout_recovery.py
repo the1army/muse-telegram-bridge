@@ -182,15 +182,30 @@ check("immediate marker at +60 requeues by +62",
       queue_ids() == ["101"] and not claimed_files())
 
 # 10-13 terminal attempts / replied
-for state_name in ("sending", "ambiguous", "failed-terminal", "sent"):
+# Final-send recovery: terminal attempts archive; unresolved
+# sending (expired, unknown phase) / ambiguous become
+# ambiguous_held and are never silently archived or requeued.
+for state_name in ("failed-terminal", "sent"):
     reset()
     p = claimed([102], T0)
     write_jsonl(os.path.join(STATE, "send-attempts.jsonl"),
                 [{"for": "102", "ts": T0, "state": state_name}])
     marker(p, [102])
     L._claimer_cycle(T0 + 700)
-    check(f"attempt {state_name} never requeues",
+    check(f"attempt {state_name} terminal archived, never requeues",
           not queue_ids() and not claimed_files())
+for state_name in ("sending", "ambiguous"):
+    reset()
+    p = claimed([102], T0)
+    write_jsonl(os.path.join(STATE, "send-attempts.jsonl"),
+                [{"for": "102", "ts": T0, "state": state_name}])
+    marker(p, [102])
+    L._claimer_cycle(T0 + 700)
+    check(f"attempt {state_name} ambiguous_held: claimed kept, "
+          "no requeue, no silent archive",
+          not queue_ids() and len(claimed_files()) == 1
+          and not glob.glob(os.path.join(STATE,
+                                         "processing-*.jsonl")))
 reset()
 p = claimed([103], T0)
 write_jsonl(os.path.join(STATE, "send-attempts.jsonl"),
