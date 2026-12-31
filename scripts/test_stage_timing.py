@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Dry tests for stage timing (1.9.12; checkpoints 1.9.20). No Telegram, no network."""
+"""Dry tests for stage timing (1.9.12; checkpoints 1.9.20;
+per-tool timing 1.9.22). No Telegram, no network."""
 import fcntl
 import json
 import os
@@ -105,8 +106,57 @@ with tempfile.TemporaryDirectory() as d:
     check("invalid checkpoint stage refused",
           not bt.record("tool_name_secret", ["41"], path=path))
     raw = open(path).read()
-    check("no tool name/argument fields",
-          "tool_name" not in raw and "arguments" not in raw)
+    check("no argument fields", "arguments" not in raw)
+
+    # 1.9.22 per-tool timing: each call gets name + exact duration,
+    # parallel calls keep distinct ids, stage dt stays whole-window.
+    bt.record("first_action", ["50"], ts=2000, path=path)
+    bt.record("context_ready", ["50"], ts=2005, path=path)
+    check("tool start", bt.record_tool(
+        "start", "muse.exec", "c1", ["50"], ts=2006,
+        path=path)["recorded"])
+    check("parallel tool start", bt.record_tool(
+        "start", "browser.search", "c2", ["50"], ts=2007,
+        path=path)["recorded"])
+    r_end = bt.record_tool("end", "browser.search", "c2", ["50"],
+                           outcome="ok", ts=2017, path=path)
+    check("parallel tool duration", r_end == {"recorded": True,
+                                              "duration": 10})
+    r_end = bt.record_tool("end", "muse.exec", "c1", ["50"],
+                           outcome="error", ts=2130.97, path=path)
+    check("slow tool duration exact",
+          r_end["recorded"] and r_end["duration"] == 124.97)
+    check("duplicate start skipped", not bt.record_tool(
+        "start", "muse.exec", "c1", ["50"], ts=2131,
+        path=path)["recorded"])
+    check("duplicate end skipped", not bt.record_tool(
+        "end", "muse.exec", "c1", ["50"], ts=2132,
+        path=path)["recorded"])
+    check("end without start skipped", not bt.record_tool(
+        "end", "muse.read", "c9", ["50"], ts=2133,
+        path=path)["recorded"])
+    check("mismatched tool skipped", not bt.record_tool(
+        "end", "muse.read", "c1", ["50"], ts=2134,
+        path=path)["recorded"])
+    check("bad tool name refused", not bt.record_tool(
+        "start", "bad tool;rm", "c3", ["50"], ts=2135,
+        path=path)["recorded"])
+    check("bad call id refused", not bt.record_tool(
+        "start", "muse.exec", "bad call", ["50"], ts=2135,
+        path=path)["recorded"])
+    bt.record("tools_done", ["50"], ts=2136, path=path)
+    r50 = [x for x in rows(path) if x["ids"] == ["50"]]
+    check("tool rows named", [(x["stage"], x.get("tool"),
+                               x.get("call")) for x in r50[2:6]] == [
+        ("tool_start", "muse.exec", "c1"),
+        ("tool_start", "browser.search", "c2"),
+        ("tool_end", "browser.search", "c2"),
+        ("tool_end", "muse.exec", "c1")])
+    check("tool outcome stored", r50[5]["outcome"] == "error")
+    check("tools_done dt whole window", r50[-1]["dt"] == 131)
+    check("tool row shape", set(r50[5]) == {
+        "ids", "retry", "stage", "tool", "call", "ts", "dt",
+        "duration", "outcome"})
 
     # retry separation
     bt.record("requeue", ["10", "11"], retry=1, ts=200, path=path)
