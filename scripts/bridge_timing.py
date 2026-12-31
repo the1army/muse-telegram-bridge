@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Stage timing for the Telegram bridge (1.9.12; checkpoints 1.9.20).
+"""Stage timing for the Telegram bridge (1.9.12; checkpoints 1.9.20;
+per-tool timing 1.9.22).
 
 One JSONL record per stage: {"ids": [...], "retry": n, "stage": str,
 "ts": float, "dt": float|null}. dt is seconds since the previous
 recorded stage of the same batch+retry (for claim, since the latest
-enqueue of its ids). Only ids/stage/time are stored — never message
-text, reply text or secrets.
+enqueue of its ids). Tool records additionally carry the tool name,
+a caller-chosen call id, phase outcome and, on tool_end, the exact
+duration of that one call. Only ids/stage/tool/time are stored —
+never message text, reply text, tool arguments or secrets.
 
 Timing must never break the bridge: every failure is swallowed, the
 lock is non-blocking (a busy lock skips the record), and no network or
@@ -27,19 +30,34 @@ context_ready->tools_done is tool work, tools_done->answer_ready is
 composing the answer and answer_ready->reserve is send-call overhead.
 Checkpoints are first-wins and order-guarded: a duplicate, or an
 earlier checkpoint arriving after a later one, is skipped instead of
-polluting the timeline. Only the stage name is stored — never tool
-names, arguments, text or secrets.
+polluting the timeline.
+
+Per-tool timing (1.9.22): the worker records tool_start immediately
+before every non-send tool/check and tool_end immediately after it,
+with the same call id, via send-telegram.py timing-tool. The end
+record's duration is that single call's exact seconds, so a slow
+window can be split tool by tool instead of one tools_done lump.
+Parallel calls use distinct call ids. Tool records never change the
+stage dt chain: tools_done still measures the whole tool window.
+Only the tool name, call id, outcome and times are stored — never
+arguments, results, text or secrets.
 """
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 
 STAGES = ("enqueue", "claim", "wake_sent", "first_action",
-          "context_ready", "tools_done", "answer_ready", "reserve",
-          "status_deleted", "telegram_sent", "worker_failed",
-          "requeue", "held", "cancelled")
+          "context_ready", "tool_start", "tool_end", "tools_done",
+          "answer_ready", "reserve", "status_deleted",
+          "telegram_sent", "worker_failed", "requeue", "held",
+          "cancelled")
+TOOL_STAGES = ("tool_start", "tool_end")
+TOOL_OUTCOMES = ("ok", "error", "unknown")
+_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
+_CALL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 # Worker checkpoints inside answer preparation, in order (1.9.20).
 # first_action is included so a duplicate/late checkpoint sequence
 # cannot rewrite the start of the window either.
@@ -99,6 +117,8 @@ def _prev_ts(path, ids, retry, stage=None):
                 if not isinstance(rids, list) or not rids:
                     continue
                 rids = {str(i) for i in rids}
+                if rec.get("stage") in TOOL_STAGES:
+                    continue  # per-tool rows never split stage dt
                 if rids == idset or (stage == "claim"
                                      and rec.get("stage") == "enqueue"
                                      and rids <= idset):
@@ -194,6 +214,86 @@ def record(stage, ids, retry=0, ts=None, state_dir=None, path=None):
         return True
     except Exception:
         return False
+
+
+def record_tool(phase, tool, call, ids, retry=0, outcome=None,
+                ts=None, state_dir=None, path=None):
+    """Record one tool_start/tool_end row (1.9.22).
+
+    Returns {"recorded": bool, "duration": float|None}. A duplicate
+    start, a duplicate end, an end without its start, or an end whose
+    tool differs from the start is skipped. Never raises; a busy lock
+    skips the row instead of blocking the bridge.
+    """
+    out = {"recorded": False, "duration": None}
+    try:
+        if phase not in ("start", "end"):
+            return out
+        tool = str(tool or "")
+        call = str(call or "")
+        if not _TOOL_RE.match(tool) or not _CALL_RE.match(call):
+            return out
+        if phase == "end":
+            outcome = outcome if outcome in TOOL_OUTCOMES else "unknown"
+        ids = [str(i) for i in (ids or [])
+               if i is not None and str(i) != ""]
+        if not ids:
+            return out
+        retry = int(retry or 0)
+        ts = time.time() if ts is None else float(ts)
+        path = path or timing_path(state_dir)
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        with open(path + ".lock", "a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return out
+            start_ts = None
+            start_tool = None
+            seen_end = False
+            try:
+                with open(path) as f:
+                    for line in f:
+                        rec = _loads(line)
+                        if rec.get("retry") != retry:
+                            continue
+                        rids = rec.get("ids")
+                        if not isinstance(rids, list) or \
+                                {str(i) for i in rids} != set(ids):
+                            continue
+                        if rec.get("call") != call:
+                            continue
+                        if rec.get("stage") == "tool_start":
+                            start_ts = rec.get("ts")
+                            start_tool = rec.get("tool")
+                        elif rec.get("stage") == "tool_end":
+                            seen_end = True
+            except Exception:
+                pass
+            if phase == "start" and start_ts is not None:
+                return out
+            if phase == "end" and (start_ts is None or seen_end
+                                   or start_tool != tool):
+                return out
+            duration = None
+            if phase == "end":
+                duration = round(max(0.0, ts - float(start_ts)), 3)
+            row = {"ids": ids, "retry": retry,
+                   "stage": "tool_" + phase, "tool": tool,
+                   "call": call, "ts": round(ts, 3),
+                   "dt": duration, "duration": duration}
+            if phase == "end":
+                row["outcome"] = outcome
+            with open(path, "a") as f:
+                f.write(json.dumps(row) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            _rotate(path)
+            out = {"recorded": True, "duration": duration}
+        return out
+    except Exception:
+        return out
 
 
 def _item_key(item):
