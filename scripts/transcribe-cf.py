@@ -37,7 +37,7 @@ def _load_secret():
     """STT secret from secret.local.json (mode 600), with a clear,
     actionable error instead of a traceback when the optional STT
     worker was never set up (1.9.19, B-4). The same value must be the
-    STT_SECRET secret on the muse-stt Worker; see README/FOR-MUSE
+    STT_SECRET secret on the muse-stt Worker; see README/TECHNICAL-REFERENCE
     "stt-worker" setup. Returns the secret or None after printing
     exactly what is missing."""
     if "<" in WORKER_URL or "your-subdomain" in WORKER_URL:

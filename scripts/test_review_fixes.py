@@ -287,10 +287,11 @@ check("claimed batch found without archive scan result",
 
 # --- P2-2 / P2-8: worker static checks ---
 worker = open(os.path.join(ROOT, "worker.js")).read()
-check("wake email has no placeholder FIRST ACTION ids",
+check("wake email has no placeholder timing ids",
       "timing-first-action <chat_id> --for <reply_for>" not in worker)
-check("wake email points timing at hook payload",
-      "do not run timing-first-action or timing-mark from this email" in worker)
+check("wake email timing data points at hook payload",
+      "timing_ids_in_this_email: none" in worker
+      and "stage_data_source: local_hook_payload" in worker)
 check("alarm keeps sooner beat alarm (getAlarm guard)",
       worker.count("getAlarm()") >= 2)
 check("pulse failure is recorded for health",
@@ -298,32 +299,32 @@ check("pulse failure is recorded for health",
 
 # --- B-3/B-4/B-5/B-6 + P2-9 docs ---
 readme = open(os.path.join(ROOT, "README.md")).read()
-formuse = open(os.path.join(ROOT, "FOR-MUSE.md")).read()
+formuse = open(os.path.join(ROOT, "TECHNICAL-REFERENCE.md")).read()
 env_example = open(os.path.join(HERE, "bridge.env.example")).read()
 check("docs have git clone + zip commands",
       "git clone https://github.com/the1army/muse-telegram-bridge.git"
       in readme and "archive/refs/heads/main.zip" in readme
-      and "git clone" in formuse)
+      and "TECHNICAL-REFERENCE.md" in readme)
 check("docs have manual dashboard path",
       "راه دستی داشبورد" in readme and "Cron" in readme
-      and "راه دستی داشبورد" in formuse)
+      and "مرجع فنی" in formuse)
 check("docs have stt-worker setup",
       all(k in readme for k in ("STT_SECRET", "secret.local.json",
                                 "STT_WORKER_URL", "muse-stt"))
-      and "secret.local.json" in formuse)
+      and "محل نگهداری" in formuse)
 check("docs have text-only switch",
-      "BRIDGE_VOICE_REPLY" in readme and "BRIDGE_VOICE_REPLY" in formuse)
+      "BRIDGE_VOICE_REPLY" in readme and "پاسخ صوتی اختیاری" in formuse)
 check("env example defaults voice off, connectors commented",
       'export BRIDGE_VOICE_REPLY="off"' in env_example
       and '\nexport BRIDGE_GEMINI_CONNECTORS=' not in env_example
       and '\nexport BRIDGE_GEMINI_VOICE=' not in env_example)
-check("FOR-MUSE health sample is current version",
+check("technical reference has no stale health sample",
       '"version":"1.7.0"' not in formuse)
-check("FOR-MUSE reference numbers are 35s/600s, not 60s/15min batch",
+check("technical reference numbers are 35s/600s",
       "۶۰ ثانیه بی‌ضربانی" not in formuse.split("## انتشار")[0]
       and "بعد از ۱۵ دقیقه به صف برمی‌گردد" not in formuse)
 
-# --- P2-10: import without dynamic_credentials ---
+# --- P2-10: import without internal credential module ---
 probe = os.path.join(TMP, "probe_import.py")
 with open(probe, "w") as f:
     f.write(

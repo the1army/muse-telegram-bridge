@@ -197,7 +197,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.20";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.21";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -294,35 +294,42 @@ async function wakeEmail(env, opts = {}) {
       (pending > 0 && claimed > 0 ? "pending+claimed" : claimed > 0 ? "claimed" : "pending");
     let subject, lines;
     if (reason === "claimed") {
-      subject = "دسته claimشده بی‌جواب در تلگرام — بیدار شو";
+      subject = `Telegram bridge event: claimed=${claimed} pending=${pending === null ? 0 : pending}`;
       lines = [
-        "کاربر در ربات تلگرام پیام داد.",
-        `unanswered_claimed: ${claimed} | pending ابری: ${pending === null ? 0 : pending}`,
-        "اگر pending ابری صفر است، «هیچ کاری نکن» نتیجه درست نیست: دسته‌ای قبلاً claim شده و جوابش ثبت نشده است.",
-        "فایل‌های claimed-*.jsonl در state/ را بررسی کن، با replied.jsonl و lease تطبیق بده و دسته بی‌جواب را بازیابی کن؛ جواب نهایی دقیقاً یک بار و فقط در تلگرام.",
+        "event: telegram_message",
+        `unanswered_claimed: ${claimed}`,
+        `pending_cloud: ${pending === null ? 0 : pending}`,
+        "claimed_batch_state: claimed",
+        "final_reply_recorded: false",
+        "state_files: state/claimed-*.jsonl, state/replied.jsonl, lease sidecars",
+        "reply_channel: telegram",
+        "final_reply_count: 1",
       ];
     } else if (reason === "pending+claimed") {
-      subject = "پیام تازه و دسته claimشده بی‌جواب در تلگرام — بیدار شو";
+      subject = `Telegram bridge event: pending=${pending} claimed=${claimed}`;
       lines = [
-        "کاربر در ربات تلگرام پیام داد.",
-        `pending ابری: ${pending} | unanswered_claimed: ${claimed}`,
-        "هم صف را از پل کلودفلر بردار و هم فایل‌های claimed-*.jsonl در state/ را با replied.jsonl و lease تطبیق بده تا دسته بی‌جواب گم یا تکراری نشود؛ جواب را فقط در تلگرام بده.",
+        "event: telegram_message",
+        `pending_cloud: ${pending}`,
+        `unanswered_claimed: ${claimed}`,
+        "claimed_batch_state: claimed",
+        "final_reply_recorded: false",
+        "state_files: state/claimed-*.jsonl, state/replied.jsonl, lease sidecars",
+        "reply_channel: telegram",
+        "final_reply_count: 1",
       ];
     } else {
-      subject = "پیام تازه در تلگرام — بیدار شو";
+      subject = `Telegram bridge event: pending=${pending === null ? "unknown" : pending} claimed=${claimed}`;
       lines = [
-        "کاربر در ربات تلگرام پیام داد.",
-        `pending ابری: ${pending === null ? "نامشخص" : pending} | unanswered_claimed: ${claimed}`,
-        "صف را از پل کلودفلر بردار و جواب را فقط در تلگرام بده.",
+        "event: telegram_message",
+        `pending_cloud: ${pending === null ? "unknown" : pending}`,
+        `unanswered_claimed: ${claimed}`,
+        "reply_channel: telegram",
+        "final_reply_count: 1",
       ];
     }
-    // 1.9.19 (P2-2): this email carries no chat_id/reply_for and, in
-    // the pending (sleep) path, no claimed batch exists yet — the
-    // old FIRST ACTION line told the agent to run timing-first-action
-    // with placeholders it could not fill before reading anything.
-    // The executable instruction lives in the hook payload, which
-    // has the real ids; the email only points at it.
-    lines.unshift("TIMING: do not run timing-first-action or timing-mark from this email — it has no chat_id/reply_for and no batch is claimed yet. When the hook payload arrives, its FIRST ACTION and TIMING CHECKPOINTS instructions carry the real chat_id and reply_for; run exactly those, once each, fail-open (never retry/debug them, never delay the reply for them).");
+    // Stage identifiers are carried by the local hook payload, which
+    // has the real ids; this email carries event counts only.
+    lines.unshift("timing_ids_in_this_email: none", "stage_data_source: local_hook_payload");
     let out;
     try {
       out = await smtpSend(env, subject, lines.join("\n"));

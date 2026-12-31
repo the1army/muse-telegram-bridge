@@ -9,7 +9,7 @@
 #               into the local queue itself (no hook rescue path)
 #   send-telegram.py = exactly-once final reply (--for + flock)
 #
-# Layout (see FOR-MUSE.md "agent runbook"):
+# Layout (see TECHNICAL-REFERENCE.md):
 #   $BRIDGE_DIR/config.env          non-secret config, sourced below
 #   $BRIDGE_DIR/secrets.local.json  {"QUEUE_SECRET":"...","WEBHOOK_SECRET":"..."} mode 600, outside git
 #   $BRIDGE_DIR/scripts/            listener.py, send-telegram.py, typing_refresher.py, this file
@@ -417,7 +417,34 @@ for path in glob.glob(os.path.join(_state_ctx, 'processing-*.jsonl')) + glob.glo
 context = sorted({c['reply_for']: c for c in context if c['reply_for'] not in current}.values(), key=lambda c: (c.get('ts') or 0, c.get('message_id') or 0))[-10:]
 reply_for = ([str(i.get('reply_for') or i.get('message_id')) for i in items if i.get('reply_for') is not None or i.get('message_id') is not None] or [None])[-1]
 print(json.dumps({'source': 'local', 'sig': os.environ['SIG'], 'items': items, 'reply_for': reply_for, 'context_previous_10': context,
- 'instruction': 'FIRST ACTION, before any other tool call, file/memory/queue read or search: run send-telegram.py timing-first-action <chat_id from items> --for <payload reply_for> exactly once. Timing is fail-open: whatever it returns (ok, error or refusal), do NOT retry it, do NOT debug it, do NOT read config/env/files to fix it; continue answering immediately, a timing failure must never delay the reply. TIMING CHECKPOINTS, each exactly once and fail-open like first_action (whatever they return, never retry/debug them, never delay the reply): run send-telegram.py timing-mark <chat_id from items> --for <payload reply_for> --stage context_ready right after reading/deciding the needed context (previous-10 is already in this payload; if no extra context/memory/file is needed, immediately after first_action); then send-telegram.py timing-mark <chat_id from items> --for <payload reply_for> --stage tools_done after the last non-send tool/search/file/memory/delegate/check finishes and before composing the final answer (if no tool is needed, immediately after context_ready); then send-telegram.py timing-mark <chat_id from items> --for <payload reply_for> --stage answer_ready when the final text/file/voice is ready, immediately before the final send call. Record all three even for a simple message so their own overhead is measured; only the stage name is stored, never a tool name, argument or text. Then: Voice items with a transcript are already transcribed: do not transcribe again, do not read files, memory or queue, do not edit status; reply once via send-telegram.py --for <payload reply_for> (callback batch: --for cb-<update_id>; file-only final with numeric reply_for MUST use numeric --for <id>, <id>-file is companion partial only); items may carry reply/forward/callback context and context.pending_reactions (reactions left while asleep, attached free to this batch); a kind=reaction item is a small event (owner reacted on reaction_message_id): decide yourself — react back via send-telegram.py react <chat_id> <reaction_message_id> <emoji> --for <rx reply_for>, or unreact, or reply text/voice --for <payload reply_for>, or if neither is needed and the batch is reaction-only, close it with send-telegram.py no-reply <chat_id> --for <rx reply_for> (never no-reply a batch containing a real message; react without --for then reply if both). No typing/status was armed for a reaction; do not send status for it.  inline buttons via --buttons JSON on text/file/voice, edit/remove-buttons kinds edit a bot message, file sends only from outbox/ (copy final file there first); if any item attachment is voice/audio or user explicitly asks voice, use voice command (text only on TTS failure after one retry). Local commands /ping /status /tokens /cancel are handled by the bridge itself and never queued; do not answer them. The claimed batch is in claimed-*.jsonl beside the queue: answer it now. Execute hard-times-out at 600s: the bridge then requeues an unanswered batch within seconds (claimer every 2s, this hook re-wakes within 5s), at most 2 retries, then holds it with the reason on the status bubble and later batches continue; the 900s lease is only the unmarked-death backstop. If you definitely cannot send the final reply, immediately run send-telegram.py worker-failed <chat_id from items> --for <payload reply_for> and stop, so the batch is requeued at once instead of waiting for the timeout. On a recovery wake answer the payload batch promptly; the send --for guard prevents a duplicate final reply.'}, ensure_ascii=False))
+ 'bridge_protocol': {
+  'timing': {
+    'order': ['first_action','context_ready','tools_done','answer_ready'],
+    'attempts_per_stage': 1,
+    'on_any_result': 'continue_without_retry_or_debug',
+    'stored_fields': ['stage'],
+    'first_action': {'argv': ['send-telegram.py','timing-first-action','<chat_id from items>','--for','<payload reply_for>'], 'position': 'before_other_calls'},
+    'context_ready': {'argv': ['send-telegram.py','timing-mark','<chat_id from items>','--for','<payload reply_for>','--stage','context_ready'], 'trigger': 'context_decided_or_no_extra_context_needed'},
+    'tools_done': {'argv': ['send-telegram.py','timing-mark','<chat_id from items>','--for','<payload reply_for>','--stage','tools_done'], 'trigger': 'last_non_send_work_finished_or_none'},
+    'answer_ready': {'argv': ['send-telegram.py','timing-mark','<chat_id from items>','--for','<payload reply_for>','--stage','answer_ready'], 'trigger': 'final_ready_immediately_before_send'}},
+  'reply': {
+    'channel': 'telegram', 'final_count': 1,
+    'final_argv': ['send-telegram.py','<kind>','<chat_id from items>','--for','<payload reply_for>'],
+    'callback_for': 'cb-<update_id>', 'file_only_for': 'numeric_id',
+    'companion_partial_for': '<id>-file',
+    'voice_transcript_in_payload': True,
+    'reaction_options': ['react','unreact','reply','no_reply_if_reaction_only'],
+    'reaction_status_armed': False,
+    'buttons': '--buttons JSON on text/file/voice; edit/remove-buttons kinds edit a bot message',
+    'file_source_dir': 'outbox/',
+    'voice_condition': 'voice/audio attachment or explicit owner request; text fallback after one TTS retry',
+    'local_commands': {'handled_by': 'bridge', 'queued': False, 'commands': ['/ping','/status','/tokens','/cancel']},
+    'claimed_batch_file': 'claimed-*.jsonl beside the queue'},
+  'recovery': {
+    'execute_timeout_s': 600, 'lease_s': 900,
+    'requeue': {'claimer_interval_s': 2, 'hook_rewake_within_s': 5, 'max_retries': 2, 'then': 'held_with_reason_on_status_bubble'},
+    'worker_failed': {'argv': ['send-telegram.py','worker-failed','<chat_id from items>','--for','<payload reply_for>'], 'condition': 'final_reply_impossible'}}}
+}, ensure_ascii=False))
 " 2>/dev/null || echo "{\"source\": \"local\", \"sig\": \"$SIG\"}")"
       CLAIMED_OK=0
       if [[ "${HATCH_HOOK_DRY_RUN:-0}" == "1" ]]; then
