@@ -1715,6 +1715,67 @@ def _record_timing_stage(for_id, stage, allow_first=False):
             "error": "no claimed batch with that --for; nothing recorded"}
 
 
+def _record_timing_tool(for_id, tool, call, phase, outcome):
+    """Record one per-tool timing row for the claimed batch (1.9.22).
+
+    Same owner/claimed gate as timing-mark: unknown --for is refused,
+    already-replied is a no-op. Only tool name, call id, phase,
+    outcome and times are stored — never arguments or results.
+    Fail-open: a timing failure never delays the reply.
+    """
+    import glob as _glob
+    if phase not in ("start", "end"):
+        return {"ok": False,
+                "error": "timing-tool --phase must be start or end"}
+    if not for_id:
+        return {"ok": False, "error": "timing needs --for <reply_for>"}
+    if _for_replied(for_id):
+        return {"ok": True, "stale": True, "for": str(for_id)}
+    state_dir = _state_dir()
+    for path in sorted(_glob.glob(os.path.join(state_dir,
+                                               "claimed-*.jsonl"))):
+        ids = []
+        retry = 0
+        try:
+            for line in open(path):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                key = rec.get("reply_for")
+                if key is None or str(key) == "":
+                    key = rec.get("message_id")
+                if key is not None:
+                    ids.append(str(key))
+                stamp = rec.get("_recovery")
+                if isinstance(stamp, dict):
+                    retry = max(retry, int(stamp.get("retries") or 0))
+        except Exception:
+            continue
+        if ids and ids[-1] == str(for_id):
+            recorded = False
+            duration = None
+            if _timing is not None:
+                try:
+                    res = _timing.record_tool(
+                        phase, tool, call, ids, retry=retry,
+                        outcome=outcome, state_dir=state_dir)
+                    recorded = bool(res.get("recorded"))
+                    duration = res.get("duration")
+                except Exception:
+                    recorded = False
+            return {"ok": True, "for": str(for_id), "ids": ids,
+                    "retry": retry, "tool": tool, "call": call,
+                    "phase": phase, "recorded": recorded,
+                    "duration": duration}
+    return {"ok": False,
+            "error": "no claimed batch with that --for; nothing recorded"}
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--mana-synth":
         sys.stdout.buffer.write(_mana_wav(sys.stdin.read()))
@@ -1732,6 +1793,10 @@ def main():
     voice_style = None
     remove_buttons = False
     stage_raw = None
+    tool_raw = None
+    call_raw = None
+    phase_raw = None
+    outcome_raw = None
     rest = []
     i = 0
     while i < len(args):
@@ -1747,6 +1812,14 @@ def main():
             remove_buttons = True; i += 1
         elif args[i] == "--stage" and i + 1 < len(args):
             stage_raw = args[i + 1]; i += 2
+        elif args[i] == "--tool" and i + 1 < len(args):
+            tool_raw = args[i + 1]; i += 2
+        elif args[i] == "--call" and i + 1 < len(args):
+            call_raw = args[i + 1]; i += 2
+        elif args[i] == "--phase" and i + 1 < len(args):
+            phase_raw = args[i + 1]; i += 2
+        elif args[i] == "--outcome" and i + 1 < len(args):
+            outcome_raw = args[i + 1]; i += 2
         else:
             rest.append(args[i]); i += 1
     args = rest
@@ -1763,6 +1836,12 @@ def main():
         return 0 if out.get("ok") else 1
     if kind == "timing-mark":
         out = _record_timing_stage(for_id, stage_raw or "")
+        _emit(out)
+        return 0 if out.get("ok") else 1
+    if kind == "timing-tool":
+        out = _record_timing_tool(for_id, tool_raw or "",
+                                  call_raw or "", phase_raw or "",
+                                  outcome_raw or "unknown")
         _emit(out)
         return 0 if out.get("ok") else 1
     if kind == "worker-failed":
