@@ -139,9 +139,51 @@ def main():
         check("timing-mark unknown --for fails fast",
               r.returncode != 0 and dt < 5)
         recs = [json.loads(l) for l in open(timing_log) if l.strip()]
-        check("timing log has no text/tool fields",
+        check("stage rows have no text fields",
               all(set(x) == {"ids", "retry", "stage", "ts", "dt"}
                   for x in recs))
+
+        # 1c: 1.9.22 per-tool timing via timing-tool, empty env
+        for phase, extra in (("start", []),
+                             ("end", ["--outcome", "ok"])):
+            r, dt = run(script, ["timing-tool", "111222333",
+                                 "--for", "646", "--tool", "muse.exec",
+                                 "--call", "c1", "--phase", phase]
+                        + extra, empty_env)
+            out = {}
+            try:
+                out = json.loads(r.stdout.strip().splitlines()[-1])
+            except Exception:
+                pass
+            check(f"empty-env timing-tool {phase} ok+recorded",
+                  r.returncode == 0 and out.get("ok") is True
+                  and out.get("recorded") is True and dt < 5,
+                  f"rc={r.returncode} out={r.stdout!r} dt={dt:.2f}")
+            if phase == "end":
+                check("timing-tool end duration numeric",
+                      isinstance(out.get("duration"), (int, float))
+                      and out["duration"] >= 0)
+        recs = [json.loads(l) for l in open(timing_log) if l.strip()]
+        tool_recs = [x for x in recs
+                     if x.get("stage") in ("tool_start", "tool_end")]
+        check("tool rows named with duration",
+              len(tool_recs) == 2
+              and all(x.get("tool") == "muse.exec"
+                      and x.get("call") == "c1" for x in tool_recs)
+              and tool_recs[1].get("outcome") == "ok"
+              and isinstance(tool_recs[1].get("duration"),
+                             (int, float)))
+        r, _ = run(script, ["timing-tool", "555000111", "--for", "646",
+                            "--tool", "muse.exec", "--call", "c2",
+                            "--phase", "start"], empty_env)
+        check("timing-tool non-owner refused",
+              r.returncode != 0 and "allowlisted" in r.stdout)
+        r, dt = run(script, ["timing-tool", "111222333",
+                             "--for", "424242", "--tool", "muse.exec",
+                             "--call", "c2", "--phase", "start"],
+                    empty_env)
+        check("timing-tool unknown --for fails fast",
+              r.returncode != 0 and dt < 5)
 
         # 2: real environment wins over config.env
         env2 = dict(empty_env, ALLOWED_USER_ID="999888777")
@@ -174,7 +216,11 @@ def main():
         check("hook protocol fail-open data",
               "'attempts_per_stage': 1" in hook
               and "'on_any_result': 'continue_without_retry_or_debug'" in hook
-              and "'stored_fields': ['stage']" in hook)
+              and "'stored_fields': ['stage','tool','call','duration','outcome']" in hook
+              and "'per_tool':" in hook
+              and "timing-tool" in hook
+              and "immediately_before_each_non_send_tool_or_check" in hook
+              and "immediately_after_it_with_same_call_id" in hook)
         check("hook protocol first_action position",
               "'position': 'before_other_calls'" in hook
               and "timing-first-action" in hook)
@@ -196,11 +242,11 @@ def main():
               "timing_ids_in_this_email: none" in worker
               and "stage_data_source: local_hook_payload" in worker
               and "timing-first-action <chat_id>" not in worker)
-        check("worker version 1.9.21",
-              'BRIDGE_VERSION = "1.9.21"' in worker)
-        check("VERSION 1.9.21",
+        check("worker version 1.9.22",
+              'BRIDGE_VERSION = "1.9.22"' in worker)
+        check("VERSION 1.9.22",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.21")
+              == "1.9.22")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"RESULT {PASS}/{FAIL}")
