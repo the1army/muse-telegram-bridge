@@ -58,9 +58,9 @@
 
 ## زمان‌سنجی مرحله‌ای
 
-هر دسته در `telegram-timing.jsonl` با رکورد `{"ids", "retry", "stage", "ts", "dt"}` ثبت می‌شود. مرحله‌ها عبارت‌اند از: `enqueue`، `claim`، `wake_sent`، `first_action`، `context_ready`، `tools_done`، `answer_ready`، `reserve`، `status_deleted`، `telegram_sent`، `worker_failed`، `requeue`، `held` و `cancelled`.
+هر دسته در `telegram-timing.jsonl` با رکورد `{"ids", "retry", "stage", "ts", "dt"}` ثبت می‌شود. مرحله‌ها عبارت‌اند از: `enqueue`، `claim`، `wake_sent`، `first_action`، `context_ready`، `tool_start`، `tool_end`، `tools_done`، `answer_ready`، `reserve`، `status_deleted`، `telegram_sent`، `worker_failed`، `requeue`، `held` و `cancelled`.
 
-سه مرحله میانی، آماده‌شدن زمینه، پایان کار ابزارها و آماده‌شدن پاسخ را از هم جدا می‌کنند. ثبت زمان‌سنجی fail-open است؛ خطای آن پاسخ را متوقف نمی‌کند. متن پیام، نام ابزار، آرگومان و مقدار محرمانه در این لاگ ثبت نمی‌شود. لاگ در حدود ۲ مگابایت می‌چرخد و ۵۰۰۰ رکورد آخر را نگه می‌دارد.
+سه مرحله میانی، آماده‌شدن زمینه، پایان کار ابزارها و آماده‌شدن پاسخ را از هم جدا می‌کنند. برای هر ابزار یا بررسی غیرارسالی، رکورد tool_start درست پیش از فراخوانی و tool_end درست بعد از آن با نام ابزار، call id یکتا، outcome و duration دقیق همان فراخوانی ثبت می‌شود؛ فراخوانی‌های موازی call id جدا دارند. ثبت زمان‌سنجی fail-open است؛ خطای آن پاسخ را متوقف نمی‌کند. متن پیام، آرگومان، نتیجه ابزار و مقدار محرمانه در این لاگ ثبت نمی‌شود. لاگ در حدود ۲ مگابایت می‌چرخد و ۵۰۰۰ رکورد آخر را نگه می‌دارد.
 
 ## آزمون‌های پذیرش
 
