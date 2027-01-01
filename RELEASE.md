@@ -92,7 +92,8 @@ python3 scripts/release-manifest.py --verify   # راستی‌آزمایی؛ ن�
 | ۱۹ | قفل‌ها و بن‌بست: `python3 scripts/test_deadlock_locks.py` | خروج ۰؛ ۱۷ پاس و ۰ فیل |
 | ۲۰ | ری‌اکشن/کال‌بک/held بیدار: `python3 scripts/test_awake_reaction_callback_held.py` | خروج ۰؛ ۱۸ پاس و ۰ فیل |
 | ۲۱ | اصلاح‌های ممیزی مستقل ۱٫۹٫۲۴: `python3 scripts/test_audit_fixes.py` | خروج ۰؛ ۴۷ پاس و ۰ فیل |
-| ۲۲ | گیت و ضربان هوک (اجرایی): `python3 scripts/test_hook_gate_heartbeat.py` | خروج ۰؛ ۹ پاس و ۰ فیل |
+| ۲۲ | گیت و ضربان هوک (اجرایی): `python3 scripts/test_hook_gate_heartbeat.py` | خروج ۰؛ ۱۲ پاس و ۰ فیل |
+| ۲۳ | ضربان صف claim‌نشده (۱٫۹٫۲۸): `python3 scripts/test_queued_unclaimed_heartbeat.py` | خروج ۰؛ ۱۲ پاس و ۰ فیل |
 
 تست خشک روی نسخه‌ای که قرار است منتشر شود اجرا می‌شود، نه روی نسخه
 قبلی و نه روی فایل نیم‌ویرایش‌شده. نتیجه هر ردیف با عدد در گزارش

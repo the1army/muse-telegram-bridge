@@ -315,6 +315,7 @@ LAST_POLL_OK = [0.0]
 HANDLING_UNTIL = [0.0]
 LISTENER_STARTED_AT = time.time()
 HANDLE_LOCK = threading.Lock()  # poll loop vs CF drain: one intake
+HEARTBEAT_LOCK = threading.Lock()  # heartbeat sends stay in snapshot order
 
 
 def log(msg):
@@ -802,7 +803,14 @@ def enqueue(item):
             f.flush()
             os.fsync(f.fileno())
         _timing_record("enqueue", [mid] if mid is not None else [])
-        return True
+    # 1.9.28: tell the Worker about the queued-but-unclaimed batch NOW,
+    # after the queue lock is released and before save_offset drops
+    # Telegram's copy. If the environment freezes here, the Worker
+    # already holds unanswered_claimed>=1 and its watchdog wakes the
+    # model; if this POST itself fails, the offset is still unsaved
+    # and the webhook path redelivers. Never breaks enqueue.
+    _post_heartbeat_now()
+    return True
 
 
 def download_file(file_id, name_hint):
@@ -1295,58 +1303,103 @@ def cleanup_retention(now=None):
         log(f"retention cleanup failed: {e}")
     return removed
 
-def unanswered_claimed_count():
-    """Claimed batches whose newest message has no recorded reply.
+def _unanswered_snapshot():
+    """(count, max_id) of locally held owner work with no final reply.
 
-    Reported in every heartbeat so the Worker watchdog can wake the
-    model again if the environment sleeps after a batch was claimed
-    but before its reply landed (observed on one install, 2026-12-28). A recorded
-    reply (or superseded partial answer) removes the batch from the
-    count on the next heartbeat; send.py still guarantees exactly one
-    final reply, and the 15-minute claim lease is unchanged.
+    1.9.28: claimed batches AND the queued-but-unclaimed local queue
+    batch, with the same predicate for both (replied / superseded /
+    terminal attempt / cancelled-before). Reported in every heartbeat
+    so the Worker watchdog can wake the model if the environment
+    freezes after a batch was claimed -- or merely queued -- but
+    before its reply landed. The queue file is one batch: the hook
+    claims it whole. Callback batches report max 0: their bot
+    message_id must not let an older /cancel generation suppress a
+    fresh press (1.7.0).
     """
     state_dir = _state_dir()
-    replied_path = os.path.join(state_dir, "replied.jsonl") if False else REPLIED_PATH
-    replied, through = _read_replied(replied_path)
+    replied, through = _read_replied(REPLIED_PATH)
+    terminal = _terminal_attempt_ids(state_dir)
+    tomb = cancel_before_message_id()
     count = 0
-    for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
-        items = []
-        try:
-            for line in open(path):
-                if line.strip():
-                    items.append(_loads(line))
-        except Exception:
-            continue
+    best = 0
+
+    def _consider(items):
+        nonlocal count, best
         newest = _batch_key(items)
         if newest is None:
+            return
+        if _is_replied(newest, replied, through):
+            return
+        if _is_superseded_file(newest, replied, through):
+            return
+        if newest in terminal:
+            return
+        if newest.isdigit() and int(newest) < tomb:
+            return
+        count += 1
+        if newest.isdigit():
+            best = max(best, int(newest))
+
+    for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
+        try:
+            _consider([_loads(line) for line in open(path) if line.strip()])
+        except Exception:
             continue
-        superseded = _is_superseded_file(newest, replied, through)
-        if not _is_replied(newest, replied, through) and not superseded and newest not in _terminal_attempt_ids(state_dir):
-            count += 1
-    return count
+    try:
+        # Short shared-lock read; the heartbeat POST itself stays
+        # outside every queue lock.
+        with open(QUEUE_PATH + ".lock", "a+") as _qlock:
+            fcntl.flock(_qlock, fcntl.LOCK_SH)
+            try:
+                _items = _read_jsonl_items(QUEUE_PATH)
+            finally:
+                fcntl.flock(_qlock, fcntl.LOCK_UN)
+        _consider(_items)
+    except Exception:
+        pass
+    return count, best
+
+
+def unanswered_claimed_count():
+    """Unanswered locally held batches (claimed + queued), see
+    _unanswered_snapshot. Name kept: the Worker field is unchanged."""
+    return _unanswered_snapshot()[0]
 
 
 def unanswered_claimed_max_id():
-    """Newest message_id among unanswered claimed batches (0 if none).
-    Binds Worker cancel generation: newer claimed work is not cancelled
-    by an older /cancel."""
-    state_dir = _state_dir()
-    replied, through = _read_replied(REPLIED_PATH)
-    best = 0
-    for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
-        items=[]
+    """Newest message_id among unanswered locally held batches (0 if
+    none). Binds Worker cancel generation: newer work is not
+    cancelled by an older /cancel."""
+    return _unanswered_snapshot()[1]
+
+
+def _post_heartbeat_now(timeout=3):
+    """One heartbeat with the current snapshot, serialized under
+    HEARTBEAT_LOCK so a stale snapshot can never overwrite a fresher
+    one on the Worker. Errors never propagate: a failed immediate
+    heartbeat after enqueue leaves the offset unsaved, so Telegram
+    redelivers through the webhook path."""
+    bridge = os.environ.get("BRIDGE_URL", "").rstrip("/")
+    secret = bridge_secret()
+    if not bridge or not secret:
+        return
+    with HEARTBEAT_LOCK:
+        count, best = _unanswered_snapshot()
+        body = json.dumps({
+            "unanswered_claimed": count,
+            "unanswered_claimed_max_id": best,
+            "cancel_before_message_id": cancel_before_message_id(),
+        }).encode()
         try:
-            for line in open(path):
-                if line.strip(): items.append(_loads(line))
-        except Exception: continue
-        newest=_batch_key(items)
-        # Callback batches report 0: their bot message_id must not let an
-        # older /cancel generation suppress a fresh press (1.7.0).
-        if newest is not None and newest.isdigit() and (not _is_replied(newest, replied, through)
-                and not _is_superseded_file(newest, replied, through)
-                and newest not in _terminal_attempt_ids(state_dir)):
-            best=max(best,int(newest))
-    return best
+            req = urllib.request.Request(
+                bridge + "/heartbeat", data=body, method="POST",
+                headers={"Authorization": f"Bearer {secret}",
+                         "Content-Type": "application/json",
+                         "User-Agent": "Mozilla/5.0"})
+            urllib.request.urlopen(req, timeout=timeout).read()
+        except Exception:
+            pass
+
 
 def heartbeat_watcher():
     """Prove to the bridge Worker that Muse is awake, from the listener
@@ -1356,8 +1409,7 @@ def heartbeat_watcher():
     messages claim Muse was asleep while she was talking. Listener
     alive = awake. No BRIDGE_URL/QUEUE_SECRET = heartbeat disabled."""
     bridge = os.environ.get("BRIDGE_URL", "").rstrip("/")
-    secret = bridge_secret()
-    if not bridge or not secret:
+    if not bridge or not bridge_secret():
         return
     while True:
         try:
@@ -1369,14 +1421,7 @@ def heartbeat_watcher():
             # gate stays above one 25s long poll, so a healthy idle poll
             # never looks dead.
             if time.time() - LAST_POLL_OK[0] < 45 or time.time() < HANDLING_UNTIL[0]:
-                req = urllib.request.Request(
-                    bridge + "/heartbeat",
-                    data=json.dumps({"unanswered_claimed": unanswered_claimed_count(), "unanswered_claimed_max_id": unanswered_claimed_max_id(), "cancel_before_message_id": cancel_before_message_id()}).encode(),
-                    method="POST",
-                    headers={"Authorization": f"Bearer {secret}",
-                             "Content-Type": "application/json",
-                             "User-Agent": "Mozilla/5.0"})
-                urllib.request.urlopen(req, timeout=5).read()
+                _post_heartbeat_now(timeout=5)
         except Exception:
             pass
         time.sleep(10)

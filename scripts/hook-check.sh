@@ -91,6 +91,27 @@ for path in glob.glob(os.path.join(os.path.dirname(q),'claimed-*.jsonl')):
     if newest not in replied and (not newest.isdigit() or int(newest)>through) and newest not in terminal and not superseded:
         count+=1
         if newest.isdigit(): best=max(best,int(newest))
+# 1.9.28: the queued-but-unclaimed local queue is one more batch with
+# the same predicate; without it a freeze between enqueue and claim
+# left the Worker blind (unanswered_claimed=0, no wake email).
+tomb=0
+try:
+    tomb=int(json.load(open(os.path.join(os.path.dirname(q),'cancel-tombstone.json'))).get('cancel_before_message_id') or 0)
+except Exception: pass
+qitems=[]
+try:
+    for line in open(q):
+        if line.strip(): qitems.append(_loads(line))
+except Exception: pass
+qkeys=[str(i.get('reply_for') or i.get('message_id')) for i in qitems if i.get('reply_for') is not None or i.get('message_id') is not None]
+if qkeys:
+    qnew=qkeys[-1]
+    qsup=(qnew.isdigit() and qnew+'-file' in replied and (through>int(qnew) or any(k.isdigit() and int(k)>int(qnew) for k in replied)))
+    if (qnew not in replied and (not qnew.isdigit() or int(qnew)>through)
+            and (not qnew.isdigit() or int(qnew)>=tomb)
+            and qnew not in terminal and not qsup):
+        count+=1
+        if qnew.isdigit(): best=max(best,int(qnew))
 print(str(count)+' '+str(best))
 " 2>/dev/null || echo 0)"
   local hb_count="${count%% *}" hb_max="${count##* }"

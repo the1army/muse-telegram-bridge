@@ -159,5 +159,41 @@ r, hook_log, curl_log = run_hook(root, state, runtime, bindir)
 check("gate open on ambiguous_held wakes next", "WAKE" in hook_log,
       hook_log + r.stderr[:200])
 
+# 1.9.28 queue-only / claimed+queue / queue-replied heartbeat rows.
+# Queue rows are fresh (not yet quiet) so the hook does not claim them
+# during the run; only the backup heartbeat content is asserted.
+def heartbeat_body(curl_log):
+    for line in curl_log.splitlines():
+        if "/heartbeat" in line and "unanswered_claimed" in line:
+            start = line.index("{")
+            end = line.index("}", start) + 1
+            return json.loads(line[start:end])
+    return {}
+
+for name, claimed, queue, replied, want in [
+        ("queue-only", [], [706], [], (1, 706)),
+        ("claimed+queue", [706], [707], [], (2, 707)),
+        ("queue-replied", [], [706], [706], (0, 0))]:
+    root, state, runtime, bindir = make_bridge()
+    now = int(time.time())
+    for mid in claimed:
+        with open(os.path.join(state, f"claimed-{now}-abc.jsonl"), "w") as f:
+            f.write(json.dumps({"message_id": mid,
+                                "reply_for": str(mid)}) + "\n")
+    with open(os.path.join(state, "queue.jsonl"), "w") as f:
+        for mid in queue:
+            f.write(json.dumps({"message_id": mid, "reply_for": str(mid),
+                                "text": "hi", "arrived_at": now,
+                                "ts": now}) + "\n")
+    with open(os.path.join(state, "replied.jsonl"), "w") as f:
+        for mid in replied:
+            f.write(json.dumps({"for": str(mid), "ts": now}) + "\n")
+    r, hook_log, curl_log = run_hook(root, state, runtime, bindir)
+    body = heartbeat_body(curl_log)
+    got = (body.get("unanswered_claimed"),
+           body.get("unanswered_claimed_max_id"))
+    check(f"heartbeat queue[{name}]={want}", got == want,
+          f"got={got} rc={r.returncode} err={r.stderr[:200]}")
+
 print(f"\n{len(PASS)} pass / {len(FAIL)} fail")
 sys.exit(1 if FAIL else 0)

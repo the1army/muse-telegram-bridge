@@ -133,7 +133,7 @@ new_sig = hashlib.sha256(open(L.QUEUE_PATH, "rb").read()).hexdigest()[:16]
 check("recovered queue sig differs (hook dedupe cannot eat re-wake)",
       new_sig != orig_sig)
 check("gate open after requeue (no claimed)",
-      not claimed_files() and L.unanswered_claimed_count() == 0)
+      not claimed_files() and L.unanswered_claimed_count() == 1)
 
 # 7/8 second retry then held, same bubble, typing stopped
 def reclaim(now):

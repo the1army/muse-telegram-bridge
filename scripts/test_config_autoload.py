@@ -242,11 +242,11 @@ def main():
               "timing_ids_in_this_email: none" in worker
               and "stage_data_source: local_hook_payload" in worker
               and "timing-first-action <chat_id>" not in worker)
-        check("worker version 1.9.27",
-              'BRIDGE_VERSION = "1.9.27"' in worker)
-        check("VERSION 1.9.27",
+        check("worker version 1.9.28",
+              'BRIDGE_VERSION = "1.9.28"' in worker)
+        check("VERSION 1.9.28",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.27")
+              == "1.9.28")
 
         # 6: 1.9.27 listener + typing_refresher self-load config.env.
         # Regression: watchdog spawn with bare env died instantly with

@@ -48,6 +48,7 @@ FILES = [
     "scripts/test_audit_fixes.py",
     "scripts/test_hook_gate_heartbeat.py",
     "scripts/test_hoda_sama_fixes.py",
+    "scripts/test_queued_unclaimed_heartbeat.py",
     "scripts/build-manual-pdf.py",
     "scripts/stt-worker/worker.js",
     "scripts/stt-worker/deploy.py",
