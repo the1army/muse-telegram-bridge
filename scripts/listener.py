@@ -1034,7 +1034,7 @@ def arm_typing(chat_id, message_id, seconds=900):
     try:
         parent = os.path.dirname(os.path.abspath(TYPING_PATH))
         os.makedirs(parent, exist_ok=True)
-        tmp = TYPING_PATH + ".tmp"
+        tmp = f"{TYPING_PATH}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         with open(tmp, "w") as f:
             json.dump({"chat_id": chat_id, "message_id": message_id,
                        "expires": int(time.time()) + seconds}, f)
@@ -1825,6 +1825,9 @@ def recover_claim(claimed_path, reason, claimed_at, now,
     # cannot eat the legitimate re-wake.
     queued_items = _read_jsonl_items(QUEUE_PATH)
     queued_ids = set(_batch_ids(queued_items))
+    for _other in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
+        if os.path.abspath(_other) != os.path.abspath(claimed_path):
+            queued_ids.update(_batch_ids(_read_jsonl_items(_other)))
     recovered = []
     for item in items:
         key = _item_key(item)
@@ -1845,7 +1848,29 @@ def recover_claim(claimed_path, reason, claimed_at, now,
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
+    # Crash-atomic: move claimed aside first; a crash after the queue
+    # write leaves a .recovering file reconciled by dedupe, never the
+    # same ids live in both queue and claimed.
+    recovering = claimed_path + f".recovering-{uuid.uuid4().hex[:8]}"
+    try:
+        os.replace(claimed_path, recovering)
+    except OSError:
+        recovering = claimed_path
     os.replace(tmp, QUEUE_PATH)
+    if not _count_retry and attempt_rec:
+        # Superseding record paces the next recovery check so a fresh
+        # claim cannot requeue again before the worker writes.
+        try:
+            with open(os.path.join(state_dir, "send-attempts.jsonl"), "a") as f:
+                f.write(json.dumps({
+                    "for": newest, "ts": now,
+                    "state": attempt_rec.get("state"),
+                    "attempt_id": attempt_rec.get("attempt_id"),
+                    "phase": "requeued", "next_retry": now + 120,
+                }, ensure_ascii=False) + "\n")
+                f.flush(); os.fsync(f.fileno())
+        except Exception:
+            pass
     if _count_retry:
         attempts = _read_claim_attempts(state_dir)
         attempts[_batch_key_sorted(ids)] = {
@@ -1853,7 +1878,7 @@ def recover_claim(claimed_path, reason, claimed_at, now,
             "ids": ids}
         _write_claim_attempts(state_dir, attempts)
     try:
-        os.unlink(claimed_path)
+        os.unlink(recovering)
     except OSError:
         pass
     _drop_lease(claimed_path)
@@ -2650,7 +2675,7 @@ def handle_callback(cb, st=None, update_id=None):
         if sid:
             parent = os.path.dirname(os.path.abspath(STATUS_PATH))
             os.makedirs(parent, exist_ok=True)
-            tmp = STATUS_PATH + ".tmp"
+            tmp = f"{STATUS_PATH}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             with open(tmp, "w") as f:
                 json.dump({"chat_id": chat.get("id"), "status_message_id": sid,
                            "for_message_id": reply_for}, f)

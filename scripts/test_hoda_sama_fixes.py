@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for Hoda/Sama audit fixes (1.9.26)."""
+"""Regression tests for Hoda/Sama audit fixes (1.9.27)."""
 import os, ssl, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 fails = []
@@ -33,6 +33,6 @@ check("glass cancel rollback", worker.count("DELETE FROM local_commands") >= 2)
 check("payload scrub", "text=NULL, context=NULL" in worker)
 check("hook secret not argv", 'curl -s -m 3 -K -' in hook and '-H "Authorization: Bearer $QS"' not in hook)
 check("gitignore secrets", "config.env" in gitignore and "wrangler.toml" in gitignore)
-check("version 1.9.26", open(os.path.join(ROOT, "VERSION")).read().strip() == "1.9.26")
+check("version 1.9.27", open(os.path.join(ROOT, "VERSION")).read().strip() == "1.9.27")
 print(f"\nhoda/sama fixes: {21 - len(fails)} pass / {len(fails)} fail")
 sys.exit(1 if fails else 0)

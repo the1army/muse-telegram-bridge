@@ -901,7 +901,7 @@ def renew_typing(chat_id, for_id, seconds=900):
                 and str(info.get("message_id")) != str(for_id)):
             return
         info["expires"] = int(time.time()) + seconds
-        tmp = TYPING_PATH + ".tmp"
+        tmp = f"{TYPING_PATH}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         with open(tmp, "w") as f:
             json.dump(info, f)
         os.replace(tmp, TYPING_PATH)
@@ -1974,7 +1974,7 @@ def _edit_live_status(chat_id, for_id, text):
                 if out.get("ok"):
                     parent = os.path.dirname(os.path.abspath(STATUS_PATH))
                     os.makedirs(parent, exist_ok=True)
-                    tmp = STATUS_PATH + ".tmp"
+                    tmp = f"{STATUS_PATH}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
                     with open(tmp, "w") as f:
                         json.dump(
                             {"chat_id": int(chat_id),
@@ -1996,7 +1996,7 @@ def _edit_live_status(chat_id, for_id, text):
             if out.get("ok"):
                 parent = os.path.dirname(os.path.abspath(STATUS_PATH))
                 os.makedirs(parent, exist_ok=True)
-                tmp = STATUS_PATH + ".tmp"
+                tmp = f"{STATUS_PATH}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
                 with open(tmp, "w") as f:
                     json.dump(
                         {"chat_id": int(chat_id),
@@ -2476,7 +2476,7 @@ def main():
         seconds = max(1, min(900, seconds))
         parent = os.path.dirname(os.path.abspath(typing_path))
         os.makedirs(parent, exist_ok=True)
-        tmp = typing_path + ".tmp"
+        tmp = f"{typing_path}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         with open(tmp, "w") as f:
             json.dump({"chat_id": int(chat_id),
                        "message_id": int(for_id) if str(for_id).isdigit() else for_id,
@@ -2539,7 +2539,7 @@ def main():
         if out.get("ok"):
             parent = os.path.dirname(os.path.abspath(status_path))
             os.makedirs(parent, exist_ok=True)
-            tmp = status_path + ".tmp"
+            tmp = f"{status_path}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             with open(tmp, "w") as f:
                 json.dump({"chat_id": int(chat_id),
                            "status_message_id": (out.get("result") or {}).get("message_id"),
@@ -2907,11 +2907,17 @@ def main():
     def _mark_reserved(detail):
         _replied_lock()
         try:
+            rows = _read_attempts(replied_path, for_id)
+            latest = rows[-1] if rows else {}
+            if (latest.get("attempt_id") != attempt_id
+                    or latest.get("state") != "sending"):
+                return False
             _record_attempt(
                 replied_path, for_id, "sending",
                 attempt_id=attempt_id, phase="reserved",
                 deadline=_now() + ATTEMPT_DEADLINE_SECONDS,
                 intro_message_id=intro_message_id, detail=detail)
+            return True
         finally:
             _replied_unlock()
 
@@ -2947,7 +2953,7 @@ def main():
                         intro_message_id = (
                             _intro_out.get("result") or {}).get(
                                 "message_id")
-                        _mark_reserved("intro_sent")
+                        superseded = not _mark_reserved("intro_sent")
                     elif _intro_out.get("error_code") in (400, 404):
                         _mark_reserved("intro_failed_definite")
                     else:

@@ -203,7 +203,7 @@ Muse Mail، دستیار را بیدار می‌کند.
 مخزن با Git یا به‌صورت فایل زیپ شاخه اصلی دریافت می‌شود:
 
 ```bash
-git clone --branch v1.9.26 --depth 1 https://github.com/the1army/muse-telegram-bridge.git
+git clone --branch v1.9.27 --depth 1 https://github.com/the1army/muse-telegram-bridge.git
 cd muse-telegram-bridge
 ```
 
@@ -367,7 +367,7 @@ curl https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/health
 # بدون راز فقط: {"ok":true}
 curl -H "Authorization: Bearer <QUEUE_SECRET>" \
   https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/health
-# سلامت کامل: {"ok":true,"version":"1.9.26","pending":0,"awake":true,"last_poll_age_secs":5,"cron":{...},"config":{"bot_token":true,"gmail_password":true,...}}
+# سلامت کامل: {"ok":true,"version":"1.9.27","pending":0,"awake":true,"last_poll_age_secs":5,"cron":{...},"config":{"bot_token":true,"gmail_password":true,...}}
 
 curl -X POST -H "Authorization: Bearer <QUEUE_SECRET>" \
   "https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/test-wake?force=1"
@@ -658,7 +658,7 @@ python3 -m venv .venv-stt
 
 ## انتشار و به‌روزرسانی
 
-نسخه فعلی **1.9.26** است (فایل `VERSION`). توضیحات هر نسخه در صفحه
+نسخه فعلی **1.9.27** است (فایل `VERSION`). توضیحات هر نسخه در صفحه
 [Releases گیت‌هاب](https://github.com/the1army/muse-telegram-bridge/releases)
 و تاریخچه کامل در [CHANGELOG.md](CHANGELOG.md) است؛ صفحه اصلی ریپو
 فهرست نسخه‌ها را نگه نمی‌دارد. هر انتشار و هر پخش روی نصب دیگر فقط

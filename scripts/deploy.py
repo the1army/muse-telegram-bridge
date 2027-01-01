@@ -54,7 +54,14 @@ SECRET_NAMES = ("BOT_TOKEN", "GMAIL_APP_PASSWORD",
 
 def current_bindings():
     out = req("GET", f"/accounts/{ACCOUNT}/workers/scripts/{WORKER}/settings")
-    return (out.get("result") or {}).get("bindings") or []
+    if out.get("success"):
+        return (out.get("result") or {}).get("bindings") or []
+    errors = out.get("errors") or []
+    # Only a genuine "script not found" means first install; any other
+    # failure (auth, API) must abort, never bypass the secret guard.
+    if any(e.get("code") in (10007, 10090) for e in errors):
+        return []
+    sys.exit(f"DEPLOY FAILED: cannot read current bindings: {errors}")
 
 
 def build_metadata(db_id, has_watchdog=False):
