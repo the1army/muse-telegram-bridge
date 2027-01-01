@@ -44,25 +44,16 @@ function ensureSchema(env) {
       ).run();
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)`).run();
-      try {
-        await env.DB.prepare(
-          `ALTER TABLE queue ADD COLUMN status_message_id INTEGER`).run();
-      } catch (e) {
-        if (!/duplicate column/i.test(String(e && e.message || e))) throw e;
-      }
-      try {
-        await env.DB.prepare(
-          `ALTER TABLE queue ADD COLUMN acked_at INTEGER`).run();
-      } catch (e) {
-        if (!/duplicate column/i.test(String(e && e.message || e))) throw e;
-      }
-      try {
-        await env.DB.prepare(
-          `ALTER TABLE queue ADD COLUMN message_id INTEGER`).run();
-      } catch (e) {
-        if (!/duplicate column/i.test(String(e && e.message || e))) throw e;
-      }
-      for (const col of ["context TEXT", "reply_for TEXT", "callback_data TEXT"]) {
+      // Versioned-in-code migration (1.9.24): every queue column the
+      // code reads/writes is added if missing, so an old-schema DB
+      // upgrades in place instead of failing INSERTs.
+      for (const col of ["update_id INTEGER", "chat_id INTEGER",
+          "user_id INTEGER", "username TEXT", "text TEXT",
+          "attachment TEXT", "file_id TEXT", "file_name TEXT",
+          "file_size INTEGER", "ts INTEGER", "done INTEGER DEFAULT 0",
+          "status_message_id INTEGER", "acked_at INTEGER",
+          "message_id INTEGER", "context TEXT", "reply_for TEXT",
+          "callback_data TEXT", "claimed_until INTEGER DEFAULT 0"]) {
         try {
           await env.DB.prepare(`ALTER TABLE queue ADD COLUMN ${col}`).run();
         } catch (e) {
@@ -73,6 +64,10 @@ function ensureSchema(env) {
         `CREATE TABLE IF NOT EXISTS local_commands(update_id INTEGER PRIMARY KEY, ts INTEGER)`).run();
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS ack_reactions(update_id INTEGER PRIMARY KEY, chat_id INTEGER, message_id INTEGER, emoji TEXT, ts INTEGER)`).run();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS pending_reactions(reply_for TEXT PRIMARY KEY, payload TEXT, ts INTEGER)`).run();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS delete_pending(chat_id INTEGER, message_id INTEGER, attempts INTEGER DEFAULT 0, next_retry INTEGER DEFAULT 0, created_ts INTEGER, PRIMARY KEY(chat_id, message_id))`).run();
     })().catch((e) => {
       schemaPromise = null;
       throw e;
@@ -143,7 +138,11 @@ async function smtpSend(env, subject, bodyText) {
   let buf = "";
   async function readReply() {
     while (!/\r\n$/.test(buf) || !/^\d{3} /m.test(buf.split("\r\n").filter(Boolean).pop() || "")) {
-      const { value, done } = await reader.read();
+      const { value, done } = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("smtp timeout")), 15000)),
+      ]);
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const lines = buf.split("\r\n").filter(Boolean);
@@ -197,7 +196,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.23";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.24";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -536,6 +535,79 @@ async function setCancelBeforeMessageId(env, value) {
   }
   return cancelBeforeMessageId(env);
 }
+async function rememberWorkerOrigin(env, origin) {
+  if (!origin || env.WORKER_URL) return;
+  try {
+    if ((await getMeta(env, "worker_origin")) !== origin)
+      await setMeta(env, "worker_origin", origin);
+  } catch (e) {}
+}
+async function storedWorkerOrigin(env) {
+  if (env.WORKER_URL) return env.WORKER_URL.replace(/\/+$/, "");
+  try { return (await getMeta(env, "worker_origin")) || ""; }
+  catch (e) { return ""; }
+}
+const DELETE_BACKOFF_W = [5, 15, 60, 300];
+function deleteNotFoundW(out) {
+  const desc = String((out && out.description) || "").trim().toLowerCase();
+  return out && out.error_code === 400 &&
+    desc.endsWith("message to delete not found");
+}
+function deletePermanentW(out) {
+  const desc = String((out && out.description) || "").trim().toLowerCase();
+  const code = out && out.error_code;
+  return (code === 400 && (desc.endsWith("message can't be deleted") ||
+    desc.endsWith("chat not found") ||
+    desc.endsWith("message_id_invalid"))) ||
+    (code === 403 && (desc.includes("bot was blocked") ||
+     desc.includes("bot can't initiate") ||
+     desc.includes("user is deactivated")));
+}
+async function deleteStatusTracked(env, chatId, messageId) {
+  // Durable delete (1.9.24): failure is recorded in D1 delete_pending
+  // and retried by watchdogTick; only ok/exact-not-found/permanent/
+  // cap/TTL clears it. Never silently swallow + drop the pointer.
+  let out;
+  try { out = await tg(env, "deleteMessage", { chat_id: chatId, message_id: messageId }); }
+  catch (e) { out = { ok: false, description: String(e && e.message || e) }; }
+  const now = Math.floor(Date.now() / 1000);
+  if (out && (out.ok || deleteNotFoundW(out))) {
+    await env.DB.prepare("DELETE FROM delete_pending WHERE chat_id=? AND message_id=?")
+      .bind(chatId, messageId).run().catch(() => {});
+    return true;
+  }
+  const row = await env.DB.prepare(
+    "SELECT attempts, created_ts FROM delete_pending WHERE chat_id=? AND message_id=?")
+    .bind(chatId, messageId).first().catch(() => null);
+  const attempts = (row ? Number(row.attempts) || 0 : 0) + 1;
+  const created = row && row.created_ts ? Number(row.created_ts) : now;
+  if (deletePermanentW(out) || attempts >= 10 || now - created >= 86400) {
+    await env.DB.prepare("DELETE FROM delete_pending WHERE chat_id=? AND message_id=?")
+      .bind(chatId, messageId).run().catch(() => {});
+    return false;
+  }
+  const ra = out && out.parameters && Number(out.parameters.retry_after);
+  const wait = Math.max(DELETE_BACKOFF_W[Math.min(attempts - 1, 3)], ra || 0);
+  await env.DB.prepare(
+    "INSERT INTO delete_pending(chat_id,message_id,attempts,next_retry,created_ts) VALUES(?,?,?,?,?) " +
+    "ON CONFLICT(chat_id,message_id) DO UPDATE SET attempts=excluded.attempts, next_retry=excluded.next_retry")
+    .bind(chatId, messageId, attempts, now + wait, created).run().catch(() => {});
+  return false;
+}
+async function sweepDeletePending(env) {
+  const now = Math.floor(Date.now() / 1000);
+  let rows = [];
+  try {
+    const r = await env.DB.prepare(
+      "SELECT chat_id,message_id FROM delete_pending WHERE next_retry<=? LIMIT 20")
+      .bind(now).all();
+    rows = (r && r.results) || [];
+  } catch (e) { return 0; }
+  let done = 0;
+  for (const r of rows)
+    if (await deleteStatusTracked(env, r.chat_id, r.message_id)) done++;
+  return done;
+}
 function expectedWebhookUrl(env, origin) {
   const base = env.WORKER_URL ? env.WORKER_URL.replace(/\/+$/, "") : origin;
   return base ? `${base}/webhook` : "";
@@ -700,7 +772,7 @@ async function handleLocalCommand(env, msg, cmd) {
         "SELECT id,status_message_id FROM queue WHERE done=1 AND chat_id=? AND message_id IS NOT NULL AND message_id < ? AND status_message_id IS NOT NULL")
         .bind(msg.chat.id, tombstone).all();
       for (const r of dead.results || []) {
-        await tg(env, "deleteMessage", { chat_id: msg.chat.id, message_id: r.status_message_id }).catch(() => {});
+        await deleteStatusTracked(env, msg.chat.id, r.status_message_id);
         await env.DB.prepare("UPDATE queue SET status_message_id=NULL WHERE id=?").bind(r.id).run();
       }
     } catch (e) {}
@@ -777,9 +849,25 @@ function reactionEmojis(lst) {
   return out;
 }
 async function pendingReactions(env) {
+  // Table-backed (1.9.24): meta read-modify-write could lose a
+  // reaction stored concurrently with an ack. Legacy meta rows are
+  // migrated once on read.
   try {
-    const v = JSON.parse((await getMeta(env, "pending_reactions")) || "[]");
-    return Array.isArray(v) ? v : [];
+    const legacy = JSON.parse((await getMeta(env, "pending_reactions")) || "[]");
+    if (Array.isArray(legacy) && legacy.length) {
+      for (const r of legacy) {
+        if (r && r.reply_for)
+          await env.DB.prepare(
+            "INSERT OR IGNORE INTO pending_reactions(reply_for,payload,ts) VALUES(?,?,?)")
+            .bind(r.reply_for, JSON.stringify(r), r.ts || 0).run();
+      }
+      await setMeta(env, "pending_reactions", "[]");
+    }
+    const { results } = await env.DB.prepare(
+      "SELECT payload FROM pending_reactions ORDER BY ts LIMIT 20").all();
+    return (results || []).map((r) => {
+      try { return JSON.parse(r.payload); } catch (e) { return null; }
+    }).filter(Boolean);
   } catch (e) { return []; }
 }
 async function storeReaction(env, upd) {
@@ -803,12 +891,12 @@ async function storeReaction(env, upd) {
     context: { reaction: { old: oldR, new: newR, message_id: mid } },
     ts: rx.date || Math.floor(Date.now() / 1000),
     arrived_at: Math.floor(Date.now() / 1000) };
-  const rows = await pendingReactions(env);
-  if (rows.some((r) => r && r.reply_for === item.reply_for)) return "duplicate";
-  rows.push(item);
-  await setMeta(env, "pending_reactions",
-    JSON.stringify(rows.slice(-20)));
-  return "stored";
+  const res = await env.DB.prepare(
+    "INSERT OR IGNORE INTO pending_reactions(reply_for,payload,ts) VALUES(?,?,?)")
+    .bind(item.reply_for, JSON.stringify(item), item.ts).run();
+  await env.DB.prepare(
+    "DELETE FROM pending_reactions WHERE reply_for NOT IN (SELECT reply_for FROM pending_reactions ORDER BY ts DESC LIMIT 20)").run();
+  return (res.meta && res.meta.changes) ? "stored" : "duplicate";
 }
 
 
@@ -940,6 +1028,7 @@ export default {
     if (url.pathname === "/heartbeat" && req.method === "POST") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
+      await rememberWorkerOrigin(env, url.origin);
       const now = Math.floor(Date.now() / 1000);
       const body = await req.json().catch(() => null);
       const unanswered = body && Number.isInteger(body.unanswered_claimed)
@@ -1074,6 +1163,7 @@ export default {
     if (url.pathname === "/setup" && req.method === "POST") {
       if (!(await hasValidQueueSecret(req, env)))
         return new Response("forbidden", { status: 403 });
+      await rememberWorkerOrigin(env, url.origin);
       const arm = await armWebhookExact(env, url.origin, { force: true });
       return Response.json({ setWebhook: !arm.startsWith("fail:"), arm, description: arm.startsWith("fail:") ? arm.slice(5) : null });
     }
@@ -1212,8 +1302,7 @@ export default {
           "SELECT id,status_message_id FROM queue WHERE done=0 AND chat_id=? AND status_message_id IS NOT NULL AND update_id<>?"
         ).bind(msg.chat.id, upd.update_id).all();
         for (const o of olds.results || []) {
-          await tg(env, "deleteMessage",
-            { chat_id: msg.chat.id, message_id: o.status_message_id }).catch(() => {});
+          await deleteStatusTracked(env, msg.chat.id, o.status_message_id);
           await env.DB.prepare("UPDATE queue SET status_message_id=NULL WHERE id=?")
             .bind(o.id).run();
         }
@@ -1265,10 +1354,17 @@ export default {
       const afterId = Math.max(0, Math.floor(Number(url.searchParams.get("after_id")) || 0));
       const limit = Math.max(1, Math.min(200,
         Math.floor(Number(url.searchParams.get("limit")) || 50)));
+      const nowQ = Math.floor(Date.now() / 1000);
       const { results } = await env.DB.prepare(
-        "SELECT * FROM queue WHERE done=0 AND id > ? ORDER BY id LIMIT ?")
-        .bind(afterId, limit + 1).all();
+        "SELECT * FROM queue WHERE done=0 AND id > ? AND COALESCE(claimed_until,0) <= ? ORDER BY id LIMIT ?")
+        .bind(afterId, nowQ, limit + 1).all();
       const items = (results || []).slice(0, limit);
+      // Claim lease (1.9.24): a second drain cannot take the same
+      // rows for 120s; ack or lease expiry releases them.
+      if (items.length)
+        await env.DB.batch(items.map((it) => env.DB.prepare(
+          "UPDATE queue SET claimed_until=? WHERE id=? AND done=0")
+          .bind(nowQ + 120, it.id)));
       return Response.json({ ok: true, items,
         next_after_id: items.length ? items[items.length - 1].id : afterId,
         has_more: (results || []).length > limit });
@@ -1284,9 +1380,10 @@ export default {
         return new Response("forbidden", { status: 403 });
       const body = await req.json().catch(() => ({}));
       const ids = new Set(Array.isArray(body && body.ids) ? body.ids : []);
-      const rows = (await pendingReactions(env))
-        .filter((r) => !ids.has(r && r.reply_for));
-      await setMeta(env, "pending_reactions", JSON.stringify(rows));
+      for (const id of ids)
+        await env.DB.prepare(
+          "DELETE FROM pending_reactions WHERE reply_for=?").bind(id).run();
+      const rows = await pendingReactions(env);
       return Response.json({ ok: true, remaining: rows.length });
     }
     if (url.pathname === "/queue/ack" && req.method === "POST") {
@@ -1335,14 +1432,25 @@ async function watchdogTick(env, ctx, source) {
     // and otherwise just does claimed-wake/typing/cleanup bookkeeping.
     const cronFallbackOnly = source === "cron" && !!env.WATCHDOG;
     let arm = asleep ? "pending" : "awake-no-arm";
-    if (cronFallbackOnly && asleep && heartbeatAge !== null && heartbeatAge < LEASE_TTL + 60)
-      arm = "alarm-owns-arm";
+    if (source === "alarm") {
+      try { await setMeta(env, "alarm_last_tick", now); } catch (e) {}
+    }
+    if (cronFallbackOnly && asleep) {
+      // True single-armer (1.9.24): cron arms only when the DO alarm
+      // stamp is stale (>120s) or absent on a fresh install with no
+      // heartbeat yet; otherwise the alarm owns arming.
+      const alarmAt = Number(await getMeta(env, "alarm_last_tick")) || 0;
+      if (alarmAt && now - alarmAt <= 120) arm = "alarm-owns-arm";
+      else if (!alarmAt && heartbeatAge !== null && heartbeatAge < LEASE_TTL + 60)
+        arm = "alarm-owns-arm";
+    }
+    try { await sweepDeletePending(env); } catch (e) {}
     if (!cronFallbackOnly && !asleep && heartbeatAge !== null && heartbeatAge < AWAKE_WINDOW) {
       // Awake reclaim: a webhook armed during a transition must not
       // keep stealing updates from the polling listener (409 loop).
       try {
         const info = await tg(env, "getWebhookInfo", {});
-        if (webhookExact(info, env)) {
+        if (webhookExact(info, env, await storedWorkerOrigin(env))) {
           const del = await tg(env, "deleteWebhook", { drop_pending_updates: false });
           if (del && del.ok) await setMeta(env, "webhook_armed", "0").catch(() => {});
           arm = del && del.ok ? "awake-reclaimed" : `fail:${safeErr(del && del.description, "deleteWebhook")}`;
@@ -1358,7 +1466,7 @@ async function watchdogTick(env, ctx, source) {
       if (armState && armState.next_at && now < armState.next_at) {
         arm = `backoff-until:${armState.next_at}`;
       } else {
-        try { arm = await armWebhookExact(env); }
+        try { arm = await armWebhookExact(env, await storedWorkerOrigin(env)); }
         catch (e) { arm = `fail:${safeErr(e, "arm")}`; }
         try {
           if (arm.startsWith("fail:")) {

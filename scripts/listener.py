@@ -382,6 +382,23 @@ def _exception_dict(e):
     return _transport_dict("unknown", "post_dispatch", True, msg)
 
 DELETE_BACKOFF = (5, 15, 60, 300)
+DELETE_MAX_ATTEMPTS = 10
+DELETE_TTL_SECONDS = 86400
+
+def _delete_not_found(out):
+    desc = str(out.get("description") or "").strip().lower()
+    return out.get("error_code") == 400 and \
+        desc.endswith("message to delete not found")
+
+def _delete_permanent(out):
+    desc = str(out.get("description") or "").strip().lower()
+    code = out.get("error_code")
+    return (code == 400 and (desc.endswith("message can't be deleted")
+            or desc.endswith("chat not found")
+            or desc.endswith("message_id_invalid"))) or (
+            code == 403 and ("bot was blocked" in desc
+            or "bot can't initiate" in desc
+            or "user is deactivated" in desc))
 
 def _delete_pending_path():
     return os.path.join(_state_dir(), "delete-pending.json")
@@ -466,8 +483,7 @@ def _delete_message_tracked(chat_id, message_id, for_id=None,
                                   True, "delete response not an object")
     except Exception as e:
         out = _exception_dict(e)
-    desc = str(out.get("description") or "").lower()
-    if out.get("ok") or "not found" in desc:
+    if out.get("ok") or _delete_not_found(out):
         def _clear(entries):
             kept = [r for r in entries
                     if _delete_key(r.get("chat_id"),
@@ -479,6 +495,21 @@ def _delete_message_tracked(chat_id, message_id, for_id=None,
         result = dict(out)
         result["ok"] = True
         result["delete_pending"] = False
+        return result
+    prior_attempts = int((existing[0] if existing else {}).get("attempts") or 0)
+    created_ts = float((existing[0] if existing else {}).get("created_ts") or now)
+    if _delete_permanent(out) or prior_attempts + 1 >= DELETE_MAX_ATTEMPTS \
+            or now - created_ts >= DELETE_TTL_SECONDS:
+        def _drop(entries):
+            kept = [r for r in entries
+                    if _delete_key(r.get("chat_id"),
+                                   r.get("message_id")) != key]
+            return (kept if len(kept) != len(entries) else None), True
+        _delete_pending_locked(_drop)
+        result = dict(out)
+        result["ok"] = False
+        result["delete_pending"] = False
+        result["delete_terminal"] = True
         return result
     retry_after = _retry_after_of(out)
     def _upsert(entries):
@@ -560,15 +591,23 @@ def _effective_attempt_state(rec, now=None):
 
 def _attempt_records(state_dir):
     last = {}
-    try:
-        for line in open(os.path.join(state_dir,
-                                      "send-attempts.jsonl")):
-            if line.strip():
-                rec = _loads(line)
-                if rec.get("for") is not None:
-                    last[str(rec.get("for"))] = rec
-    except Exception:
-        pass
+    paths = [os.path.join(state_dir, "send-attempts.jsonl")]
+    legacy = os.path.join(os.path.dirname(os.path.abspath(REPLIED_PATH)),
+                          "send-attempts.jsonl")
+    if os.path.abspath(legacy) != os.path.abspath(paths[0]):
+        paths.insert(0, legacy)  # legacy first; canonical wins
+    for path in paths:
+        try:
+            for line in open(path):
+                if line.strip():
+                    rec = _loads(line)
+                    if rec.get("for") is not None:
+                        k = str(rec.get("for"))
+                        prev = last.get(k)
+                        if prev is None or float(rec.get("ts") or 0) >= float(prev.get("ts") or 0):
+                            last[k] = rec
+        except Exception:
+            pass
     return last
 
 
@@ -617,6 +656,7 @@ def save_offset(offset):
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"offset": offset}, f)
+        f.flush(); os.fsync(f.fileno())
     os.replace(tmp, STATE_PATH)
 
 
@@ -683,6 +723,15 @@ def download_file(file_id, name_hint):
     dest = os.path.join(INBOX, f"{int(time.time())}-{uuid.uuid4().hex[:8]}-{safe}")
     url = file_url(fp)
     total = 0
+    try:
+        return _download_to(url, dest)
+    except Exception as e:
+        try: os.unlink(dest)
+        except OSError: pass
+        return None, f"download failed: {e}"
+
+def _download_to(url, dest):
+    total = 0
     with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as out:
         while True:
             chunk = resp.read(65536)
@@ -696,6 +745,20 @@ def download_file(file_id, name_hint):
     return dest, None
 
 
+
+_DETACHED_PROCS = []
+
+def _reap_detached():
+    """Explicitly reap exited detached children (typing refresher)
+    so they never zombie, without SIGCHLD=SIG_IGN (1.9.24)."""
+    alive = []
+    for proc in _DETACHED_PROCS:
+        try:
+            if proc.poll() is None:
+                alive.append(proc)
+        except Exception:
+            pass
+    _DETACHED_PROCS[:] = alive
 
 def ensure_typing_process():
     """Start the standalone typing refresher if it is not already running.
@@ -718,10 +781,12 @@ def ensure_typing_process():
             fcntl.flock(probe, fcntl.LOCK_UN)
         here = os.path.dirname(os.path.abspath(__file__))
         with open(TYPING_PATH + ".log", "a") as logf:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [sys.executable, os.path.join(here, "typing_refresher.py")],
                 stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
                 start_new_session=True, env=os.environ.copy())
+        _DETACHED_PROCS.append(proc)
+        _reap_detached()
     except Exception:
         pass
 
@@ -887,6 +952,7 @@ def typing_watcher():
     last_key = None
     while True:
         try:
+            _reap_detached()
             _sweep_orphan_indicators()
             info = json.load(open(TYPING_PATH))
             if time.time() >= float(info.get("expires") or 0):
@@ -971,8 +1037,19 @@ def _read_replied(path):
             if not line.strip(): continue
             rec=_loads(line); key=str(rec.get("for"))
             if key=="__compacted_through__":
-                through=max(through,int(rec.get("through") or 0)); continue
-            replied[key]=max(replied.get(key,0),float(rec.get("ts") or 0)) if rec.get("for") is not None else replied.get(key,0)
+                try: through=max(through,int(rec.get("through") or 0))
+                except Exception: pass
+                continue
+            if key=="__compacted_ranges__":
+                for lo,hi in rec.get("ranges") or []:
+                    for i in range(int(lo),int(hi)+1): replied[str(i)]=0
+                continue
+            try:
+                ts=float(rec.get("ts") or 0)
+            except Exception:
+                ts=0
+            if rec.get("for") is not None:
+                replied[key]=max(replied.get(key,0),ts)
     except Exception: pass
     return replied,through
 def _is_replied(key,replied,through):
@@ -1039,14 +1116,17 @@ def cleanup_retention(now=None):
         os.makedirs(os.path.dirname(os.path.abspath(replied_path)),exist_ok=True)
         with open(replied_path+".lock","a+") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            records=[]; raw_keep=[]; through=0
+            records=[]; raw_keep=[]; through=0; old_ranges=[]
             if os.path.exists(replied_path):
                 for line in open(replied_path):
                     if not line.strip(): continue
                     rec=_loads(line)
                     if not rec:
                         raw_keep.append(line if line.endswith("\n") else line+"\n"); continue
-                    if str(rec.get("for"))=="__compacted_through__":
+                    if str(rec.get("for"))=="__compacted_ranges__":
+                        for lo,hi in rec.get("ranges") or []:
+                            old_ranges.append([int(lo),int(hi)])
+                    elif str(rec.get("for"))=="__compacted_through__":
                         try: through=max(through,int(rec.get("through") or 0))
                         except Exception: raw_keep.append(line)
                     elif rec.get("for") is not None: records.append(rec)
@@ -1062,21 +1142,31 @@ def cleanup_retention(now=None):
                 elif ts and ts<cutoff and key.endswith("-file"):
                     removed+=1  # partial marker, not a final: safe to drop old
                 else: keep.append(rec)
-            # Advance sentinel only contiguously from current through.
-            nxt=through+1
-            while nxt in old_exact:
-                through=nxt; old_exact.discard(nxt); nxt+=1; removed+=1
+            # 1.9.24: old numeric replied rows compact into exact
+            # ranges (e.g. [[2,3],[5,5]]): gaps stay un-replied, so
+            # exactly-once is preserved without contiguity from id 1.
+            ranges=[]
             for mid in sorted(old_exact):
-                keep.append({"for":str(mid),"ts":int(cutoff)-1})
+                if ranges and mid==ranges[-1][1]+1: ranges[-1][1]=mid
+                else: ranges.append([mid,mid])
+            removed+=len(old_exact)
+            old_exact=set()
+            all_ranges=sorted(old_ranges+ranges)
+            merged=[]
+            for lo,hi in all_ranges:
+                if merged and lo<=merged[-1][1]+1: merged[-1][1]=max(merged[-1][1],hi)
+                else: merged.append([lo,hi])
+            ranges=merged
             keep.sort(key=lambda r: (0,int(r["for"])) if str(r.get("for")).isdigit() else (1,str(r.get("for"))))
             tmp=replied_path+".tmp"
             with open(tmp,"w") as f:
                 if through: f.write(json.dumps({"for":"__compacted_through__","through":through,"ts":int(now)})+"\n")
+                if ranges: f.write(json.dumps({"for":"__compacted_ranges__","ranges":ranges,"ts":int(now)})+"\n")
                 for rec in keep: f.write(json.dumps(rec,ensure_ascii=False)+"\n")
                 for line in raw_keep: f.write(line)
                 f.flush(); os.fsync(f.fileno())
             os.replace(tmp,replied_path)
-            attempts=os.path.join(os.path.dirname(os.path.abspath(replied_path)),"send-attempts.jsonl")
+            attempts=os.path.join(_state_dir(),"send-attempts.jsonl")
             if os.path.exists(attempts):
                 kept=[]
                 for line in open(attempts):
@@ -1088,7 +1178,7 @@ def cleanup_retention(now=None):
                     base=key[:-5] if key.endswith("-file") else key
                     try: ts=float(rec.get("ts") or 0)
                     except Exception: ts=0
-                    if ts and ts<cutoff and base.isdigit() and int(base)<=through and not key.endswith("-file"):
+                    if ts and ts<cutoff and base.isdigit() and not key.endswith("-file"):
                         removed+=1
                     else: kept.append(json.dumps(rec,ensure_ascii=False)+"\n")
                 tmp=attempts+".tmp"
@@ -1108,7 +1198,7 @@ def unanswered_claimed_count():
     count on the next heartbeat; send.py still guarantees exactly one
     final reply, and the 15-minute claim lease is unchanged.
     """
-    state_dir = os.path.join(HERE, "state") if False else os.path.dirname(os.path.abspath(QUEUE_PATH))
+    state_dir = _state_dir()
     replied_path = os.path.join(state_dir, "replied.jsonl") if False else REPLIED_PATH
     replied, through = _read_replied(replied_path)
     count = 0
@@ -1133,7 +1223,7 @@ def unanswered_claimed_max_id():
     """Newest message_id among unanswered claimed batches (0 if none).
     Binds Worker cancel generation: newer claimed work is not cancelled
     by an older /cancel."""
-    state_dir = os.path.dirname(os.path.abspath(QUEUE_PATH))
+    state_dir = _state_dir()
     replied, through = _read_replied(REPLIED_PATH)
     best = 0
     for path in glob.glob(os.path.join(state_dir, "claimed-*.jsonl")):
@@ -1236,14 +1326,40 @@ def _drop_lease(path):
 
 
 def _terminal_attempt_ids(state_dir):
-    """Archive-terminal attempts only: sent / failed-terminal /
-    resolution-confirmed-sent / cancelled. held_access,
-    rate_limited, failed (<cap), failed_retryable, fresh sending
-    and ambiguous_held are NOT terminal: their batches are never
-    silently archived and never auto-requeued while unresolved."""
-    return {k for k, rec in _attempt_records(state_dir).items()
-            if rec.get("state") in ("sent", "failed-terminal",
-                                    "cancelled")}
+    """Ids that must NOT count as unanswered/wake-worthy (1.9.24,
+    one definition shared with hook heartbeat): sent,
+    failed-terminal, cancelled, ambiguous_held (incl. legacy
+    ambiguous and expired dispatching; manual resolve-final only,
+    waking the model cannot send it), failed at cap 3, and
+    definitive resolution. Fresh sending DOES count (if the
+    environment sleeps mid-send the watchdog must re-wake), as do
+    held_access/rate_limited/failed_retryable/failed<3/
+    resolved_not_sent/reserved_expired. The single-claim gate is a
+    separate question: hook _gate_open also opens for fresh
+    sending so the next batch is not blocked."""
+    records = _attempt_records(state_dir)
+    # failed counts need every row, not only the last per id
+    failed_counts = {}
+    try:
+        for line in open(os.path.join(state_dir, "send-attempts.jsonl")):
+            if line.strip():
+                rec = _loads(line)
+                if rec.get("state") == "failed":
+                    k = str(rec.get("for"))
+                    failed_counts[k] = failed_counts.get(k, 0) + 1
+    except Exception:
+        pass
+    out = set()
+    for k, rec in records.items():
+        eff = _effective_attempt_state(rec)
+        if eff in ("sent", "failed-terminal", "cancelled",
+                   "ambiguous_held"):
+            out.add(k)
+        elif eff == "failed" and failed_counts.get(k, 0) >= 3:
+            out.add(k)
+        elif rec.get("resolution") in ("confirmed-sent", "abandon"):
+            out.add(k)
+    return out
 
 # --- 1.9.11: worker timeout / lease-gap recovery (observed on one install) ---
 # A claimed batch whose worker dies or hard-times-out used to wait for
@@ -1580,7 +1696,7 @@ def recover_claim(claimed_path, reason, claimed_at, now,
     if _count_retry and retries >= MAX_CLAIM_RETRIES:
         epoch = int(claimed_at or now)
         held_path = os.path.join(
-            state_dir, f"held-{int(now)}-{epoch}.jsonl")
+            state_dir, f"held-{int(now)}-{epoch}-{uuid.uuid4().hex[:8]}.jsonl")
         os.replace(claimed_path, held_path)
         _atomic_write_json(held_path + ".held.json", {
             "ids": ids, "retries": retries, "reason": reason,
@@ -1670,7 +1786,10 @@ def cancel_local_work(tombstone=None):
                 rec=_loads(line); mid=rec.get("message_id"); key=_item_key(rec)
                 try: mid_int=int(mid) if mid is not None else None
                 except Exception: mid_int=None
-                if rec.get("kind") in ("callback","reaction") or (mid_int is not None and mid_int<tombstone):
+                _arr=float(rec.get("arrived_at") or rec.get("ts") or 0)
+                _tomb_ts=cancel_before_ts()
+                if (rec.get("kind") in ("callback","reaction")
+                        and (not _arr or not _tomb_ts or _arr<=_tomb_ts)) or (mid_int is not None and rec.get("kind") not in ("callback","reaction") and mid_int<tombstone):
                     if key is not None: ids.append(key)
                     cancelled.append(line)
                 else: keep.append(line)
@@ -2020,8 +2139,11 @@ def _bridge_snapshot():
             snap[key] = {}
     return snap
 
-def _command_seen(update_id):
-    """Local command redelivery dedupe (update_id, 7d TTL)."""
+def _command_begin(update_id):
+    """Two-phase local command dedupe (1.9.24): begin records
+    in_progress with a 120s lease; only _command_done makes it
+    permanent. A crash between begin and execution replays the
+    command instead of losing it (cancel is idempotent)."""
     if update_id is None: return False
     path=os.path.join(_state_dir(),"command-updates.jsonl")
     try:
@@ -2033,9 +2155,12 @@ def _command_seen(update_id):
                 for line in open(path):
                     rec=_loads(line)
                     if rec.get("update_id") is not None and float(rec.get("ts") or 0)>time.time()-7*86400:
-                        seen.add(int(rec["update_id"])); rows.append(rec)
+                        rows.append(rec)
+                        if rec.get("state")=="done" or float(rec.get("ts") or 0)>time.time()-120:
+                            seen.add(int(rec["update_id"]))
             if int(update_id) in seen: return True
-            rows.append({"update_id":int(update_id),"ts":int(time.time())})
+            rows=[r for r in rows if int(r.get("update_id") or -1)!=int(update_id)]
+            rows.append({"update_id":int(update_id),"ts":int(time.time()),"state":"in_progress"})
             tmp=path+".tmp"
             with open(tmp,"w") as f:
                 for r in rows: f.write(json.dumps(r)+"\n")
@@ -2142,7 +2267,34 @@ def _ack_reaction(chat_id, message_id, emoji, phase="initial"):
         log(f"ack reaction {emoji} failed for {message_id}: {e}; no retry")
     return True
 
+def _command_done(update_id):
+    if update_id is None: return
+    path=os.path.join(_state_dir(),"command-updates.jsonl")
+    try:
+        with open(path+".lock","a+") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            rows=[]
+            if os.path.exists(path):
+                for line in open(path):
+                    rec=_loads(line)
+                    if rec.get("update_id") is not None and int(rec["update_id"])!=int(update_id):
+                        rows.append(rec)
+            rows.append({"update_id":int(update_id),"ts":int(time.time()),"state":"done"})
+            tmp=path+".tmp"
+            with open(tmp,"w") as f:
+                for r in rows: f.write(json.dumps(r)+"\n")
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp,path)
+    except Exception:
+        pass
+
 def handle_command(msg, update_id=None):
+    _uid = update_id if update_id is not None else msg.get("_update_id")
+    # Peek: is it a local command at all? Inner decides; two-phase
+    # only wraps real commands via _command_begin inside.
+    return _handle_command_inner(msg, update_id)
+
+def _handle_command_inner(msg, update_id=None):
     if _is_forwarded(msg): return False  # forwarded /status is content, not a command (1.7.0)
     raw=(msg.get("text") or "").strip()
     if raw in BUTTON_CMDS:
@@ -2153,8 +2305,15 @@ def handle_command(msg, update_id=None):
         bot_user=os.environ.get("BOT_USERNAME","").lstrip("@")
         if m.group(2) and bot_user and m.group(2).lower()!=bot_user.lower(): return False
         text="/"+m.group(1)
-    if _command_seen(update_id if update_id is not None else msg.get("_update_id")):
+    _uid = update_id if update_id is not None else msg.get("_update_id")
+    if _command_begin(_uid):
         return True
+    try:
+        return _execute_command(msg, text)
+    finally:
+        _command_done(_uid)
+
+def _execute_command(msg, text):
     chat=msg["chat"]["id"]
     if text=="/tokens":
         request_tokens_reply(chat); return True
@@ -2749,6 +2908,10 @@ def drain_cf_queue():
         try:
             mid = it.get("message_id")
             if it.get("callback_data") or str(it.get("reply_for") or "").startswith("cb-"):
+                if str(it.get("user_id")) != str(ALLOWED) or str(it.get("chat_id")) != str(ALLOWED):
+                    if _dead_letter(it, "callback drain allowlist refused"):
+                        ack_ids.append(it["id"])
+                    continue
                 # Sleep callback row: preserve exact reply_for/context.
                 try:
                     _ctx = json.loads(it.get("context") or "null")
@@ -2882,7 +3045,7 @@ def tinyasr_watcher():
     inside the listener child, so a listener restart also revives STT."""
     here = os.path.dirname(os.path.abspath(__file__))
     script = None
-    for name in ("transcribe_tinyasr.py", "transcribe-tinyasr.py"):
+    for name in ("transcribe-tinyasr.py", "transcribe_tinyasr.py"):
         cand = os.path.join(here, name)
         if os.path.exists(cand):
             script = cand; break
@@ -2908,15 +3071,16 @@ def stt_shadow(audio_path, tiny_text, tiny_s, message_id):
     """Shadow accuracy log (1.6.0): after TinyASR wins, run Cloudflare
     in a daemon thread (never blocks enqueue/reply) and append timing +
     pseudo-WER/CER vs TinyASR to state/stt-shadow.jsonl (mode 600).
-    Disable with BRIDGE_STT_SHADOW=0."""
-    if os.environ.get("BRIDGE_STT_SHADOW", "1") == "0":
+    Opt-in only (1.9.24): BRIDGE_STT_SHADOW=1. No transcript text
+    is stored, only lengths/ratios; log rotates at 1MB."""
+    if os.environ.get("BRIDGE_STT_SHADOW", "0") != "1":
         return
     def run():
         try:
             import difflib
             here = os.path.dirname(os.path.abspath(__file__))
             cf = None
-            for name in ("transcribe_cf.py", "transcribe-cf.py"):
+            for name in ("transcribe-cf.py", "transcribe_cf.py"):
                 cand = os.path.join(here, name)
                 if os.path.exists(cand):
                     cf = cand; break
@@ -2938,11 +3102,14 @@ def stt_shadow(audio_path, tiny_text, tiny_s, message_id):
                 rec["char_diff_ratio"] = round(
                     1 - difflib.SequenceMatcher(None, tiny_text, cf_text).ratio(), 4)
                 rec["exact"] = tiny_text == cf_text
-                rec["tiny_text"] = tiny_text
-                rec["cf_text"] = cf_text
-            state_dir = os.path.join(here, "state")
+            state_dir = _state_dir()
             os.makedirs(state_dir, exist_ok=True)
             path = os.path.join(state_dir, "stt-shadow.jsonl")
+            try:
+                if os.path.getsize(path) > 1024*1024:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -3071,10 +3238,10 @@ def main():
     except OSError:
         log("another listener instance is running; exiting")
         return 0
-    # Auto-reap the typing refresher child when it exits; without this
-    # each exited refresher stays a zombie under the listener. The
-    # supervisor is a separate process and still wait()s normally.
-    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    # SIGCHLD stays default (1.9.24): SIG_IGN made every
+    # subprocess.run in this process report returncode=0, hiding
+    # STT/watcher failures. Detached children are reaped explicitly
+    # by _reap_detached() instead.
     # Typing watcher thread: refreshes the indicator itself and revives
     # the standalone typing_refresher.py backup; resumes from
     # TYPING_PATH immediately after any restart.
@@ -3119,21 +3286,33 @@ def main():
             except Exception:
                 pass
             backoff = 2
-            for upd in resp.get("result") or []:
+            _updates = resp.get("result") or []
+            def _prio(u):
+                m = u.get("message") or {}
+                t = (m.get("text") or "").strip()
+                if "callback_query" in u or t.startswith(("/cancel", "/ping", "/status", "/tokens")) or t in BUTTON_CMDS:
+                    return 0
+                if "message_reaction" in u:
+                    return 1
+                return 2
+            _updates = sorted(_updates, key=_prio)
+            for upd in _updates:
                 if "message_reaction" in upd:
                     try:
                         with HANDLE_LOCK:
                             handle_reaction(upd["message_reaction"], None, upd.get("update_id"))
                     except Exception as e:
                         log(f"handle_reaction error (update {upd.get('update_id')}): {e}")
-                        _dead_letter(upd.get("message_reaction") or upd, e)
+                        if not _dead_letter(upd.get("message_reaction") or upd, e):
+                            break  # not preserved: offset stays
                 elif "callback_query" in upd:
                     try:
                         with HANDLE_LOCK:
                             handle_callback(upd["callback_query"], None, upd.get("update_id"))
                     except Exception as e:
                         log(f"handle_callback error (update {upd.get('update_id')}): {e}")
-                        _dead_letter(upd.get("callback_query") or upd, e)
+                        if not _dead_letter(upd.get("callback_query") or upd, e):
+                            break
                 elif "message" in upd:
                     try:
                         with HANDLE_LOCK:
@@ -3146,7 +3325,8 @@ def main():
                         if fails[upd["update_id"]] < 3:
                             break  # retry same update; offset not advanced
                         log(f"update {upd.get('update_id')} poison after 3 attempts; skipping")
-                        _dead_letter(upd.get("message") or upd, e)
+                        if not _dead_letter(upd.get("message") or upd, e):
+                            break
                 offset = max(offset, upd["update_id"] + 1)
                 save_offset(offset)
         except urllib.error.HTTPError as e:

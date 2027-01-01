@@ -44,9 +44,12 @@
 ```text
 ~/workspace/telegram-bridge/
   config.env
-  listener.py
-  send.py
-  hook-check.sh
+  scripts/
+    listener.py
+    send-telegram.py
+    hook-check.sh
+    typing_refresher.py
+    transcribe-tinyasr.py
   state/
     queue.jsonl
     telegram-timing.jsonl

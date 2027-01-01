@@ -256,23 +256,32 @@ OUTCOMES.append(http(404)); rc, out = send_text(11)
 check("404 failed counts toward cap",
       out["state"] == "failed" and latest(11)["error_code"] == 404)
 
-for code in (401, 403):
-    reset()
-    OUTCOMES.append(http(code)); rc, out = send_text(12)
-    rec = latest(12)
-    check(f"{code} held_access cooldown, no cap count",
-          out["state"] == "held_access"
-          and rec["next_retry"] == T0 + 30
-          and S._failed_count(attempts(12)) == 0, str(rec))
-    rc, out = send_text(12)
-    check(f"{code} before cooldown 0 dispatch ok:false",
-          rc == 1 and out["ok"] is False
-          and methods("sendMessage") == 1)
-    CLOCK[0] = T0 + 30
-    OUTCOMES.append(ok(901)); rc, out = send_text(12)
-    check(f"{code} access restored: exactly 1 retry, sent",
-          rc == 0 and out["ok"] is True
-          and methods("sendMessage") == 2)
+# 401 Unauthorized is permanent (invalid token): terminal, no wake loop.
+reset()
+OUTCOMES.append(http(401)); rc, out = send_text(12)
+check("401 failed-terminal, no retry",
+      out["state"] == "failed-terminal"
+      and latest(12)["next_retry"] is None, str(out))
+rc, out = send_text(12)
+check("401 terminal: 0 further dispatch",
+      rc == 1 and out["ok"] is False and methods("sendMessage") == 1)
+# 403 generic/credential is transient: held_access escalating cooldown.
+reset()
+OUTCOMES.append(http(403)); rc, out = send_text(12)
+rec = latest(12)
+check("403 held_access cooldown, no cap count",
+      out["state"] == "held_access"
+      and rec["next_retry"] == T0 + 30
+      and S._failed_count(attempts(12)) == 0, str(rec))
+rc, out = send_text(12)
+check("403 before cooldown 0 dispatch ok:false",
+      rc == 1 and out["ok"] is False
+      and methods("sendMessage") == 1)
+CLOCK[0] = T0 + 30
+OUTCOMES.append(ok(901)); rc, out = send_text(12)
+check("403 access restored: exactly 1 retry, sent",
+      rc == 0 and out["ok"] is True
+      and methods("sendMessage") == 2)
 
 reset()
 OUTCOMES.append(http(429, retry_after=17)); rc, out = send_text(13)

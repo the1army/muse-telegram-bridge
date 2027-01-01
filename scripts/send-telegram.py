@@ -437,6 +437,23 @@ def _execute_tg_request(req, method, timeout):
             pass
 
 DELETE_BACKOFF = (5, 15, 60, 300)
+DELETE_MAX_ATTEMPTS = 10
+DELETE_TTL_SECONDS = 86400
+
+def _delete_not_found(out):
+    desc = str(out.get("description") or "").strip().lower()
+    return out.get("error_code") == 400 and \
+        desc.endswith("message to delete not found")
+
+def _delete_permanent(out):
+    desc = str(out.get("description") or "").strip().lower()
+    code = out.get("error_code")
+    return (code == 400 and (desc.endswith("message can't be deleted")
+            or desc.endswith("chat not found")
+            or desc.endswith("message_id_invalid"))) or (
+            code == 403 and ("bot was blocked" in desc
+            or "bot can't initiate" in desc
+            or "user is deactivated" in desc))
 
 def _delete_pending_path():
     return os.path.join(_state_dir(), "delete-pending.json")
@@ -522,8 +539,7 @@ def _delete_message_tracked(chat_id, message_id, for_id=None,
                                   True, "delete response not an object")
     except Exception as e:
         out = _exception_dict(e)
-    desc = str(out.get("description") or "").lower()
-    if out.get("ok") or "not found" in desc:
+    if out.get("ok") or _delete_not_found(out):
         def _clear(entries):
             kept = [r for r in entries
                     if _delete_key(r.get("chat_id"),
@@ -535,6 +551,21 @@ def _delete_message_tracked(chat_id, message_id, for_id=None,
         result = dict(out)
         result["ok"] = True
         result["delete_pending"] = False
+        return result
+    prior_attempts = int((existing[0] if existing else {}).get("attempts") or 0)
+    created_ts = float((existing[0] if existing else {}).get("created_ts") or now)
+    if _delete_permanent(out) or prior_attempts + 1 >= DELETE_MAX_ATTEMPTS \
+            or now - created_ts >= DELETE_TTL_SECONDS:
+        def _drop(entries):
+            kept = [r for r in entries
+                    if _delete_key(r.get("chat_id"),
+                                   r.get("message_id")) != key]
+            return (kept if len(kept) != len(entries) else None), True
+        _delete_pending_locked(_drop)
+        result = dict(out)
+        result["ok"] = False
+        result["delete_pending"] = False
+        result["delete_terminal"] = True
         return result
     retry_after = _retry_after_of(out)
     def _upsert(entries):
@@ -694,7 +725,7 @@ class _GeminiError(RuntimeError):
         return self.code == 429
     @property
     def is_bad_key(self):
-        return self.code in (400, 401, 403)
+        return self.code in (401, 403)
 
 def _state_dir():
     """Canonical bridge state directory (1.9.19, P2-6): queue, claimed
@@ -1025,6 +1056,13 @@ def _replied_done(path):
                     through = max(through, int(rec.get("through") or 0))
                 except (TypeError, ValueError):
                     pass
+            elif key == "__compacted_ranges__":
+                try:
+                    for lo, hi in rec.get("ranges") or []:
+                        for i in range(int(lo), int(hi) + 1):
+                            done.add(str(i))
+                except Exception:
+                    pass
             elif rec.get("for") is not None:
                 done.add(key)
     return done, through
@@ -1033,15 +1071,31 @@ def _is_done(for_id,done,through):
     key=str(for_id); base=key[:-5] if key.endswith("-file") else key
     return key in done or (base.isdigit() and int(base)<=through)
 def _attempts_path(replied_path):
-    return os.path.join(os.path.dirname(os.path.abspath(replied_path)), "send-attempts.jsonl")
+    # One state dir for every reader/writer (1.9.24): BRIDGE_STATE_DIR
+    # or the queue dir, exactly like listener._state_dir and the hook.
+    # The replied dir is only the fallback when neither is configured,
+    # so split QUEUE_PATH/REPLIED_PATH layouts cannot diverge.
+    state = os.environ.get("BRIDGE_STATE_DIR")
+    if not state and os.environ.get("QUEUE_PATH"):
+        state = os.path.dirname(os.path.abspath(os.environ["QUEUE_PATH"]))
+    if not state:
+        state = os.path.dirname(os.path.abspath(replied_path))
+    return os.path.join(state, "send-attempts.jsonl")
 
 def _read_attempts(replied_path, for_id):
     rows = []
-    try:
-        fh = open(_attempts_path(replied_path))
-    except OSError:
-        return rows
-    with fh:
+    paths = [_attempts_path(replied_path)]
+    legacy = os.path.join(os.path.dirname(os.path.abspath(replied_path)),
+                          "send-attempts.jsonl")
+    if os.path.abspath(legacy) != os.path.abspath(paths[0]):
+        paths.insert(0, legacy)
+    seen = set()
+    for path in paths:
+      try:
+        fh = open(path)
+      except OSError:
+        continue
+      with fh:
         for line in fh:
             if not line.strip():
                 continue
@@ -1055,7 +1109,8 @@ def _read_attempts(replied_path, for_id):
 
 ATTEMPT_DEADLINE_SECONDS = 180
 ACCESS_COOLDOWN_SECONDS = 30
-RETRYABLE_BACKOFF = (5, 15, 60, 300)
+ACCESS_BACKOFF = (30, 60, 120, 300, 900, 3600)
+RETRYABLE_BACKOFF = (5, 15, 60, 300, 900, 3600)
 FAILED_CAP = 3
 
 def _record_attempt(replied_path, for_id, state, attempt_id=None,
@@ -1141,11 +1196,24 @@ def _classify_final_outcome(out, attempts, now=None):
     transport = out.get("_transport") or {}
     kind = transport.get("kind")
     phase = transport.get("phase") or "response"
+    desc = str(out.get("description") or "").lower()
+    permanent = (code == 401 or "bot was blocked by the user" in desc
+                 or "bot can't initiate conversation" in desc
+                 or "user is deactivated" in desc)
+    if permanent:
+        # Definitive, non-transient rejection: retrying can never
+        # succeed and must not wake the model forever (1.9.24).
+        return {"state": "failed-terminal", "phase": phase,
+                "error_code": code, "retry_after": None,
+                "next_retry": None, "error_kind": kind or "http"}
     if kind == "credential" or code in (401, 403):
+        prior = sum(1 for r in attempts
+                    if r.get("state") == "held_access")
+        wait = ACCESS_BACKOFF[min(prior, len(ACCESS_BACKOFF) - 1)]
         return {"state": "held_access", "phase": phase,
                 "error_code": code if code is not None else 403,
-                "retry_after": ACCESS_COOLDOWN_SECONDS,
-                "next_retry": now + ACCESS_COOLDOWN_SECONDS,
+                "retry_after": wait,
+                "next_retry": now + wait,
                 "error_kind": kind or "http"}
     if code == 429:
         ra = _retry_after_of(out)
@@ -1613,7 +1681,7 @@ def _gemini_wav(text, conn, style_extra=None):
                 _body = ""
             _gemini_mark_exhausted(conn, "quota",
                                    cooldown=_gemini_429_cooldown(_body))
-        elif e.code in (400, 401, 403):
+        elif e.code in (401, 403):
             _gemini_mark_exhausted(conn, "bad_key")
         raise _GeminiError(conn, e.code)
     parts = data["candidates"][0]["content"]["parts"]
@@ -2556,6 +2624,15 @@ def main():
         ext = os.path.splitext(file_name)[1].lower()
         file_method, file_field = MEDIA_METHODS.get(
             ext, ("sendDocument", "document"))
+        if file_method == "sendPhoto":
+            # Telegram sendPhoto cap is 10MB and it rejects non-image
+            # bytes; downgrade to document pre-reserve instead of
+            # burning a failed attempt (1.9.24).
+            _magic_ok = (file_payload[:3] == b"\xff\xd8\xff"
+                         or file_payload[:8] == b"\x89PNG\r\n\x1a\n"
+                         or file_payload[:4] == b"RIFF")
+            if size > 10 * 1024 * 1024 or not _magic_ok:
+                file_method, file_field = "sendDocument", "document"
         file_ctype = ("audio/ogg" if ext in (".ogg", ".oga", ".opus")
                       else mimetypes.guess_type(file_name)[0]
                       or "application/octet-stream")
@@ -2576,7 +2653,7 @@ def main():
             kind = "voice"
         if force_text:
             kind = "text"
-        if kind == "voice" or (force_text and _reply_wants_voice(for_id)):
+        if kind == "voice":  # --force-text never synthesises (1.9.24)
             verr = _voice_length_error(text)
             if verr and verr[0] in ("voice_too_long", "voice_unspeakable"):
                 # 1.9.6: long answer to a voice message: short spoken

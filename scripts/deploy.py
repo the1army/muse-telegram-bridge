@@ -138,6 +138,8 @@ def main():
               f"/accounts/{ACCOUNT}/workers/scripts/{WORKER}/subdomain",
               json.dumps({"enabled": True}).encode())
     print("workers.dev subdomain:", sub.get("success"))
+    if not sub.get("success"):
+        sys.exit(f"DEPLOY FAILED subdomain: {sub.get('errors')}")
     # Sleep-watchdog cron (every minute): while Muse is awake she polls
     # Telegram directly with the webhook OFF and sends heartbeats; if the
     # heartbeat stops, the Worker re-arms the webhook so the next message
@@ -146,6 +148,8 @@ def main():
               f"/accounts/{ACCOUNT}/workers/scripts/{WORKER}/schedules",
               json.dumps([{"cron": "* * * * *"}]).encode())
     print("cron schedules:", sch.get("success"), sch.get("errors") or "")
+    if not sch.get("success"):
+        sys.exit(f"DEPLOY FAILED cron: {sch.get('errors')}")
     # Post-deploy verification: every secret that existed before must
     # still exist as secret_text, and the plain vars must be present.
     after = {b.get("name"): b.get("type") for b in current_bindings()}

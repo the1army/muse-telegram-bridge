@@ -44,10 +44,14 @@ def main():
     out = req("PUT", f"/accounts/{ACCOUNT}/workers/scripts/{SCRIPT}", data=body,
               headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
     print("deploy:", out.get("success"), out.get("errors"))
+    if not out.get("success"):
+        raise SystemExit(f"STT DEPLOY FAILED: {out.get('errors')}")
     out = req("POST", f"/accounts/{ACCOUNT}/workers/scripts/{SCRIPT}/subdomain",
               data=json.dumps({"enabled": True}).encode(),
               headers={"Content-Type": "application/json"})
     print("subdomain:", out.get("success"), out.get("errors"))
+    if not out.get("success"):
+        raise SystemExit(f"STT DEPLOY FAILED subdomain: {out.get('errors')}")
     print(f"url: https://{SCRIPT}.<your-subdomain>.workers.dev")
 
 

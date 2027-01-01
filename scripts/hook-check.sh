@@ -45,6 +45,9 @@ try:
         if line.strip():
             r=_loads(line); k=str(r.get('for'))
             if k=='__compacted_through__': through=max(through,int(r.get('through') or 0))
+            elif k=='__compacted_ranges__':
+                for lo,hi in r.get('ranges') or []:
+                    for i in range(int(lo),int(hi)+1): replied.add(str(i))
             else: replied.add(k)
 except Exception: pass
 last={}; failed_counts={}
@@ -63,20 +66,17 @@ def _eff(rec):
     except Exception: deadline=0
     if time.time()<deadline: return 'sending'
     return 'reserved_expired' if rec.get('phase')=='reserved' else 'ambiguous_held'
-def _gate_open(k):
-    # Gate-open (not counted unanswered, next batch may claim):
-    # fresh sending, ambiguous_held (incl. legacy ambiguous and
-    # expired dispatching), failed-terminal, sent/cancelled and
-    # definitive resolution (confirmed-sent/abandon). NOT terminal:
-    # held_access/rate_limited/failed_retryable/failed<3,
-    # resolved_not_sent and expired reserved still owe a retry, so
-    # they keep the single-claim gate closed and count here.
+def _not_unanswered(k):
+    # 1.9.24 one definition with listener._terminal_attempt_ids:
+    # ambiguous_held/sent/failed-terminal/cancelled/failed-at-cap/
+    # definitive resolution do not count and never wake the model.
+    # Fresh sending DOES count: sleeping mid-send must re-wake.
     rec=last.get(k); eff=_eff(rec)
-    if eff in ('sending','ambiguous_held','failed-terminal','sent','cancelled'): return True
+    if eff in ('ambiguous_held','failed-terminal','sent','cancelled'): return True
     if eff=='failed' and failed_counts.get(k,0)>=3: return True
     if rec and rec.get('resolution') in ('confirmed-sent','abandon'): return True
     return False
-terminal={k for k in last if _gate_open(k)}
+terminal={k for k in last if _not_unanswered(k)}
 count=0; best=0
 for path in glob.glob(os.path.join(os.path.dirname(q),'claimed-*.jsonl')):
     items=[]
@@ -190,6 +190,10 @@ try:
             r = _loads(line); k = str(r.get('for'))
             if k == '__compacted_through__':
                 through = max(through, int(r.get('through') or 0))
+            elif k == '__compacted_ranges__':
+                for lo, hi in r.get('ranges') or []:
+                    for i in range(int(lo), int(hi) + 1):
+                        replied[str(i)] = 0
             else:
                 replied[k] = float(r.get('ts') or 0)
 except Exception:
@@ -287,7 +291,9 @@ if [[ -s "$LOCAL_Q" ]] && single_claim_gate_closed; then
   silent "telegram single-claim gate: unanswered claimed batch in flight" '{}'
   exit 0
 fi
+_quiet_start=$(date +%s)
 for _try in $(seq 1 155); do
+  if [[ $(( $(date +%s) - _quiet_start )) -ge 30 ]]; then break; fi
   [[ -s "$LOCAL_Q" ]] || break
   WAIT="$(LOCAL_Q="$LOCAL_Q" python3 -c "
 import glob, json, os, time

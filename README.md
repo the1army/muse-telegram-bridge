@@ -191,8 +191,10 @@ Muse Mail، دستیار را بیدار می‌کند.
 ## قبل از نصب نیمه‌کاره: قدم صفر
 
 اگر نصبی از قبل هست، موجودی آن با این سند مقایسه می‌شود؛
-شنونده pollکننده صف کلودفلر با وب‌هوک روشن، مسیر اضافه ارسال روی
-ورکر و سقف تایپینگ ۱۲۰ ثانیه انحراف‌اند و باید اصلاح شوند. توکن
+هم‌زمانی پایدار polling تلگرام و وب‌هوک روشن، مسیر اضافه ارسال روی
+ورکر و سقف تایپینگ غیر از ۹۰۰ ثانیه (۱۵ دقیقه) انحراف‌اند و باید
+اصلاح شوند؛ تخلیه صف ابری و پس‌گرفتن وب‌هوک در گذار خواب/بیداری
+بخشی از طراحی فعلی است، نه انحراف. توکن
 ربات در Secure Vault با اتصال سفارشی API و هاست `api.telegram.org`
 و فقط از مسیر اتصال امن همان محیط مصرف می‌شود.
 
@@ -365,7 +367,7 @@ curl https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/health
 # بدون راز فقط: {"ok":true}
 curl -H "Authorization: Bearer <QUEUE_SECRET>" \
   https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/health
-# سلامت کامل: {"ok":true,"version":"1.9.23","pending":0,"awake":true,"last_poll_age_secs":5,"cron":{...},"config":{"bot_token":true,"gmail_password":true,...}}
+# سلامت کامل: {"ok":true,"version":"1.9.24","pending":0,"awake":true,"last_poll_age_secs":5,"cron":{...},"config":{"bot_token":true,"gmail_password":true,...}}
 
 curl -X POST -H "Authorization: Bearer <QUEUE_SECRET>" \
   "https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/test-wake?force=1"
@@ -470,6 +472,8 @@ python3 ~/workspace/telegram-bridge/scripts/send-telegram.py text <chat_id> --fo
 | `POST /cancel-ack` | تأیید اعمال لغو خواب روی کار محلی | `QUEUE_SECRET` |
 | `POST /cancel-tombstone` | ثبت سنگ‌قبر لغو `cancel_before_message_id` | `QUEUE_SECRET` |
 | `POST /usage-cache` | ذخیره اسنپ‌شات مصرف توکن برای پاسخ خواب | `QUEUE_SECRET` |
+| `GET /reactions` | خواندن ری‌اکشن‌های خواب ذخیره‌شده | `QUEUE_SECRET` |
+| `POST /reactions/ack` | تأیید تخلیه ری‌اکشن‌های خواب | `QUEUE_SECRET` |
 | `POST /transcribe` (ورکر STT جدا) | تبدیل ویس به متن | راز مشترک STT |
 
 ## امنیت
@@ -654,7 +658,7 @@ python3 -m venv .venv-stt
 
 ## انتشار و به‌روزرسانی
 
-نسخه فعلی **1.9.23** است (فایل `VERSION`). توضیحات هر نسخه در صفحه
+نسخه فعلی **1.9.24** است (فایل `VERSION`). توضیحات هر نسخه در صفحه
 [Releases گیت‌هاب](https://github.com/the1army/muse-telegram-bridge/releases)
 و تاریخچه کامل در [CHANGELOG.md](CHANGELOG.md) است؛ صفحه اصلی ریپو
 فهرست نسخه‌ها را نگه نمی‌دارد. هر انتشار و هر پخش روی نصب دیگر فقط

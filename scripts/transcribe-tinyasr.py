@@ -35,12 +35,24 @@ import fcntl
 import json
 import os
 import socket
+import threading
 import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-STATE = os.environ.get("BRIDGE_STATE_DIR", os.path.join(HERE, "state"))
+def _default_state():
+    # $BRIDGE_DIR/state (1.9.24), never scripts/state: explicit
+    # BRIDGE_STATE_DIR, else the queue dir, else ../state when this
+    # file lives in scripts/, else ./state beside it.
+    if os.environ.get("BRIDGE_STATE_DIR"):
+        return os.environ["BRIDGE_STATE_DIR"]
+    if os.environ.get("QUEUE_PATH"):
+        return os.path.dirname(os.path.abspath(os.environ["QUEUE_PATH"]))
+    if os.path.basename(HERE) == "scripts":
+        return os.path.join(os.path.dirname(HERE), "state")
+    return os.path.join(HERE, "state")
+STATE = _default_state()
 SOCK = os.environ.get("BRIDGE_TINYASR_SOCK", os.path.join(STATE, "tinyasr.sock"))
 MODEL_NAME = os.environ.get("BRIDGE_TINYASR_MODEL", "en-fa")
 
@@ -75,10 +87,11 @@ def serve() -> int:
     os.chmod(SOCK, 0o600)
     srv.listen(8)
     print(f"[tinyasr] serving on {SOCK}", flush=True)
-    while True:
-        conn, _ = srv.accept()
+    model_lock = threading.Lock()
+    def handle(conn):
         with conn:
             try:
+                conn.settimeout(90)
                 data = b""
                 while not data.endswith(b"\n"):
                     chunk = conn.recv(65536)
@@ -89,23 +102,26 @@ def serve() -> int:
                 if req.get("ping"):
                     conn.sendall(b'{"ok":true,"model":"' +
                                  MODEL_NAME.encode() + b'"}\n')
-                    continue
+                    return
                 path = req["path"]
                 t1 = time.time()
-                result = model.transcribe(path, language=req.get("language", "fa"))
+                with model_lock:
+                    result = model.transcribe(path, language=req.get("language", "fa"))
                 text = (getattr(result, "text", "") or "").strip()
                 conn.sendall((json.dumps(
                     {"ok": bool(text), "text": text, "model": MODEL_NAME,
                      "elapsed": round(time.time() - t1, 3)},
                     ensure_ascii=False) + "\n").encode())
-            except Exception as e:  # never die on one bad request
+            except Exception as e:
                 try:
                     conn.sendall((json.dumps(
                         {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]},
                         ensure_ascii=False) + "\n").encode())
                 except Exception:
                     pass
-
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
 def _request(payload: dict, timeout: float) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
