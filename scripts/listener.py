@@ -86,6 +86,66 @@ def _timing_record(stage, ids, retry=0, ts=None):
         pass
 
 
+# --- 1.9.25: self-load config.env before any env read ---
+# Root cause of the 2027-01-01 outage: send-telegram.py self-loaded
+# config.env since 1.9.14, but listener.py/typing_refresher.py still
+# depended on whoever spawned them having sourced it. A watchdog spawn
+# with a bare environment died instantly ("ALLOWED_USER_ID env var is
+# required", 84 times in the live log), heartbeat went stale, the
+# webhook armed, and the owner's message sat in the cloud queue with
+# typing/status held. Every long-lived piece now loads the install's
+# own config.env itself (beside the file, one level up for the repo
+# scripts/ layout, or $BRIDGE_DIR/config.env). Real environment values
+# always win; nothing is printed; a missing config still fails closed
+# on the allowlist check below, never open.
+def _load_bridge_config():
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = []
+    bd = os.environ.get("BRIDGE_DIR", "").strip()
+    if bd:
+        cands.append(os.path.join(os.path.expanduser(bd), "config.env"))
+    cands += [os.path.join(here, "config.env"),
+              os.path.join(here, "..", "config.env")]
+    seen = set()
+    for cand in cands:
+        cand = os.path.normpath(cand)
+        if cand in seen or not os.path.isfile(cand):
+            continue
+        seen.add(cand)
+        try:
+            lines = open(cand, encoding="utf-8", errors="replace").readlines()
+        except Exception:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                continue
+            if key in os.environ:
+                continue
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                val = val[1:-1]
+            def _exp(m):
+                name = m.group(1) or m.group(2)
+                return os.environ.get(name, m.group(0))
+            val = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                         _exp, val)
+            os.environ[key] = os.path.expanduser(val)
+        break
+
+try:
+    _load_bridge_config()
+except Exception:
+    pass
+
 # Token never appears here: it lives in Muse Secure Vault as a custom API
 # connection (host api.telegram.org, path template /bot{}) and the egress
 # proxy swaps the surrogate segment for the real token. TELEGRAM_CRED is

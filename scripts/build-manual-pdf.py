@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Build telegram-bridge-setup-manual.pdf from this source (1.9.24:
+"""Build telegram-bridge-setup-manual.pdf from this source  (1.9.25:
 source lives in the repo so the PDF is reproducible). Version is read
 from ../VERSION; health example and cover always match it.
 Requires reportlab, arabic-reshaper, python-bidi and Noto Naskh fonts.

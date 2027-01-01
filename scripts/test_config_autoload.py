@@ -242,11 +242,56 @@ def main():
               "timing_ids_in_this_email: none" in worker
               and "stage_data_source: local_hook_payload" in worker
               and "timing-first-action <chat_id>" not in worker)
-        check("worker version 1.9.24",
-              'BRIDGE_VERSION = "1.9.24"' in worker)
-        check("VERSION 1.9.24",
+        check("worker version 1.9.25",
+              'BRIDGE_VERSION = "1.9.25"' in worker)
+        check("VERSION 1.9.25",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.24")
+              == "1.9.25")
+
+        # 6: 1.9.25 listener + typing_refresher self-load config.env.
+        # Regression: watchdog spawn with bare env died instantly with
+        # "ALLOWED_USER_ID env var is required" (84x in live log),
+        # heartbeat stale, webhook armed, message stuck in cloud queue.
+        for name in ("listener.py", "typing_refresher.py",
+                     "bridge_timing.py", "bridge_locks.py"):
+            shutil.copy(os.path.join(ROOT, "scripts", name),
+                        os.path.join(scripts, name))
+        with open(os.path.join(tmp, "config.env"), "a") as f:
+            f.write('export STATE_PATH="$BRIDGE_DIR/state/listener-state.json"\n'
+                    'export TELEGRAM_CRED=custom.nonexistent-test\n'
+                    'export BRIDGE_URL="https://127.0.0.1:9"\n')
+        import signal as _signal
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(scripts, "listener.py")],
+            env=empty_env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        time.sleep(4)
+        alive = proc.poll() is None
+        try:
+            os.killpg(proc.pid, _signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            out_listener, _ = proc.communicate(timeout=5)
+        except Exception:
+            try:
+                os.killpg(proc.pid, _signal.SIGKILL)
+            except Exception:
+                pass
+            out_listener, _ = proc.communicate()
+        check("empty-env listener stays up (config self-loaded)", alive,
+              f"out={out_listener[:300]!r}")
+        check("empty-env listener no ALLOWED_USER_ID error",
+              "ALLOWED_USER_ID env var is required" not in out_listener)
+        check("empty-env listener supervisor lock in config state dir",
+              os.path.exists(os.path.join(
+                  state, "listener-state.json.supervisor.lock")))
+        # typing_refresher with empty env + no typing file exits clean
+        r, dt = run(os.path.join(scripts, "typing_refresher.py"), [],
+                    empty_env)
+        check("empty-env typing_refresher clean exit",
+              r.returncode == 0 and dt < 10,
+              f"rc={r.returncode} err={r.stderr[:200]!r}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"RESULT {PASS}/{FAIL}")
