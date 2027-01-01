@@ -198,6 +198,12 @@ def main():
     while True:
         try:
             info = json.load(open(TYPING_PATH))
+            if not isinstance(info, dict):
+                time.sleep(1); continue
+            try:
+                float(info.get("expires") or 0)
+            except Exception:
+                time.sleep(1); continue
         except Exception:
             log("typing file gone (reply sent); refresher exits")
             return 0  # disarmed (reply sent) or never armed: stop typing

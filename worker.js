@@ -196,7 +196,7 @@ let wakeInFlight = false;
 // unanswered_claimed_at, claimed wake expires CLAIMED_TTL after the
 // last report, and cron wake retries back off 1,2,4,8,15 min with a
 // rolling cap of 6 wake emails/hour. Reset on zero work / cancel.
-const BRIDGE_VERSION = "1.9.25";  // bump with VERSION on every release
+const BRIDGE_VERSION = "1.9.26";  // bump with VERSION on every release
 const CLAIMED_TTL = 6 * 3600;
 const WAKE_BACKOFF = [60, 120, 240, 480, 900];
 const WAKE_MAX_PER_HOUR = 6;
@@ -391,6 +391,11 @@ async function cleanupOldQueue(env) {
     await env.DB.prepare(
       "DELETE FROM queue WHERE done=1 AND ((acked_at IS NOT NULL AND acked_at < ?) OR (acked_at IS NULL AND ts < ?))"
     ).bind(now - CLEANUP_AFTER, now - CLEANUP_AFTER).run();
+    // Unacked rows older than 30d: scrub payload, keep tombstone row
+    // so dedupe still works without retaining message text forever.
+    await env.DB.prepare(
+      "UPDATE queue SET text=NULL, context=NULL, file_id=NULL, file_name=NULL WHERE done=0 AND ts < ? AND text IS NOT NULL"
+    ).bind(now - CLEANUP_AFTER).run();
     await env.DB.prepare(
       "DELETE FROM meta WHERE k='cancel_requested_at' AND CAST(v AS INTEGER) < ?"
     ).bind(now - CLEANUP_AFTER).run();
@@ -586,13 +591,17 @@ async function deleteStatusTracked(env, chatId, messageId) {
       .bind(chatId, messageId).run().catch(() => {});
     return false;
   }
-  const ra = out && out.parameters && Number(out.parameters.retry_after);
-  const wait = Math.max(DELETE_BACKOFF_W[Math.min(attempts - 1, 3)], ra || 0);
-  await env.DB.prepare(
-    "INSERT INTO delete_pending(chat_id,message_id,attempts,next_retry,created_ts) VALUES(?,?,?,?,?) " +
-    "ON CONFLICT(chat_id,message_id) DO UPDATE SET attempts=excluded.attempts, next_retry=excluded.next_retry")
-    .bind(chatId, messageId, attempts, now + wait, created).run().catch(() => {});
-  return false;
+  let ra = out && out.parameters && Number(out.parameters.retry_after);
+  if (!Number.isFinite(ra) || ra < 0) ra = 0;
+  ra = Math.min(ra, 3600);
+  const wait = Math.max(DELETE_BACKOFF_W[Math.min(attempts - 1, 3)], ra);
+  try {
+    await env.DB.prepare(
+      "INSERT INTO delete_pending(chat_id,message_id,attempts,next_retry,created_ts) VALUES(?,?,?,?,?) " +
+      "ON CONFLICT(chat_id,message_id) DO UPDATE SET attempts=excluded.attempts, next_retry=excluded.next_retry")
+      .bind(chatId, messageId, attempts, now + wait, created).run();
+    return true; // durably tracked; caller may drop its pointer
+  } catch (e) { return false; }
 }
 async function sweepDeletePending(env) {
   const now = Math.floor(Date.now() / 1000);
@@ -772,8 +781,8 @@ async function handleLocalCommand(env, msg, cmd) {
         "SELECT id,status_message_id FROM queue WHERE done=1 AND chat_id=? AND message_id IS NOT NULL AND message_id < ? AND status_message_id IS NOT NULL")
         .bind(msg.chat.id, tombstone).all();
       for (const r of dead.results || []) {
-        await deleteStatusTracked(env, msg.chat.id, r.status_message_id);
-        await env.DB.prepare("UPDATE queue SET status_message_id=NULL WHERE id=?").bind(r.id).run();
+        if (await deleteStatusTracked(env, msg.chat.id, r.status_message_id))
+          await env.DB.prepare("UPDATE queue SET status_message_id=NULL WHERE id=?").bind(r.id).run();
       }
     } catch (e) {}
     await resetWakeBackoff(env);
@@ -864,7 +873,7 @@ async function pendingReactions(env) {
       await setMeta(env, "pending_reactions", "[]");
     }
     const { results } = await env.DB.prepare(
-      "SELECT payload FROM pending_reactions ORDER BY ts LIMIT 20").all();
+      "SELECT payload FROM pending_reactions ORDER BY ts LIMIT 100").all();
     return (results || []).map((r) => {
       try { return JSON.parse(r.payload); } catch (e) { return null; }
     }).filter(Boolean);
@@ -895,7 +904,7 @@ async function storeReaction(env, upd) {
     "INSERT OR IGNORE INTO pending_reactions(reply_for,payload,ts) VALUES(?,?,?)")
     .bind(item.reply_for, JSON.stringify(item), item.ts).run();
   await env.DB.prepare(
-    "DELETE FROM pending_reactions WHERE reply_for NOT IN (SELECT reply_for FROM pending_reactions ORDER BY ts DESC LIMIT 20)").run();
+    "DELETE FROM pending_reactions WHERE reply_for NOT IN (SELECT reply_for FROM pending_reactions ORDER BY ts DESC LIMIT 100)").run();
   return (res.meta && res.meta.changes) ? "stored" : "duplicate";
 }
 
@@ -944,7 +953,12 @@ async function watchdogStatus(env) {
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
-    await ensureSchema(env);
+    // Schema bootstrap only for authenticated traffic (queue secret or
+    // Telegram webhook secret): unauthenticated requests must not burn
+    // D1 quota or create tables (Sama P1-13).
+    const authed = (await hasValidQueueSecret(req, env)) ||
+      (url.pathname === "/webhook" && (await hasValidWebhookSecret(req, env)));
+    if (authed) await ensureSchema(env);
 
     if (url.pathname === "/health") {
       // Public health is minimal: no cron/arm/cancel/tombstone/token
@@ -1211,7 +1225,13 @@ export default {
           if (!seen.meta || !seen.meta.changes)
             return Response.json({ ok: true, ignored: "duplicate-cancel" });
         }
-        return await handleLocalCommand(env, msg, "/cancel");
+        try { return await handleLocalCommand(env, msg, "/cancel"); }
+        catch (e) {
+          if (Number.isInteger(upd.update_id))
+            await env.DB.prepare("DELETE FROM local_commands WHERE update_id=?")
+              .bind(upd.update_id).run().catch(() => {});
+          throw e;
+        }
       }
       const cmd = localCommand(msg, env);
       if (cmd) {
@@ -1269,12 +1289,17 @@ export default {
         if (row && !row.done) {
           if (!callback) await ackReaction(env, upd, msg, await reactionChoice(env, msg, attachment));
           if (!row.status_message_id) {
-            const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-              text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: STATUS_CANCEL }); // inline glass cancel only (1.9.2); no reply keyboard on status (1.8.2)
-            const sid = st && st.result && st.result.message_id;
-            if (sid) await env.DB.prepare(
-              "UPDATE queue SET status_message_id=? WHERE update_id=? AND status_message_id IS NULL")
-              .bind(sid, upd.update_id).run();
+            const claim = await env.DB.prepare(
+              "UPDATE queue SET status_message_id=-1 WHERE update_id=? AND status_message_id IS NULL")
+              .bind(upd.update_id).run();
+            if (claim.meta && claim.meta.changes) {
+              const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
+                text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: STATUS_CANCEL });
+              const sid = st && st.result && st.result.message_id;
+              await env.DB.prepare(
+                "UPDATE queue SET status_message_id=? WHERE update_id=? AND status_message_id=-1")
+                .bind(sid || null, upd.update_id).run();
+            }
           }
           const pc = await env.DB.prepare("SELECT COUNT(*) c FROM queue WHERE done=0").first();
           const eff = await effectiveClaimed(env, Math.floor(Date.now() / 1000));
@@ -1299,24 +1324,29 @@ export default {
       // not stack stale statuses in the chat.
       try {
         const olds = await env.DB.prepare(
-          "SELECT id,status_message_id FROM queue WHERE done=0 AND chat_id=? AND status_message_id IS NOT NULL AND update_id<>?"
+          "SELECT id,status_message_id FROM queue WHERE done=0 AND chat_id=? AND status_message_id IS NOT NULL AND update_id<>? LIMIT 20"
         ).bind(msg.chat.id, upd.update_id).all();
         for (const o of olds.results || []) {
-          await deleteStatusTracked(env, msg.chat.id, o.status_message_id);
-          await env.DB.prepare("UPDATE queue SET status_message_id=NULL WHERE id=?")
-            .bind(o.id).run();
+          if (await deleteStatusTracked(env, msg.chat.id, o.status_message_id))
+            await env.DB.prepare("UPDATE queue SET status_message_id=NULL WHERE id=?")
+              .bind(o.id).run();
         }
       } catch (e) {}
       try {
         // Neutral wording, same as awake mode: this webhook can also fire
         // during a transition while Muse is already awake, so never claim
         // she was asleep.
-        const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
-          text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: STATUS_CANCEL }); // inline glass cancel only (1.9.2); no reply keyboard on status (1.8.2)
-        const sid = st && st.result && st.result.message_id;
-        if (sid) await env.DB.prepare(
-          "UPDATE queue SET status_message_id=? WHERE update_id=?"
-        ).bind(sid, upd.update_id).run();
+        const claim = await env.DB.prepare(
+          "UPDATE queue SET status_message_id=-1 WHERE update_id=? AND status_message_id IS NULL")
+          .bind(upd.update_id).run();
+        if (claim.meta && claim.meta.changes) {
+          const st = await tg(env, "sendMessage", { chat_id: msg.chat.id,
+            text: "⏳ پیامت رسید، دارم جواب می‌دم…", reply_markup: STATUS_CANCEL });
+          const sid = st && st.result && st.result.message_id;
+          await env.DB.prepare(
+            "UPDATE queue SET status_message_id=? WHERE update_id=? AND status_message_id=-1")
+            .bind(sid || null, upd.update_id).run();
+        }
       } catch (e) {}
       // File too big: tell the user right away.
       if (fileSize && fileSize > MAX_FILE) {
@@ -1361,11 +1391,14 @@ export default {
       const items = (results || []).slice(0, limit);
       // Claim lease (1.9.24): a second drain cannot take the same
       // rows for 120s; ack or lease expiry releases them.
-      if (items.length)
-        await env.DB.batch(items.map((it) => env.DB.prepare(
-          "UPDATE queue SET claimed_until=? WHERE id=? AND done=0")
-          .bind(nowQ + 120, it.id)));
-      return Response.json({ ok: true, items,
+      let won = items;
+      if (items.length) {
+        const res = await env.DB.batch(items.map((it) => env.DB.prepare(
+          "UPDATE queue SET claimed_until=? WHERE id=? AND done=0 AND COALESCE(claimed_until,0) <= ?")
+          .bind(nowQ + 120, it.id, nowQ)));
+        won = items.filter((it, i) => res[i] && res[i].meta && res[i].meta.changes);
+      }
+      return Response.json({ ok: true, items: won,
         next_after_id: items.length ? items[items.length - 1].id : afterId,
         has_more: (results || []).length > limit });
     }

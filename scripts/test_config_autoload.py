@@ -242,13 +242,13 @@ def main():
               "timing_ids_in_this_email: none" in worker
               and "stage_data_source: local_hook_payload" in worker
               and "timing-first-action <chat_id>" not in worker)
-        check("worker version 1.9.25",
-              'BRIDGE_VERSION = "1.9.25"' in worker)
-        check("VERSION 1.9.25",
+        check("worker version 1.9.26",
+              'BRIDGE_VERSION = "1.9.26"' in worker)
+        check("VERSION 1.9.26",
               open(os.path.join(ROOT, "VERSION")).read().strip()
-              == "1.9.25")
+              == "1.9.26")
 
-        # 6: 1.9.25 listener + typing_refresher self-load config.env.
+        # 6: 1.9.26 listener + typing_refresher self-load config.env.
         # Regression: watchdog spawn with bare env died instantly with
         # "ALLOWED_USER_ID env var is required" (84x in live log),
         # heartbeat stale, webhook armed, message stuck in cloud queue.

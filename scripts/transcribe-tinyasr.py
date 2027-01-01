@@ -93,7 +93,10 @@ def serve() -> int:
             try:
                 conn.settimeout(90)
                 data = b""
+                deadline = time.time() + 10
                 while not data.endswith(b"\n"):
+                    if len(data) > 65536 or time.time() > deadline:
+                        return
                     chunk = conn.recv(65536)
                     if not chunk:
                         break
@@ -104,6 +107,10 @@ def serve() -> int:
                                  MODEL_NAME.encode() + b'"}\n')
                     return
                 path = req["path"]
+                if not isinstance(path, str) or not os.path.isfile(path) \
+                        or os.path.getsize(path) > 25 * 1024 * 1024:
+                    conn.sendall(b'{"ok":false,"error":"bad audio file"}\n')
+                    return
                 t1 = time.time()
                 with model_lock:
                     result = model.transcribe(path, language=req.get("language", "fa"))

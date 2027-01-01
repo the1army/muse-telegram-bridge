@@ -203,7 +203,7 @@ Muse Mail، دستیار را بیدار می‌کند.
 مخزن با Git یا به‌صورت فایل زیپ شاخه اصلی دریافت می‌شود:
 
 ```bash
-git clone https://github.com/the1army/muse-telegram-bridge.git
+git clone --branch v1.9.26 --depth 1 https://github.com/the1army/muse-telegram-bridge.git
 cd muse-telegram-bridge
 ```
 
@@ -367,7 +367,7 @@ curl https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/health
 # بدون راز فقط: {"ok":true}
 curl -H "Authorization: Bearer <QUEUE_SECRET>" \
   https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/health
-# سلامت کامل: {"ok":true,"version":"1.9.25","pending":0,"awake":true,"last_poll_age_secs":5,"cron":{...},"config":{"bot_token":true,"gmail_password":true,...}}
+# سلامت کامل: {"ok":true,"version":"1.9.26","pending":0,"awake":true,"last_poll_age_secs":5,"cron":{...},"config":{"bot_token":true,"gmail_password":true,...}}
 
 curl -X POST -H "Authorization: Bearer <QUEUE_SECRET>" \
   "https://muse-telegram-bridge.<YOUR-SUBDOMAIN>.workers.dev/test-wake?force=1"
@@ -592,7 +592,7 @@ TinyASR محلی و مقیم است و بعد از دانلود اول، برا�
 
 ```bash
 python3 -m venv .venv-stt
-.venv-stt/bin/pip install tinyasr==0.2.0
+.venv-stt/bin/pip install tinyasr==0.2.0 faster-whisper
 ```
 
 3. مدل‌ها در اولین اجرا خودکار دانلود و با SHA-256 راستی‌آزمایی می‌شوند و در کش کاربر (`~/.cache/tinyasr/<sha256>.gz` روی لینوکس) می‌مانند؛ دانلود دستی لازم نیست، ولی نشانی‌های دقیق این‌هاست:
@@ -658,7 +658,7 @@ python3 -m venv .venv-stt
 
 ## انتشار و به‌روزرسانی
 
-نسخه فعلی **1.9.25** است (فایل `VERSION`). توضیحات هر نسخه در صفحه
+نسخه فعلی **1.9.26** است (فایل `VERSION`). توضیحات هر نسخه در صفحه
 [Releases گیت‌هاب](https://github.com/the1army/muse-telegram-bridge/releases)
 و تاریخچه کامل در [CHANGELOG.md](CHANGELOG.md) است؛ صفحه اصلی ریپو
 فهرست نسخه‌ها را نگه نمی‌دارد. هر انتشار و هر پخش روی نصب دیگر فقط
@@ -706,3 +706,25 @@ python3 -m venv .venv-stt
 
 ### زمان‌سنجی مرحله‌ای
 هر دسته در `telegram-timing.jsonl` کنار صف با رکورد `{"ids", "retry", "stage", "ts", "dt"}` زمان‌سنجی می‌شود: enqueue، claim، wake_sent، first_action، context_ready، tool_start، tool_end، tools_done، answer_ready، reserve، status_deleted، telegram_sent، worker_failed، requeue، held، cancelled. worker در اولین اقدام execute فرمان `send-telegram.py timing-first-action <chat_id> --for <reply_for>` را صدا می‌زند. پذیرش wake و شروع execute از بیرون قابل ثبت نیست؛ فاصله claim تا first_action پنجره نامشخص پذیرش/شروع است و هرگز «زمان مدل» نیست. فقط شناسه/مرحله/زمان ثبت می‌شود، متن و راز هرگز؛ خرابی لاگ جواب را متوقف نمی‌کند و لاگ در ~۲MB با ۵۰۰۰ رکورد آخر می‌چرخد. نصب‌ها این را از خود ریپو می‌گیرند، نه پیاده‌سازی محلی جدا. قفل‌ها: ماژول مشترک `scripts/bridge_locks.py` قفل فایلی مستقل status و outbox دارد، ترتیب ثابت status بعد outbox است و هرگز برعکس نمی‌شود، قفل outbox فقط دور فراخوانی واقعی ارسال تلگرام نگه داشته می‌شود (نه سنتز، ویرایش وضعیت یا انتظار)، حباب owner بی‌جواب تا وقتی دسته‌اش در صف یا claimed است نگه داشته می‌شود و حباب orphan واقعی (owner نه در صف، نه claimed، نه جواب‌داده‌شده) فقط بعد از مهلت ۱۲۰ثانیه جارو می‌شود. نصب‌ها این را از خود ریپو می‌گیرند، نه پیاده‌سازی محلی جدا. اسکریپت ارسال پیش از هر بررسی allowlist خودش `config.env` نصب را نسبت به جای فایل و ریشه نصب لود می‌کند (کنار اسکریپت، یک سطح بالاتر برای چیدمان ریپو، یا `$BRIDGE_DIR/config.env`) تا همه زیرفرمان‌ها از جمله `timing-first-action` با محیط خالی و بدون ساخت دستی محیط کار کنند؛ مقدار محیط واقعی همیشه برنده است و بازنویسی نمی‌شود، `$HOME`/`$BRIDGE_DIR` داخل config بسط داده می‌شود و هیچ مقداری چاپ یا لاگ نمی‌شود. داده مرحله first_action در فیلد ساخت‌یافته bridge_protocol payload هوک ثبت شده و جایگاه آن پیش از فراخوانی‌های دیگر است؛ ایمیل بیدارباش ورکر شناسه‌ای ندارد و دسته‌ای هم در مسیر خواب هنوز claim نشده، پس فقط منبع داده مرحله‌ها را مشخص می‌کند و شناسه‌ای ندارد؛ زمان‌بندی fail-open است: خطای آن بدون retry و اشکال‌زدایی ثبت می‌شود و پاسخ ادامه پیدا می‌کند تا خطای زمان‌بندی هرگز جواب را معطل نکند. تست خشک `scripts/test_config_autoload.py` با محیط کاملاً خالی موفق‌بودن timing-first-action بدون لود دستی، برنده‌بودن محیط واقعی، بسته‌ماندن گیت غیرمالک، شکست سریع fail-open و ثبت ساخت‌یافته مرحله‌ها در payload هوک و نبود شناسه‌ی جعلی در ایمیل ورکر را ثابت می‌کند. چک‌پوینت‌های داخل آماده‌کردن جواب: worker بعد از first_action سه مرحله‌ی دیگر را با `send-telegram.py timing-mark <chat_id> --for <reply_for> --stage <stage>` ثبت می‌کند؛ `context_ready` درست بعد از خواندن/تصمیم درباره‌ی زمینه‌ی لازم (ده پیام قبلی داخل payload است؛ اگر زمینه‌ی اضافه‌ای لازم نیست بلافاصله بعد از first_action)، `tools_done` بعد از آخرین ابزار غیرارسالی لازم و پیش از نوشتن جواب نهایی (اگر ابزاری لازم نیست بلافاصله بعد از context_ready) و `answer_ready` وقتی متن/فایل/ویس نهایی آماده است و درست پیش از فراخوانی ارسال نهایی. پس first_action تا context_ready زمان زمینه/تصمیم اولیه، context_ready تا tools_done زمان ابزار/کار، tools_done تا answer_ready زمان ساخت جواب و answer_ready تا reserve سربار فراخوانی ارسال است. هر سه حتی برای پیام ساده و هرکدام فقط یک بار ثبت می‌شوند تا سربار خودشان هم عددی دیده شود؛ داده هر سه در فیلد ساخت‌یافته bridge_protocol payload هوک کنار first_action ثبت شده و fail-open است: خطا یا ردشدن بدون retry و اشکال‌زدایی ثبت می‌شود و پاسخ ادامه پیدا می‌کند. مرحله‌ی نامعتبر، چت غیرمالک و `--for` ناشناخته رد می‌شوند و رکورد تکراری یا خارج از ترتیب (مرحله‌ی زودتر بعد از مرحله‌ی دیرتر یا بعد از reserve) رد می‌شود تا خط زمانی خراب نشود؛ برای هر ابزار یا بررسی غیرارسالی، tool_start درست پیش از فراخوانی و tool_end درست بعد از آن با زیرفرمان timing-tool و نام ابزار، call id یکتا، outcome و duration دقیق همان فراخوانی ثبت می‌شود؛ فراخوانی‌های موازی call id جدا دارند و آرگومان، نتیجه، متن یا راز هرگز ثبت نمی‌شود. ایمیل اطلاع‌رسانی ورکر شناسه ندارد و فقط منبع داده مرحله‌ها را مشخص می‌کند.
+
+
+## بازیابی ارسال نهایی (held و resolve)
+
+حالت‌های attempt در `send-attempts.jsonl`: `held_access` یعنی رد دسترسی
+(401/403/اعتبار محلی) با بک‌آف پلکانی تا یک ساعت و سقف ۲۰ تلاش، بعد
+`failed-terminal` قابل مشاهده؛ `rate_limited` با retry_after دقیق و
+کلمپ‌شده؛ `ambiguous_held` یعنی پذیرش نامعلوم و صفر ریترای خودکار —
+فقط با `resolve-final --sent|--not-sent` توسط صاحب پل بسته می‌شود.
+خط پاره انتهای لاگ attempt برای همان پیام ambiguous حساب می‌شود تا
+جواب نهایی زنده نشود.
+
+## بودجه پلن رایگان
+
+ضربان شنونده هر ۱۰ ثانیه (۸٬۶۴۰/روز)، کرون ورکر هر دقیقه
+(۱٬۴۴۰/روز)، ضربان هوک و alarm خواب و تایپینگ هنگام پاسخ؛ مجموع
+پایه حدود ۱۱ تا ۱۹ هزار درخواست ورکر در روز برای یک نصب است و زیر
+سقف رایگان ۱۰۰ هزار درخواست روزانه Cloudflare می‌ماند. پیام و
+health و ریترای حذف روی همین عدد اضافه می‌شوند.
+
+اسپیس «پل تلگرام میوز» نمای وضعیت همین پروژه است؛ منبع حقیقت کد و
+نسخه، همین ریپو و تگ ریلیز است.

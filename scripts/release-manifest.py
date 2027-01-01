@@ -20,6 +20,8 @@ MANIFEST = os.path.join(ROOT, "MANIFEST.sha256")
 
 FILES = [
     "VERSION",
+    "LICENSE",
+    ".gitignore",
     "CHANGELOG.md",
     "RELEASE.md",
     "README.md",
@@ -45,6 +47,7 @@ FILES = [
     "scripts/test_final_send_recovery.py",
     "scripts/test_audit_fixes.py",
     "scripts/test_hook_gate_heartbeat.py",
+    "scripts/test_hoda_sama_fixes.py",
     "scripts/build-manual-pdf.py",
     "scripts/stt-worker/worker.js",
     "scripts/stt-worker/deploy.py",

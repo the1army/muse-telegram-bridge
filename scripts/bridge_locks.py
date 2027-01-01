@@ -43,11 +43,19 @@ def outbox_lock_path(state_dir):
 
 
 @contextlib.contextmanager
-def file_lock(path):
+def file_lock(path, timeout=120):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     with open(path, "a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise TimeoutError(f"lock timeout: {path}")
+                time.sleep(0.05)
         try:
             yield
         finally:

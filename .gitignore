@@ -5,3 +5,9 @@ __pycache__/
 .wrangler/
 secret.local.json
 scripts/stt-worker/secret.local.json
+config.env
+wrangler.toml
+*.bak
+*.bak-*
+state/
+scripts/state/

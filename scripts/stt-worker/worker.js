@@ -25,16 +25,28 @@ export default {
     }
     if (diff !== 0) return Response.json({ ok: false }, { status: 403 });
 
+    const declared = Number(request.headers.get("content-length") || 0);
+    if (declared > 15 * 1024 * 1024) {
+      return Response.json({ ok: false, error: "audio too large" },
+                           { status: 413 });
+    }
     const body = await request.json().catch(() => null);
-    if (!body || !body.audio) {
+    if (!body || typeof body.audio !== "string" || !body.audio) {
       return Response.json({ ok: false, error: "audio required" },
                            { status: 400 });
     }
+    if (body.audio.length > 14 * 1024 * 1024 ||
+        !/^[A-Za-z0-9+/=\s]+$/.test(body.audio)) {
+      return Response.json({ ok: false, error: "audio invalid" },
+                           { status: 400 });
+    }
+    const language = ["fa", "en", "ar"].includes(body.language)
+      ? body.language : "fa";
     const t0 = Date.now();
     const result = await env.AI.run("@cf/openai/whisper-large-v3-turbo", {
       audio: body.audio,
       task: "transcribe",
-      language: body.language || "fa",
+      language,
       vad_filter: true,
     });
     return Response.json({

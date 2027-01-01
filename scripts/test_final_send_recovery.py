@@ -220,14 +220,15 @@ for name, exc, kind, phase, amb in [
         ("dns", socket.gaierror("no dns"), "dns", "pre_dispatch", False),
         ("refused", ConnectionRefusedError("refused"), "refused",
          "pre_dispatch", False),
-        ("tls", ssl.SSLError("tls"), "tls", "pre_dispatch", False),
+        ("tls", ssl.SSLError("tls"), "tls", "post_dispatch", True),
+        ("tls-cert", ssl.SSLCertVerificationError("cert"), "tls", "pre_dispatch", False),
         ("timeout", TimeoutError("slow"), "timeout",
          "post_dispatch", True),
         ("reset", ConnectionResetError("reset"), "reset",
          "post_dispatch", True),
         ("eof", EOFError("eof"), "eof", "post_dispatch", True)]:
     OUTCOMES.append(urllib.error.URLError(exc)
-                    if name in ("dns", "refused", "tls") else exc)
+                    if name in ("dns", "refused", "tls", "tls-cert") else exc)
     out = S.call("sendMessage", {"chat_id": 111, "text": "x"})
     check(f"exception {name} -> {kind}/{phase}",
           out["_transport"]["kind"] == kind

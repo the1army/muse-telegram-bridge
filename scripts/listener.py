@@ -340,7 +340,12 @@ def _retry_after_of(obj):
     try:
         params = (obj or {}).get("parameters") or {}
         val = params.get("retry_after")
-        return float(val) if val is not None else None
+        if val is None:
+            return None
+        val = float(val)
+        if val != val or val in (float("inf"), float("-inf")):
+            return None
+        return min(max(val, 0.0), 3600.0)
     except Exception:
         return None
 
@@ -365,11 +370,14 @@ def _normalize_tg_dict(obj, http_code=None):
         code = int(code) if code is not None else None
     except Exception:
         code = http_code
+    conflict = bool(http_code and code and int(http_code) != code)
+    if conflict:
+        code = int(http_code)
     out["error_code"] = code
     out["description"] = _redact_text(
         obj.get("description") or (f"HTTP {code}" if code else "send failed"))
     out["_transport"] = {"kind": "http", "phase": "response",
-                         "ambiguous": bool(code and code >= 500)}
+                         "ambiguous": bool(conflict or (code and code >= 500))}
     return out
 
 def _transport_dict(kind, phase, ambiguous, description,
@@ -418,8 +426,10 @@ def _exception_dict(e):
         return _transport_dict("dns", "pre_dispatch", False, msg)
     if isinstance(reason, ConnectionRefusedError):
         return _transport_dict("refused", "pre_dispatch", False, msg)
-    if isinstance(reason, ssl.SSLError):
+    if isinstance(reason, ssl.SSLCertVerificationError):
         return _transport_dict("tls", "pre_dispatch", False, msg)
+    if isinstance(reason, ssl.SSLError):
+        return _transport_dict("tls", "post_dispatch", True, msg)
     if isinstance(reason, (TimeoutError, socket.timeout)):
         return _transport_dict("timeout", "post_dispatch", True, msg)
     if isinstance(reason, (ConnectionResetError, ConnectionAbortedError,
@@ -466,7 +476,14 @@ def _delete_pending_path():
 def _read_delete_pending():
     try:
         data = json.load(open(_delete_pending_path()))
+    except FileNotFoundError:
+        return []
     except Exception:
+        try:
+            os.replace(_delete_pending_path(),
+                       _delete_pending_path() + f".corrupt-{int(time.time())}")
+        except Exception:
+            pass
         return []
     rows = data.get("entries") if isinstance(data, dict) else data
     return [r for r in rows if isinstance(r, dict)] \
@@ -677,15 +694,16 @@ def api(method, params=None, timeout=70):
     except Exception as e:
         return _transport_dict(
             "credential", "pre_dispatch", False,
-            f"{type(e).__name__}: {e}", error_code=403)
+            f"{type(e).__name__}: {e}", error_code=None)
     data = urllib.parse.urlencode(params or {}).encode()
     req = urllib.request.Request(url, data=data)
     # 1.9.13 deadlock discipline: sends hold the outbox lock only for
     # the real call; status edits/deletes hold the status lock. Fixed
     # order status -> outbox; never the reverse (no AB-BA).
-    ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
-           if globals().get("_locks") is not None
-           else contextlib.nullcontext())
+    if globals().get("_locks") is None:
+        return _transport_dict("lock", "pre_dispatch", False,
+                               "bridge_locks unavailable; refusing unlocked call")
+    ctx = _locks.lock_for_method(method, STATUS_PATH, _state_dir())
     try:
         ctx.__enter__()
     except Exception as e:
@@ -694,7 +712,16 @@ def api(method, params=None, timeout=70):
     try:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return _normalize_tg_dict(read_json_response(resp))
+                out = _normalize_tg_dict(read_json_response(resp))
+                if out.get("ok") and method.startswith("send") and \
+                        method != "sendChatAction":
+                    result = out.get("result") or {}
+                    mid = result.get("message_id") if isinstance(result, dict) else None
+                    if not isinstance(mid, int):
+                        return _transport_dict(
+                            "invalid_json", "post_dispatch", True,
+                            "Telegram ok without numeric message_id")
+                return out
         except urllib.error.HTTPError as e:
             return _http_error_dict(e)
         except Exception as e:
@@ -706,17 +733,24 @@ def api(method, params=None, timeout=70):
             pass
 
 def load_offset():
-    try:
-        return int(json.load(open(STATE_PATH)).get("offset", 0))
-    except Exception:
-        return 0
+    for path in (STATE_PATH, STATE_PATH + ".bak"):
+        try:
+            return int(json.load(open(path)).get("offset", 0))
+        except Exception:
+            continue
+    return 0
 
 
 def save_offset(offset):
-    tmp = STATE_PATH + ".tmp"
+    tmp = f"{STATE_PATH}.tmp-{os.getpid()}"
     with open(tmp, "w") as f:
         json.dump({"offset": offset}, f)
         f.flush(); os.fsync(f.fileno())
+    try:
+        if os.path.exists(STATE_PATH):
+            os.replace(STATE_PATH, STATE_PATH + ".bak")
+    except OSError:
+        pass
     os.replace(tmp, STATE_PATH)
 
 
@@ -747,7 +781,8 @@ def enqueue(item):
         qdir = os.path.dirname(os.path.abspath(QUEUE_PATH))
         if mid is not None:
             for path in ([QUEUE_PATH] + glob.glob(os.path.join(qdir, "claimed-*.jsonl"))
-                         + glob.glob(os.path.join(qdir, "processing-*.jsonl"))):
+                         + glob.glob(os.path.join(qdir, "processing-*.jsonl"))
+                         + glob.glob(os.path.join(qdir, "held-*.jsonl"))):
                 try:
                     for line in open(path):
                         if not line.strip(): continue
@@ -792,16 +827,28 @@ def download_file(file_id, name_hint):
 
 def _download_to(url, dest):
     total = 0
-    with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as out:
+    part = dest + ".part"
+    try:
+        return _download_part(url, dest, part)
+    except Exception:
+        try: os.unlink(part)
+        except OSError: pass
+        raise
+
+def _download_part(url, dest, part):
+    total = 0
+    with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as out:
         while True:
             chunk = resp.read(65536)
             if not chunk:
                 break
             total += len(chunk)
             if total > MAX_FILE:
-                out.close(); os.unlink(dest)
+                out.close(); os.unlink(part)
                 return None, "file over 20MB"
             out.write(chunk)
+        out.flush(); os.fsync(out.fileno())
+    os.replace(part, dest)
     return dest, None
 
 

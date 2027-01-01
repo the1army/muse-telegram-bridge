@@ -312,7 +312,12 @@ def _retry_after_of(obj):
     try:
         params = (obj or {}).get("parameters") or {}
         val = params.get("retry_after")
-        return float(val) if val is not None else None
+        if val is None:
+            return None
+        val = float(val)
+        if val != val or val in (float("inf"), float("-inf")):
+            return None
+        return min(max(val, 0.0), 3600.0)
     except Exception:
         return None
 
@@ -337,11 +342,16 @@ def _normalize_tg_dict(obj, http_code=None):
         code = int(code) if code is not None else None
     except Exception:
         code = http_code
+    conflict = bool(http_code and code and int(http_code) != code)
+    if conflict:
+        # An intermediary can return its own status with a copied or
+        # fabricated body; the pair cannot prove non-acceptance.
+        code = int(http_code)
     out["error_code"] = code
     out["description"] = _redact_text(
         obj.get("description") or (f"HTTP {code}" if code else "send failed"))
     out["_transport"] = {"kind": "http", "phase": "response",
-                         "ambiguous": bool(code and code >= 500)}
+                         "ambiguous": bool(conflict or (code and code >= 500))}
     return out
 
 def _transport_dict(kind, phase, ambiguous, description,
@@ -391,8 +401,12 @@ def _exception_dict(e):
         return _transport_dict("dns", "pre_dispatch", False, msg)
     if isinstance(reason, ConnectionRefusedError):
         return _transport_dict("refused", "pre_dispatch", False, msg)
-    if isinstance(reason, ssl.SSLError):
+    if isinstance(reason, ssl.SSLCertVerificationError):
         return _transport_dict("tls", "pre_dispatch", False, msg)
+    if isinstance(reason, ssl.SSLError):
+        # A TLS failure can also strike while reading the response,
+        # after Telegram accepted the request: ambiguous, not definite.
+        return _transport_dict("tls", "post_dispatch", True, msg)
     if isinstance(reason, (TimeoutError, socket.timeout)):
         return _transport_dict("timeout", "post_dispatch", True, msg)
     if isinstance(reason, (ConnectionResetError, ConnectionAbortedError,
@@ -415,8 +429,12 @@ def _exception_dict(e):
     return _transport_dict("unknown", "post_dispatch", True, msg)
 
 def _execute_tg_request(req, method, timeout):
-    ctx = (_locks.lock_for_method(method, STATUS_PATH, _state_dir())
-           if _locks is not None else contextlib.nullcontext())
+    if _locks is None:
+        # Fail closed: sending/deleting/editing without serialization
+        # can duplicate finals and orphan status bubbles.
+        return _transport_dict("lock", "pre_dispatch", False,
+                               "bridge_locks unavailable; refusing unlocked call")
+    ctx = _locks.lock_for_method(method, STATUS_PATH, _state_dir())
     try:
         ctx.__enter__()
     except Exception as e:
@@ -425,7 +443,16 @@ def _execute_tg_request(req, method, timeout):
     try:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return _normalize_tg_dict(read_json_response(resp))
+                out = _normalize_tg_dict(read_json_response(resp))
+                if out.get("ok") and method.startswith("send") and \
+                        method != "sendChatAction":
+                    result = out.get("result") or {}
+                    mid = result.get("message_id") if isinstance(result, dict) else None
+                    if not isinstance(mid, int):
+                        return _transport_dict(
+                            "invalid_json", "post_dispatch", True,
+                            "Telegram ok without numeric message_id")
+                return out
         except urllib.error.HTTPError as e:
             return _http_error_dict(e)
         except Exception as e:
@@ -461,7 +488,16 @@ def _delete_pending_path():
 def _read_delete_pending():
     try:
         data = json.load(open(_delete_pending_path()))
+    except FileNotFoundError:
+        return []
     except Exception:
+        # Quarantine instead of silently resetting tracking to empty;
+        # the next write must not overwrite the only copy.
+        try:
+            os.replace(_delete_pending_path(),
+                       _delete_pending_path() + f".corrupt-{int(time.time())}")
+        except Exception:
+            pass
         return []
     rows = data.get("entries") if isinstance(data, dict) else data
     return [r for r in rows if isinstance(r, dict)] \
@@ -627,7 +663,7 @@ def call(method, payload=None, files=None, timeout=60):
     except Exception as e:
         return _transport_dict(
             "credential", "pre_dispatch", False,
-            f"{type(e).__name__}: {e}", error_code=403)
+            f"{type(e).__name__}: {e}", error_code=None)
     try:
         if files:
             boundary = uuid.uuid4().hex
@@ -660,6 +696,10 @@ def call(method, payload=None, files=None, timeout=60):
 # --- 1.3.1 audit helpers ---
 MAX_TEXT_LEN = 4096
 MAX_CAPTION_LEN = 1024
+
+def _utf16_len(text):
+    """Telegram counts UTF-16 code units, not Python code points."""
+    return len(str(text or "").encode("utf-16-le")) // 2
 VOICE_MAX_CHARS = 600
 VOICE_MAX_SENTENCES = 6
 LONG_VOICE_INTRO = "جوابش طولانیه، نوشتاری می‌فرستم"
@@ -1102,6 +1142,12 @@ def _read_attempts(replied_path, for_id):
             try:
                 r = json.loads(line)
             except Exception:
+                # Torn tail for this id: the lost record may have been
+                # dispatching/ambiguous; never revive the final.
+                if f'"for": {for_id}' in line or f'"for":"{for_id}"' in line \
+                        or f'"for": "{for_id}"' in line:
+                    rows.append({"for": for_id, "state": "ambiguous_held",
+                                 "phase": "torn_attempt_log", "ts": 0})
                 continue
             if isinstance(r, dict) and str(r.get("for")) == str(for_id):
                 rows.append(r)
@@ -1136,7 +1182,15 @@ def _record_attempt(replied_path, for_id, state, attempt_id=None,
     rec.update(extra)
     path = _attempts_path(replied_path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a") as f:
+    with open(path, "a+") as f:
+        try:
+            f.seek(0, os.SEEK_END)
+            if f.tell() > 0:
+                f.seek(f.tell() - 1)
+                if f.read(1) != "\n":
+                    f.write("\n")
+        except Exception:
+            pass
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         f.flush(); os.fsync(f.fileno())
     return rec
@@ -1209,9 +1263,14 @@ def _classify_final_outcome(out, attempts, now=None):
     if kind == "credential" or code in (401, 403):
         prior = sum(1 for r in attempts
                     if r.get("state") == "held_access")
+        if prior >= 20:
+            return {"state": "failed-terminal", "phase": phase,
+                    "error_code": code, "retry_after": None,
+                    "next_retry": None,
+                    "error_kind": (kind or "http") + ":held_access_exhausted"}
         wait = ACCESS_BACKOFF[min(prior, len(ACCESS_BACKOFF) - 1)]
         return {"state": "held_access", "phase": phase,
-                "error_code": code if code is not None else 403,
+                "error_code": code,
                 "retry_after": wait,
                 "next_retry": now + wait,
                 "error_kind": kind or "http"}
@@ -2090,7 +2149,7 @@ def _tg_file(method, fields, field, filename, ctype, payload):
     except Exception as e:
         return _transport_dict(
             "credential", "pre_dispatch", False,
-            f"{type(e).__name__}: {e}", error_code=403)
+            f"{type(e).__name__}: {e}", error_code=None)
     boundary = uuid.uuid4().hex
     body = b""
     for name, value in fields.items():
@@ -2453,7 +2512,7 @@ def main():
         if not text:
             _emit({"ok": False, "error": "status text is empty"})
             return 2
-        if len(text) > MAX_TEXT_LEN:
+        if _utf16_len(text) > MAX_TEXT_LEN:
             _emit({"ok": False, "error": "status text over 4096 chars"})
             return 2
         status_for = for_id
@@ -2599,7 +2658,7 @@ def main():
         elif not caption:
             _emit({"ok": False, "error": "file requires a caption (one answer bubble); nothing sent, --for not consumed"})
             return 2
-        if len(caption) > MAX_CAPTION_LEN:
+        if _utf16_len(caption) > MAX_CAPTION_LEN:
             _emit({"ok": False, "error": f"caption {len(caption)} chars over {MAX_CAPTION_LEN}; nothing sent, --for not consumed"})
             return 2
         _real, _oerr = _outbox_file(args[0])
@@ -2640,7 +2699,7 @@ def main():
         if not text:
             _emit({"ok": False, "error": "text is empty; nothing sent, --for not consumed"})
             return 2
-        if len(text) > MAX_TEXT_LEN:
+        if _utf16_len(text) > MAX_TEXT_LEN:
             # 1.9.19 (P2-1): checked before the voice/intro branch, so
             # a >4096 answer to a voice message is refused up front
             # instead of sending the spoken intro and then having

@@ -305,7 +305,7 @@ readme = open(os.path.join(ROOT, "README.md")).read()
 formuse = open(os.path.join(ROOT, "TECHNICAL-REFERENCE.md")).read()
 env_example = open(os.path.join(HERE, "bridge.env.example")).read()
 check("docs have git clone + zip commands",
-      "git clone https://github.com/the1army/muse-telegram-bridge.git"
+      "git clone --branch v" in readme and "muse-telegram-bridge.git" in readme
       in readme and "archive/refs/heads/main.zip" in readme
       and "TECHNICAL-REFERENCE.md" in readme)
 check("docs have manual dashboard path",

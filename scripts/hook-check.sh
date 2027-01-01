@@ -98,14 +98,16 @@ print(str(count)+' '+str(best))
   [[ "$hb_max" =~ ^[0-9]+$ ]] || hb_max=0
   local tomb=0
   tomb="$(python3 -c "import json,os;q=os.environ.get('QUEUE_PATH') or os.path.join(os.environ['BRIDGE_DIR'],'state','queue.jsonl');print(int(json.load(open(os.path.join(os.path.dirname(q),'cancel-tombstone.json'))).get('cancel_before_message_id') or 0))" 2>/dev/null || echo 0)"
-  curl -s -m 3 -X POST -H "Authorization: Bearer $QS" -H "Content-Type: application/json" \
+  # Secret via curl config on stdin, never in argv (process list).
+  printf 'header = "Authorization: Bearer %s"\n' "$QS" | \
+    curl -s -m 3 -K - -X POST -H "Content-Type: application/json" \
     --data "{\"unanswered_claimed\": $hb_count, \"unanswered_claimed_max_id\": $hb_max, \"cancel_before_message_id\": ${tomb:-0}}" "$BRIDGE_URL/heartbeat" >/dev/null 2>&1 || true
 }
 
 STATE_DIR="$HATCH_HOOK_STATE_DIR"
 mkdir -p "$STATE_DIR" "$BRIDGE_DIR/state"
 NOW="$(date +%s)"
-QS="$(python3 -c "import json;print(json.load(open('$BRIDGE_DIR/secrets.local.json'))['QUEUE_SECRET'])" 2>/dev/null || true)"
+QS="$(BRIDGE_DIR="$BRIDGE_DIR" python3 -c "import json,os;print(json.load(open(os.path.join(os.environ['BRIDGE_DIR'],'secrets.local.json')))['QUEUE_SECRET'])" 2>/dev/null || true)"
 
 # Watchdog: heartbeat only proves "awake" while the listener is alive.
 # The listener supervises its own child; this hook only restarts it when
